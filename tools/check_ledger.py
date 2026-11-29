@@ -117,6 +117,34 @@ def contract_truth() -> tuple[dict, dict]:
     return aggregate, per_rfc
 
 
+def rfc_affects_contracts(rfc_path: Path) -> set[str]:
+    """Contract files named in the frontmatter `affects:` prose.
+
+    Used as a second gate: `implements_contracts:` is written by the RFC author,
+    so on its own it is self-certifying. A contract the RFC never lists as
+    affected cannot be the one it implemented. (Prose mentions under "do not
+    touch" are harmless here because step 1 already requires the explicit
+    declaration; this set only narrows it.)
+    """
+    text = rfc_path.read_text(encoding="utf-8")
+    fm = re.match(r"^---\n(.*?)\n---", text, re.S)
+    if not fm:
+        return set()
+    lines = fm.group(1).splitlines()
+    chunks: list[str] = []
+    collecting = False
+    for line in lines:
+        if line.startswith("affects:"):
+            collecting = True
+            chunks.append(line[len("affects:"):])
+            continue
+        if collecting:
+            if re.match(r"^[a-z_]+:", line):
+                break
+            chunks.append(line)
+    return set(re.findall(r"schema/[A-Za-z0-9_.-]+\.json", "\n".join(chunks)))
+
+
 def rfc_declared_contracts(rfc_path: Path) -> dict[str, str]:
     """`implements_contracts:` entries as ``{path: version}``.
 
@@ -260,11 +288,15 @@ def main() -> int:
         impl_paths = fact.get("impl") or []
         contract_versions = fact.get("contract_versions") or {}
         declared = rfc_declared_contracts(rfc_path)
+        affected = rfc_affects_contracts(rfc_path)
         checker_path = Path(__file__).resolve()
         for rel, claimed in contract_versions.items():
             check(declared.get(rel) == claimed,
                   f"{key}: {rel}@{claimed} is not declared under this RFC's "
                   f"`implements_contracts:` — not evidence for it")
+            check(rel in affected,
+                  f"{key}: {rel} is not listed in this RFC's `affects:` — "
+                  f"it cannot be a contract the RFC implemented")
             check(isinstance(claimed, str) and bool(claimed.strip()),
                   f"{key}: claimed version for {rel} must be a non-empty string")
             path = ROOT / rel
@@ -281,6 +313,11 @@ def main() -> int:
         for rel in impl_paths:
             check((ROOT / rel).resolve() != checker_path,
                   f"{key}: the ledger checker cannot be its own implementation evidence")
+        if contract_versions and impl_paths:
+            # In-place contract work lives in the contract or the runtime; a
+            # random existing doc must not be able to vouch for "已实现".
+            check(any(rel.startswith(("core/vade/", "schema/")) for rel in impl_paths),
+                  f"{key}: in-place contract claim needs an impl path under core/vade/ or schema/")
         if has_appends or (impl_paths and contract_versions):
             check(impl_state == "已实现",
                   f"{key}: contract/impl evidence exists, so impl_state must be 已实现, got {impl_state!r}")

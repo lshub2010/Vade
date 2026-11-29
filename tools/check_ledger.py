@@ -117,6 +117,32 @@ def contract_truth() -> tuple[dict, dict]:
     return aggregate, per_rfc
 
 
+def rfc_declared_contracts(rfc_path: Path) -> set[str]:
+    """Contract files the RFC's own `affects:` names, e.g. `schema/memory-admin.json`.
+
+    Used as the allow-list for in-place bumps: a `contract_versions` entry may
+    only point at a contract this RFC says it touches, otherwise any unrelated
+    JSON with an `x-vade.version` would count as evidence.
+    """
+    text = rfc_path.read_text(encoding="utf-8")
+    fm = re.match(r"^---\n(.*?)\n---", text, re.S)
+    if not fm:
+        return set()
+    lines = fm.group(1).splitlines()
+    chunks: list[str] = []
+    collecting = False
+    for line in lines:
+        if line.startswith("affects:"):
+            collecting = True
+            chunks.append(line[len("affects:"):])
+            continue
+        if collecting:
+            if re.match(r"^[a-z_]+:", line):
+                break
+            chunks.append(line)
+    return set(re.findall(r"schema/[A-Za-z0-9_.-]+\.json", "\n".join(chunks)))
+
+
 def expected_status(ledger_status: str, rfc_path: Path) -> None:
     """Frontmatter `status:` wins; pre-frontmatter RFCs fall back to the body table."""
     text = rfc_path.read_text(encoding="utf-8")
@@ -235,7 +261,13 @@ def main() -> int:
         impl_state = fact.get("impl_state")
         impl_paths = fact.get("impl") or []
         contract_versions = fact.get("contract_versions") or {}
+        declared = rfc_declared_contracts(rfc_path)
+        checker_path = Path(__file__).resolve()
         for rel, claimed in contract_versions.items():
+            check(rel in declared,
+                  f"{key}: {rel} is not named in this RFC's `affects:` — not evidence for it")
+            check(isinstance(claimed, str) and bool(claimed.strip()),
+                  f"{key}: claimed version for {rel} must be a non-empty string")
             path = ROOT / rel
             check(path.exists(), f"{key}: contract file does not exist: {rel}")
             if path.exists():
@@ -247,8 +279,9 @@ def main() -> int:
                 got = (doc.get("x-vade") or {}).get("version")
                 check(got == claimed,
                       f"{key}: {rel} version {got!r} != claimed {claimed!r}")
-        check("tools/check_ledger.py" not in impl_paths,
-              f"{key}: the ledger checker cannot be its own implementation evidence")
+        for rel in impl_paths:
+            check((ROOT / rel).resolve() != checker_path,
+                  f"{key}: the ledger checker cannot be its own implementation evidence")
         if has_appends or (impl_paths and contract_versions):
             check(impl_state == "已实现",
                   f"{key}: contract/impl evidence exists, so impl_state must be 已实现, got {impl_state!r}")

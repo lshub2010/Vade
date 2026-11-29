@@ -163,10 +163,10 @@ result = await client.request("module/register", app.manifest(), timeout=15.0)
 | 消费方 | 影响 |
 |---|---|
 | 未升级的模块 | 不返回 `evolve` ⇒ 契约里该块**可选**，core 与页面按「未知」处理（显示「模块版本不支持该信息」而不是「未连接」） |
-| 已升级的模块 + 未升级的 core | core 原样透传 dict，前端忽略未知字段 |
+| 已升级的模块 + 未升级的 core | 旧 core 的 `_stats()` 只挑五个计数，会丢弃 `evolve`；页面显示「未上报」，不会崩也不会误报「未连接」 |
 | 已升级的模块 + 已升级的 core | 正常展示 |
 | `tools/check_contracts.py` | 需为 C-16 加一条「`evolve` 块存在且 `read_only` 为 const true、`api_key_env` 无 `key`/`secret` 字样以外的值域」的断言；版本钉改为 1.1.0（C-16 顶部版本只有当前值，不留 1.0.0 分支） |
-| `tools/check_ledger.py` | C-16 不是 RFC 表里的行（本表只管 C-05/C-06 的 append 块），`appends_rpc` 仍 13；无需改 |
+| `tools/check_ledger.py` | **需改**：C-16 走就地版本、不占 C-05 append 块，原门禁只认 append 证据。新增 `contract_versions` 就地证据（文件必须在该 RFC 的 `affects:` 里、版本从契约文件实读），`appends_rpc` 仍 13 |
 
 ## 6. 为什么「连接配置不进 C-18」要写成契约级结论
 

@@ -1891,16 +1891,49 @@ def check_snapshot_contract(rpc: dict) -> None:
           "bound as `_bounded_copy` (depth 9-64 rows must be clippable, not dropped)")
 
 
+def check_memory_admin(memory: dict) -> None:
+    """RFC-0017: C-16 1.1.0 adds an observation-only `evolve` block.
+
+    The block must stay optional (old modules remain compliant) and must never
+    carry a secret: only the environment variable NAME plus a presence flag.
+    """
+    check(memory.get("x-vade", {}).get("contract") == "C-16",
+          "memory-admin.json: contract id != C-16")
+    check(memory.get("x-vade", {}).get("version") == "1.1.0",
+          "memory-admin.json: version must be 1.1.0 after the RFC-0017 append")
+    stats = memory.get("$defs", {}).get("StatsResult", {})
+    check("evolve" not in stats.get("required", []),
+          "memory-admin.json: `evolve` must stay optional (pre-RFC-0017 modules)")
+    block = stats.get("properties", {}).get("evolve", {})
+    check(block.get("type") == ["object", "null"],
+          "memory-admin.json: StatsResult.evolve must be object|null")
+    check(block.get("additionalProperties") is False,
+          "memory-admin.json: StatsResult.evolve must forbid extra keys")
+    props = block.get("properties", {})
+    check(props.get("read_only", {}).get("const") is True,
+          "memory-admin.json: StatsResult.evolve.read_only must be const true")
+    for field in ("enabled", "read_only", "configured", "label", "model_id",
+                  "base_url", "api_key_env", "key_present"):
+        check(field in props, f"memory-admin.json: StatsResult.evolve.{field} missing")
+    forbidden = {"key", "secret", "api_key_value", "token"}
+    check(not (forbidden & set(props)),
+          f"memory-admin.json: StatsResult.evolve must not carry {sorted(forbidden & set(props))}")
+    check("NAME" in props.get("api_key_env", {}).get("description", ""),
+          "memory-admin.json: api_key_env must be documented as the variable NAME")
+
+
 def main() -> int:
     manifest = load("manifest.schema.json")
     errors = load("errors.json")
     rpc = load("rpc.json")
     config = load("config.schema.json")
+    memory_admin = load("memory-admin.json")
 
     check(manifest.get("x-vade", {}).get("contract") == "C-03", "manifest.schema.json: contract id != C-03")
     check(errors.get("id") == "C-04", "errors.json: id != C-04")
     check(rpc.get("id") == "C-05", "rpc.json: id != C-05")
     check(config.get("x-vade", {}).get("contract") == "C-18", "config.schema.json: contract id != C-18")
+    check_memory_admin(memory_admin)
 
     expected = declared_codes()
     actual = set(errors.get("codes", {}))

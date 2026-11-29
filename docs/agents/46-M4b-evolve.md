@@ -205,6 +205,8 @@ modules/memory/src/memory_module/evolve/
 3. `negative_feedback == false`；
 4. `self_corrected == false`（AMEND-19）——轨迹里出现过“推翻前序结论”的，是纠错案例，不是最佳实践。
 
+**连接配置在哪（RFC-0017）**：`MEMORY_EVOLVE_LLM_BASE_URL` / `_API_KEY_ENV` / `_MODEL` / `_TIMEOUT_S` 是**模块私有环境变量**，不在 C-18 的 `[evolve]` 段（core 没有配置下发通道）。管理面通过 `memory/admin_stats` 里只读的 `evolve` 块展示连接状态；该块绝不返回密钥，只返回环境变量名与 `key_present`。
+
 **失败 / 自纠轨迹的去处**：不产 skill，但可以产 `lesson`（`[evolve] failure_learning=true` 时）。条件是 `evidence` 可定位——哪个工具、返回什么、哪条断言被推翻。这样“失败学不到”被补上，同时不把错误流程写成 skill。
 
 生成流程：

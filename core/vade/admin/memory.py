@@ -166,15 +166,28 @@ def _chain(item: Any) -> dict[str, Any]:
     }
 
 
+_EVOLVE_KEYS = ("enabled", "read_only", "configured", "label", "model_id",
+                "base_url", "api_key_env", "key_present")
+
+
 def _stats(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Pick the five C-16 counters; never leak module-internal keys."""
-    return {
+    """Pick the five C-16 counters plus the optional RFC-0017 `evolve` block.
+
+    Never leaks module-internal keys: a module that grows new counters must add
+    them to this list (and to C-16) first. `evolve` is absent for modules that
+    predate RFC-0017, which the page renders as "module does not report it".
+    """
+    stats: dict[str, Any] = {
         "global_count": int(result.get("global_count") or 0),
         "global_limit": int(result.get("global_limit") or 0),
         "staging_count": int(result.get("staging_count") or 0),
         "archived_count": int(result.get("archived_count") or 0),
         "oldest_at": result.get("oldest_at"),
     }
+    evolve = result.get("evolve")
+    if isinstance(evolve, Mapping):
+        stats["evolve"] = {key: evolve.get(key) for key in _EVOLVE_KEYS}
+    return stats
 
 
 def _ok(value: Any) -> bool:

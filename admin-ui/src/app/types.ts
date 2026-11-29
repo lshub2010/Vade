@@ -339,6 +339,22 @@ export interface MemoryListResponse {
 }
 
 /** `GET /admin/api/memory/stats`：配额与计数，不含任何正文。 */
+/** RFC-0017：模块自报的 evolve 模型连接状态，只读。 */
+export interface MemoryEvolve {
+  enabled: boolean;
+  read_only: true;
+  /** base_url 已配且客户端已建；false 表示四个触发器跑纯规则。 */
+  configured: boolean;
+  /** C-18 `[evolve].model`，是成本标签，不是模型 id。 */
+  label: string | null;
+  /** 真正发上游的 id。 */
+  model_id: string | null;
+  base_url: string | null;
+  /** 环境变量名，绝不是密钥本身。 */
+  api_key_env: string;
+  key_present: boolean;
+}
+
 export interface MemoryStats {
   global_count: number;
   global_limit: number;
@@ -346,4 +362,6 @@ export interface MemoryStats {
   archived_count: number;
   /** epoch 秒；空库时为 null。 */
   oldest_at: number | null;
+  /** 缺省 = 模块版本不支持（RFC-0017 之前）；null = 自进化关闭。 */
+  evolve?: MemoryEvolve | null;
 }

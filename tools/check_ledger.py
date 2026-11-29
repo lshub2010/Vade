@@ -225,15 +225,19 @@ def main() -> int:
             FAILURES.append(f"{key}: missing from the LEDGER facts block")
             continue
 
-        # impl_state sanity vs contract evidence.
+        # impl_state sanity vs contract evidence. C-16 evolves in place via
+        # `x-vade.version` (RFC-0017) and registers no C-05 append block, so a
+        # verified impl path is the evidence there — an empty one still may not
+        # claim "已实现".
         has_appends = key in per_rfc
         impl_state = fact.get("impl_state")
-        if has_appends:
+        impl_paths = fact.get("impl") or []
+        if has_appends or impl_paths:
             check(impl_state == "已实现",
-                  f"{key}: contracts register appends for it, so impl_state must be 已实现, got {impl_state!r}")
+                  f"{key}: contract/impl evidence exists, so impl_state must be 已实现, got {impl_state!r}")
         else:
             check(impl_state in EMPTY_IMPL_STATES,
-                  f"{key}: no contract appends exist, impl_state {impl_state!r} is not one of {sorted(EMPTY_IMPL_STATES)}")
+                  f"{key}: no contract appends or impl paths exist, impl_state {impl_state!r} is not one of {sorted(EMPTY_IMPL_STATES)}")
 
         # contract adds, re-derived from the schema files.
         for field in ("methods", "events", "manifest_fields"):
@@ -243,7 +247,6 @@ def main() -> int:
               f"{key}.append_versions: LEDGER {fact.get('append_versions')} != contracts {per_rfc.get(key, {}).get('append_versions', {})}")
 
         # implementation paths must exist; empty only when impl_state allows it.
-        impl_paths = fact.get("impl") or []
         if not impl_paths:
             check(impl_state in EMPTY_IMPL_STATES,
                   f"{key}: empty impl list but impl_state is {impl_state!r}")

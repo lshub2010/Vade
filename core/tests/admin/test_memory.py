@@ -75,6 +75,8 @@ class FakeMemoryPort:
 
     async def admin_stats(self):
         self.stats_calls += 1
+        if getattr(self, "stats_payload", None) is not None:
+            return dict(self.stats_payload)
         return {"global_count": 12, "global_limit": 5000, "staging_count": 3,
                 "archived_count": 1, "oldest_at": 1_600_000_000, "internal": "drop-me"}
 
@@ -342,5 +344,42 @@ def test_time_filters_accept_the_exact_int64_boundaries(env):
         )
         assert too_big.status_code == 400
         assert too_big.json()["code"] == "INVALID_ARGUMENT"
+
+    asyncio.run(scenario())
+
+
+def test_stats_passes_the_optional_evolve_block_and_drops_unknown_keys(env):
+    """RFC-0017: observation-only block; a module may not smuggle new keys."""
+    ctx, port, app = env
+    port.stats_payload = {
+        "global_count": 1, "global_limit": 10, "staging_count": 0,
+        "archived_count": 0, "oldest_at": None,
+        "evolve": {
+            "enabled": True, "read_only": True, "configured": False,
+            "label": "cheap", "model_id": "cheap", "base_url": None,
+            "api_key_env": "MEMORY_API_KEY", "key_present": False,
+            "secret": "must-not-leak",
+        },
+    }
+
+    async def scenario():
+        token = await _device_token(app, ctx)
+        response = await client_for(app).get("/admin/api/memory/stats", headers=bearer(token))
+        assert response.status_code == 200, response.text
+        block = response.json()["evolve"]
+        assert block["read_only"] is True and block["configured"] is False
+        assert "secret" not in block
+
+    asyncio.run(scenario())
+
+
+def test_stats_has_no_evolve_key_for_a_module_that_predates_rfc_0017(env):
+    ctx, _port, app = env
+
+    async def scenario():
+        token = await _device_token(app, ctx)
+        response = await client_for(app).get("/admin/api/memory/stats", headers=bearer(token))
+        assert response.status_code == 200
+        assert "evolve" not in response.json()
 
     asyncio.run(scenario())

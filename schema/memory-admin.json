@@ -5,7 +5,7 @@
   "description": "Frozen contract C-16. The six `memory/admin_*` core->module RPCs the admin plane uses to browse and govern memory, plus `MemoryQuery` and the view types they return. None of these are tools: they are absent from the manifest tool table and therefore invisible to the model (FR-9.44). The module performs no authorization; core's admin guard is the only gate. `memory/admin_list` returns memory text and pointers, never raw conversation (no `user_text` / `assistant_text`). There is deliberately no `memory/admin_update`: to change an entry, archive the old one and remember a new one, keeping the supersedes chain.",
   "x-vade": {
     "contract": "C-16",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "frozen": "2026-11-27",
     "owner": "M4a",
     "doc": "docs/agents/43-M4-memory.md",
@@ -55,7 +55,7 @@
         "params": {"type": "object", "additionalProperties": false, "properties": {}},
         "result": {"$ref": "#/$defs/StatsResult"},
         "errors": ["UNAVAILABLE", "TIMEOUT"],
-        "note": "Quota counters for the config page; read-only."
+        "note": "Quota counters for the config page; read-only. Also carries a read-only `evolve` block (RFC-0017): the module's own model connection state, so the config page can show why the four model triggers are or are not running. It is observation only — there is no config-push channel in v1 (RFC-0017 §3)."
       }
     }
   },
@@ -195,7 +195,23 @@
         "global_limit": {"type": "integer", "minimum": 0},
         "staging_count": {"type": "integer", "minimum": 0},
         "archived_count": {"type": "integer", "minimum": 0},
-        "oldest_at": {"type": ["number", "null"]}
+        "oldest_at": {"type": ["number", "null"]},
+        "evolve": {
+          "type": ["object", "null"],
+          "description": "Read-only view of the module's OWN evolve model connection. Null when evolve is disabled. Never contains a secret: api_key_env is the NAME of an environment variable, key_present says whether it is set in the module's process. read_only is always true — this block is observation, not a config channel (RFC-0017 §3).",
+          "additionalProperties": false,
+          "required": ["enabled", "read_only", "configured", "label", "model_id", "base_url", "api_key_env", "key_present"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "read_only": {"type": "boolean", "const": true},
+            "configured": {"type": "boolean", "description": "base_url is set AND a client was built. False means the four model triggers run pure rules."},
+            "label": {"type": ["string", "null"], "description": "C-18 [evolve].model — a cost label, NOT a provider model id."},
+            "model_id": {"type": ["string", "null"], "description": "The id actually sent upstream (MEMORY_EVOLVE_LLM_MODEL, else the label)."},
+            "base_url": {"type": ["string", "null"], "description": "The configured endpoint, verbatim (may omit /v1 — a real, common misconfiguration)."},
+            "api_key_env": {"type": "string", "description": "Environment variable NAME. Never the key."},
+            "key_present": {"type": "boolean", "description": "Whether that variable is non-empty. Presence only — never a length, prefix or hash."}
+          }
+        }
       }
     }
   }

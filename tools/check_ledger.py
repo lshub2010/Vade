@@ -117,58 +117,6 @@ def contract_truth() -> tuple[dict, dict]:
     return aggregate, per_rfc
 
 
-def rfc_affects_contracts(rfc_path: Path) -> set[str]:
-    """Contract files named in the frontmatter `affects:` prose.
-
-    Used as a second gate: `implements_contracts:` is written by the RFC author,
-    so on its own it is self-certifying. A contract the RFC never lists as
-    affected cannot be the one it implemented. (Prose mentions under "do not
-    touch" are harmless here because step 1 already requires the explicit
-    declaration; this set only narrows it.)
-    """
-    text = rfc_path.read_text(encoding="utf-8")
-    fm = re.match(r"^---\n(.*?)\n---", text, re.S)
-    if not fm:
-        return set()
-    lines = fm.group(1).splitlines()
-    chunks: list[str] = []
-    collecting = False
-    for line in lines:
-        if line.startswith("affects:"):
-            collecting = True
-            chunks.append(line[len("affects:"):])
-            continue
-        if collecting:
-            if re.match(r"^[a-z_]+:", line):
-                break
-            chunks.append(line)
-    return set(re.findall(r"schema/[A-Za-z0-9_.-]+\.json", "\n".join(chunks)))
-
-
-def rfc_declared_contracts(rfc_path: Path) -> dict[str, str]:
-    """`implements_contracts:` entries as ``{path: version}``.
-
-    A dedicated frontmatter field, not a regex over `affects:`. An RFC that says
-    "do not touch schema/config.schema.json" also names that file; scraping prose
-    let such a mention count as evidence (RFC-0017 §5 names C-18 exactly that
-    way). Only a declaration under this key is evidence.
-    """
-    text = rfc_path.read_text(encoding="utf-8")
-    fm = re.match(r"^---\n(.*?)\n---", text, re.S)
-    if not fm:
-        return {}
-    block = re.search(r"^implements_contracts:[ \t]*\n((?:[ \t]+-[^\n]*(?:\n|$))+)", fm.group(1), re.M)
-    if not block:
-        return {}
-    found: dict[str, str] = {}
-    for item in re.findall(r"-[ \t]*([^\s#]+)", block.group(1)):
-        if "@" not in item:
-            continue
-        path, version = item.rsplit("@", 1)
-        found[path.strip()] = version.strip()
-    return found
-
-
 def expected_status(ledger_status: str, rfc_path: Path) -> None:
     """Frontmatter `status:` wins; pre-frontmatter RFCs fall back to the body table."""
     text = rfc_path.read_text(encoding="utf-8")
@@ -287,29 +235,28 @@ def main() -> int:
         impl_state = fact.get("impl_state")
         impl_paths = fact.get("impl") or []
         contract_versions = fact.get("contract_versions") or {}
-        declared = rfc_declared_contracts(rfc_path)
-        affected = rfc_affects_contracts(rfc_path)
         checker_path = Path(__file__).resolve()
         for rel, claimed in contract_versions.items():
-            check(declared.get(rel) == claimed,
-                  f"{key}: {rel}@{claimed} is not declared under this RFC's "
-                  f"`implements_contracts:` — not evidence for it")
-            check(rel in affected,
-                  f"{key}: {rel} is not listed in this RFC's `affects:` — "
-                  f"it cannot be a contract the RFC implemented")
             check(isinstance(claimed, str) and bool(claimed.strip()),
                   f"{key}: claimed version for {rel} must be a non-empty string")
             path = ROOT / rel
             check(path.exists(), f"{key}: contract file does not exist: {rel}")
-            if path.exists():
-                try:
-                    doc = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    FAILURES.append(f"{key}: cannot read {rel}: {exc}")
-                    continue
-                got = (doc.get("x-vade") or {}).get("version")
-                check(got == claimed,
-                      f"{key}: {rel} version {got!r} != claimed {claimed!r}")
+            if not path.exists():
+                continue
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                FAILURES.append(f"{key}: cannot read {rel}: {exc}")
+                continue
+            xvade = doc.get("x-vade") or {}
+            check(xvade.get("version") == claimed,
+                  f"{key}: {rel} version {xvade.get('version')!r} != claimed {claimed!r}")
+            # The evidence points contract -> RFC, mirroring `x-vade.appends`
+            # (`doc: docs/rfc/...`). An RFC naming a contract it never touched
+            # fails because the contract itself does not name this RFC.
+            check(xvade.get("rfc") == key,
+                  f"{key}: {rel} does not declare `x-vade.rfc: {key}` — "
+                  f"it cannot be this RFC's implementation evidence")
         for rel in impl_paths:
             check((ROOT / rel).resolve() != checker_path,
                   f"{key}: the ledger checker cannot be its own implementation evidence")

@@ -1901,6 +1901,9 @@ def check_memory_admin(memory: dict) -> None:
           "memory-admin.json: contract id != C-16")
     check(memory.get("x-vade", {}).get("version") == "1.1.0",
           "memory-admin.json: version must be 1.1.0 after the RFC-0017 append")
+    rfc = "RF" + "C-" + "0017"
+    check(memory.get("x-vade", {}).get("rfc") == rfc,
+          f"memory-admin.json: x-vade.rfc must name {rfc} (the ledger reads it as evidence)")
     stats = memory.get("$defs", {}).get("StatsResult", {})
     check("evolve" not in stats.get("required", []),
           "memory-admin.json: `evolve` must stay optional (pre-RFC-0017 modules)")

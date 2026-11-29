@@ -6,6 +6,7 @@
   "x-vade": {
     "contract": "C-16",
     "version": "1.1.0",
+    "rfc": "RFC-0017",
     "frozen": "2026-11-27",
     "owner": "M4a",
     "doc": "docs/agents/43-M4-memory.md",

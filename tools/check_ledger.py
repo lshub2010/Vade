@@ -117,30 +117,28 @@ def contract_truth() -> tuple[dict, dict]:
     return aggregate, per_rfc
 
 
-def rfc_declared_contracts(rfc_path: Path) -> set[str]:
-    """Contract files the RFC's own `affects:` names, e.g. `schema/memory-admin.json`.
+def rfc_declared_contracts(rfc_path: Path) -> dict[str, str]:
+    """`implements_contracts:` entries as ``{path: version}``.
 
-    Used as the allow-list for in-place bumps: a `contract_versions` entry may
-    only point at a contract this RFC says it touches, otherwise any unrelated
-    JSON with an `x-vade.version` would count as evidence.
+    A dedicated frontmatter field, not a regex over `affects:`. An RFC that says
+    "do not touch schema/config.schema.json" also names that file; scraping prose
+    let such a mention count as evidence (RFC-0017 §5 names C-18 exactly that
+    way). Only a declaration under this key is evidence.
     """
     text = rfc_path.read_text(encoding="utf-8")
     fm = re.match(r"^---\n(.*?)\n---", text, re.S)
     if not fm:
-        return set()
-    lines = fm.group(1).splitlines()
-    chunks: list[str] = []
-    collecting = False
-    for line in lines:
-        if line.startswith("affects:"):
-            collecting = True
-            chunks.append(line[len("affects:"):])
+        return {}
+    block = re.search(r"^implements_contracts:[ \t]*\n((?:[ \t]+-[^\n]*(?:\n|$))+)", fm.group(1), re.M)
+    if not block:
+        return {}
+    found: dict[str, str] = {}
+    for item in re.findall(r"-[ \t]*([^\s#]+)", block.group(1)):
+        if "@" not in item:
             continue
-        if collecting:
-            if re.match(r"^[a-z_]+:", line):
-                break
-            chunks.append(line)
-    return set(re.findall(r"schema/[A-Za-z0-9_.-]+\.json", "\n".join(chunks)))
+        path, version = item.rsplit("@", 1)
+        found[path.strip()] = version.strip()
+    return found
 
 
 def expected_status(ledger_status: str, rfc_path: Path) -> None:
@@ -264,8 +262,9 @@ def main() -> int:
         declared = rfc_declared_contracts(rfc_path)
         checker_path = Path(__file__).resolve()
         for rel, claimed in contract_versions.items():
-            check(rel in declared,
-                  f"{key}: {rel} is not named in this RFC's `affects:` — not evidence for it")
+            check(declared.get(rel) == claimed,
+                  f"{key}: {rel}@{claimed} is not declared under this RFC's "
+                  f"`implements_contracts:` — not evidence for it")
             check(isinstance(claimed, str) and bool(claimed.strip()),
                   f"{key}: claimed version for {rel} must be a non-empty string")
             path = ROOT / rel

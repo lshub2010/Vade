@@ -383,3 +383,21 @@ def test_stats_has_no_evolve_key_for_a_module_that_predates_rfc_0017(env):
         assert "evolve" not in response.json()
 
     asyncio.run(scenario())
+
+
+def test_stats_keeps_evolve_null_as_disabled_not_as_an_old_module(env):
+    """RFC-0017 A1: null must survive `_stats`, or the page says "module too old"."""
+    ctx, port, app = env
+    port.stats_payload = {
+        "global_count": 0, "global_limit": 10, "staging_count": 0,
+        "archived_count": 0, "oldest_at": None, "evolve": None,
+    }
+
+    async def scenario():
+        token = await _device_token(app, ctx)
+        response = await client_for(app).get("/admin/api/memory/stats", headers=bearer(token))
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert "evolve" in body and body["evolve"] is None
+
+    asyncio.run(scenario())

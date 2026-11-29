@@ -184,9 +184,15 @@ def _stats(result: Mapping[str, Any]) -> dict[str, Any]:
         "archived_count": int(result.get("archived_count") or 0),
         "oldest_at": result.get("oldest_at"),
     }
-    evolve = result.get("evolve")
-    if isinstance(evolve, Mapping):
-        stats["evolve"] = {key: evolve.get(key) for key in _EVOLVE_KEYS}
+    if "evolve" in result:
+        evolve = result.get("evolve")
+        if evolve is None:
+            # RFC-0017 A1: evolve disabled. `null` and "this module predates
+            # RFC-0017" are different states — the page words them differently,
+            # so dropping the null here made a disabled deployment look old.
+            stats["evolve"] = None
+        elif isinstance(evolve, Mapping):
+            stats["evolve"] = {key: evolve.get(key) for key in _EVOLVE_KEYS}
     return stats
 
 

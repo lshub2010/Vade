@@ -154,7 +154,7 @@ result = await client.request("module/register", app.manifest(), timeout=15.0)
 ### 4.3 实现落点（供后续棒参考，本提案不实现）
 
 1. `Vade-module-memory/src/memory_module/rpc.py`：`memory/admin_stats` 的组装处附加 `evolve` 块；`enabled=false` 时给 `null`。
-2. `core/vade/admin/memory.py:256` 的 `_stats()`：透传（现在它已经把模块返回的 dict 原样给前端，确认无需改动）。
+2. `core/vade/admin/memory.py` 的 `_stats()`：**必须改**——它原本只挑五个计数、丢弃其余键，`evolve` 会被静默丢掉（含 `null`，会把「已关闭」误显示成「模块太旧」）。改为白名单透传。
 3. `admin-ui/src/pages/MemoryPage.tsx`：在计数卡片旁加一行状态（`configured ? "已连接 <model_id>" : "未连接上游 —— 四个触发器按纯规则运行"`）。
 4. `core/vade/loop/ports.py:93` 的 `MemoryPort.admin_stats` 类型注释补一句。
 
@@ -165,7 +165,7 @@ result = await client.request("module/register", app.manifest(), timeout=15.0)
 | 未升级的模块 | 不返回 `evolve` ⇒ 契约里该块**可选**，core 与页面按「未知」处理（显示「模块版本不支持该信息」而不是「未连接」） |
 | 已升级的模块 + 未升级的 core | core 原样透传 dict，前端忽略未知字段 |
 | 已升级的模块 + 已升级的 core | 正常展示 |
-| `tools/check_contracts.py` | 需为 C-16 加一条「`evolve` 块存在且 `read_only` 为 const true、`api_key_env` 无 `key`/`secret` 字样以外的值域」的断言；版本钉追加 1.1.0（**只追加**，1.0.0 原样保留） |
+| `tools/check_contracts.py` | 需为 C-16 加一条「`evolve` 块存在且 `read_only` 为 const true、`api_key_env` 无 `key`/`secret` 字样以外的值域」的断言；版本钉改为 1.1.0（C-16 顶部版本只有当前值，不留 1.0.0 分支） |
 | `tools/check_ledger.py` | C-16 不是 RFC 表里的行（本表只管 C-05/C-06 的 append 块），`appends_rpc` 仍 13；无需改 |
 
 ## 6. 为什么「连接配置不进 C-18」要写成契约级结论

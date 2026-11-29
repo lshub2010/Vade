@@ -119,6 +119,31 @@ function MemoryRow({
   );
 }
 
+function evolveStatus(stats: MemoryStats): { value: string; hint: string } {
+  if (!('evolve' in stats)) {
+    return { value: '未上报', hint: '该模块版本不支持连接信息（RFC-0017）' };
+  }
+  const evolve = stats.evolve;
+  if (!evolve) {
+    return { value: '已关闭', hint: 'MEMORY_EVOLVE_ENABLED=0，四个触发器不运行' };
+  }
+  if (!evolve.configured) {
+    return {
+      value: '未连接上游',
+      hint: '四个模型触发器按纯规则运行；检查 MEMORY_EVOLVE_LLM_BASE_URL',
+    };
+  }
+  const hint = [
+    evolve.base_url,
+    evolve.key_present ? null : `密钥变量 ${evolve.api_key_env} 为空`,
+    evolve.label && evolve.label !== evolve.model_id ? `成本标签 ${evolve.label}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return { value: `已连接 ${evolve.model_id ?? '未知模型'}`, hint };
+}
+
+
 export function MemoryPage(): ReactElement {
   const { readOnly } = useAuth();
   const [applied, setApplied] = useState<MemoryFilters>(defaultMemoryFilters);
@@ -306,6 +331,7 @@ export function MemoryPage(): ReactElement {
   const filtered = isFiltered(applied);
   const limit = applied.limit;
   const globalCount = stats?.global_count ?? 0;
+  const evolveState = stats ? evolveStatus(stats) : null;
   const globalLimit = stats?.global_limit ?? 0;
   const atLimit = globalLimit > 0 && globalCount >= globalLimit;
   const usedPercent = globalLimit > 0 ? Math.min(100, Math.round((globalCount / globalLimit) * 100)) : 0;
@@ -395,6 +421,11 @@ export function MemoryPage(): ReactElement {
             <span className="memory-stat-hint">
               {stats.oldest_at === null ? '空库' : absoluteTime(stats.oldest_at)}
             </span>
+          </div>
+          <div className="memory-stat">
+            <span className="memory-stat-label">自进化模型连接</span>
+            <span className="memory-stat-value">{evolveState?.value ?? '—'}</span>
+            <span className="memory-stat-hint">{evolveState?.hint ?? ''}</span>
           </div>
         </div>
       ) : null}

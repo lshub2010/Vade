@@ -1195,6 +1195,8 @@ v1.16 及更早只有零散提及（“监听、TLS、policy 超时、audit 保�
 3. 优先级：`CLI > env > data/config.overrides.json > core.toml > 默认值`。页面写入只落 `overrides.json`，**永不回写 `core.toml`**——否则升级覆盖、diff 冲突、审计都说不清。
 4. 密钥类只接受**环境变量名**，`core.toml` 出现字面量 `api_key = "sk-…"` 直接拒绝启动（`21-C2:89`）。
 
+**为什么 `[evolve]` 里没有上游连接配置**（RFC-0017）：C-18 只描述 core 自己的配置，而 core 不下发配置给模块（`core_to_module` 没有配置通道）。模块的连接信息属于模块私有运行时配置，走模块自己的环境变量——与 `MEMORY_EMBEDDING_BASE_URL` 完全同构。想让它在管理面可见，走 C-16 `memory/admin_stats` 的只读 `evolve` 块；想让它可以热改，必须先有 `module/config` 通道（RFC-0017 §8），不能靠往 C-18 加键——那会得到一个「页面能改、进程读不到」的死键。
+
 **`[core]` / `[tls]` / `[policy]` / `[audit]`**
 
 | 键 | 默认 | 生效 | 所有者 |

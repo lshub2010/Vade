@@ -225,19 +225,37 @@ def main() -> int:
             FAILURES.append(f"{key}: missing from the LEDGER facts block")
             continue
 
-        # impl_state sanity vs contract evidence. C-16 evolves in place via
-        # `x-vade.version` (RFC-0017) and registers no C-05 append block, so a
-        # verified impl path is the evidence there — an empty one still may not
-        # claim "已实现".
+        # impl_state sanity vs contract evidence. Two kinds of evidence:
+        #   * a C-05 append block (per_rfc), or
+        #   * an in-place contract bump declared as `contract_versions`
+        #     (RFC-0017 / C-16 `x-vade.version`) AND verified impl paths.
+        # A path that merely exists proves nothing, so the in-place form must
+        # name the contract file and its exact version, which is re-read here.
         has_appends = key in per_rfc
         impl_state = fact.get("impl_state")
         impl_paths = fact.get("impl") or []
-        if has_appends or impl_paths:
+        contract_versions = fact.get("contract_versions") or {}
+        for rel, claimed in contract_versions.items():
+            path = ROOT / rel
+            check(path.exists(), f"{key}: contract file does not exist: {rel}")
+            if path.exists():
+                try:
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    FAILURES.append(f"{key}: cannot read {rel}: {exc}")
+                    continue
+                got = (doc.get("x-vade") or {}).get("version")
+                check(got == claimed,
+                      f"{key}: {rel} version {got!r} != claimed {claimed!r}")
+        check("tools/check_ledger.py" not in impl_paths,
+              f"{key}: the ledger checker cannot be its own implementation evidence")
+        if has_appends or (impl_paths and contract_versions):
             check(impl_state == "已实现",
                   f"{key}: contract/impl evidence exists, so impl_state must be 已实现, got {impl_state!r}")
         else:
             check(impl_state in EMPTY_IMPL_STATES,
-                  f"{key}: no contract appends or impl paths exist, impl_state {impl_state!r} is not one of {sorted(EMPTY_IMPL_STATES)}")
+                  f"{key}: no contract appends and no verified in-place bump, impl_state {impl_state!r} "
+                  f"is not one of {sorted(EMPTY_IMPL_STATES)}")
 
         # contract adds, re-derived from the schema files.
         for field in ("methods", "events", "manifest_fields"):

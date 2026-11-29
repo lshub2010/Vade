@@ -331,7 +331,7 @@ export function MemoryPage(): ReactElement {
   const filtered = isFiltered(applied);
   const limit = applied.limit;
   const globalCount = stats?.global_count ?? 0;
-  const evolveState = evolveStatus(stats ?? { global_count: 0, global_limit: 0, staging_count: 0, archived_count: 0, oldest_at: null });
+  const evolveState = stats ? evolveStatus(stats) : null;
   const globalLimit = stats?.global_limit ?? 0;
   const atLimit = globalLimit > 0 && globalCount >= globalLimit;
   const usedPercent = globalLimit > 0 ? Math.min(100, Math.round((globalCount / globalLimit) * 100)) : 0;
@@ -424,8 +424,8 @@ export function MemoryPage(): ReactElement {
           </div>
           <div className="memory-stat">
             <span className="memory-stat-label">自进化模型连接</span>
-            <span className="memory-stat-value">{evolveState.value}</span>
-            <span className="memory-stat-hint">{evolveState.hint}</span>
+            <span className="memory-stat-value">{evolveState?.value ?? '—'}</span>
+            <span className="memory-stat-hint">{evolveState?.hint ?? ''}</span>
           </div>
         </div>
       ) : null}

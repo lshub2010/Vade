@@ -225,15 +225,53 @@ def main() -> int:
             FAILURES.append(f"{key}: missing from the LEDGER facts block")
             continue
 
-        # impl_state sanity vs contract evidence.
+        # impl_state sanity vs contract evidence. Two kinds of evidence:
+        #   * a C-05 append block (per_rfc), or
+        #   * an in-place contract bump declared as `contract_versions`
+        #     (RFC-0017 / C-16 `x-vade.version`) AND verified impl paths.
+        # A path that merely exists proves nothing, so the in-place form must
+        # name the contract file and its exact version, which is re-read here.
         has_appends = key in per_rfc
         impl_state = fact.get("impl_state")
-        if has_appends:
+        impl_paths = fact.get("impl") or []
+        contract_versions = fact.get("contract_versions") or {}
+        checker_path = Path(__file__).resolve()
+        for rel, claimed in contract_versions.items():
+            check(isinstance(claimed, str) and bool(claimed.strip()),
+                  f"{key}: claimed version for {rel} must be a non-empty string")
+            path = ROOT / rel
+            check(path.exists(), f"{key}: contract file does not exist: {rel}")
+            if not path.exists():
+                continue
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                FAILURES.append(f"{key}: cannot read {rel}: {exc}")
+                continue
+            xvade = doc.get("x-vade") or {}
+            check(xvade.get("version") == claimed,
+                  f"{key}: {rel} version {xvade.get('version')!r} != claimed {claimed!r}")
+            # The evidence points contract -> RFC, mirroring `x-vade.appends`
+            # (`doc: docs/rfc/...`). An RFC naming a contract it never touched
+            # fails because the contract itself does not name this RFC.
+            check(xvade.get("rfc") == key,
+                  f"{key}: {rel} does not declare `x-vade.rfc: {key}` — "
+                  f"it cannot be this RFC's implementation evidence")
+        for rel in impl_paths:
+            check((ROOT / rel).resolve() != checker_path,
+                  f"{key}: the ledger checker cannot be its own implementation evidence")
+        if contract_versions and impl_paths:
+            # In-place contract work lives in the contract or the runtime; a
+            # random existing doc must not be able to vouch for "已实现".
+            check(any(rel.startswith(("core/vade/", "schema/")) for rel in impl_paths),
+                  f"{key}: in-place contract claim needs an impl path under core/vade/ or schema/")
+        if has_appends or (impl_paths and contract_versions):
             check(impl_state == "已实现",
-                  f"{key}: contracts register appends for it, so impl_state must be 已实现, got {impl_state!r}")
+                  f"{key}: contract/impl evidence exists, so impl_state must be 已实现, got {impl_state!r}")
         else:
             check(impl_state in EMPTY_IMPL_STATES,
-                  f"{key}: no contract appends exist, impl_state {impl_state!r} is not one of {sorted(EMPTY_IMPL_STATES)}")
+                  f"{key}: no contract appends and no verified in-place bump, impl_state {impl_state!r} "
+                  f"is not one of {sorted(EMPTY_IMPL_STATES)}")
 
         # contract adds, re-derived from the schema files.
         for field in ("methods", "events", "manifest_fields"):
@@ -243,7 +281,6 @@ def main() -> int:
               f"{key}.append_versions: LEDGER {fact.get('append_versions')} != contracts {per_rfc.get(key, {}).get('append_versions', {})}")
 
         # implementation paths must exist; empty only when impl_state allows it.
-        impl_paths = fact.get("impl") or []
         if not impl_paths:
             check(impl_state in EMPTY_IMPL_STATES,
                   f"{key}: empty impl list but impl_state is {impl_state!r}")

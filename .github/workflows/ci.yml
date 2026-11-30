@@ -48,6 +48,51 @@ jobs:
           python docs/check_docs.py
           python tools/check_ledger.py
 
+  # T3 真模块 e2e：拉起真 core + 真 model/echo 模块，跑一轮「模型一次返回四个
+  # tool_calls → core 逐个执行 → 结果回传 → 回合完成」。以前只能手动跑，
+  # sdk/python/tests/t3_model_tools_e2e.py 文件名不以 test_ 开头，pytest 不收。
+  #
+  # MODULE_REF 固定到发布 tag：模块协议必须与 core 同代。发版时随 7 个模块仓
+  # 的 tag 一起 bump；tag 不存在就失败（顺序错了要立刻知道，不要静默退 main）。
+  t3-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MODULE_REF: v0.1.0-beta.3
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install Python deps
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Build protocol core (.so)
+        run: |
+          cd protocol/core
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --features uniffi --lib -j 2
+          cp target/debug/libvade_protocol.so python/
+
+      - name: Check out the two real modules
+        run: |
+          git clone --depth 1 --branch "$MODULE_REF" \
+            https://github.com/lshub2010/Vade-module-model.git ../Vade-module-model
+          git clone --depth 1 --branch "$MODULE_REF" \
+            https://github.com/lshub2010/Vade-module-echo.git ../Vade-module-echo
+
+      - name: T3 real-module e2e
+        env:
+          PYTHONPATH: core:protocol/core/python
+          VADE_MODEL_DIR: ${{ github.workspace }}/../Vade-module-model
+          VADE_ECHO_DIR: ${{ github.workspace }}/../Vade-module-echo
+        run: python sdk/python/tests/t3_model_tools_e2e.py
+
   admin-ui:
     runs-on: ubuntu-latest
     timeout-minutes: 15

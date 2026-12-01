@@ -13,6 +13,7 @@ The four slots C3 owns are created by `slots.install_slots(app)`.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
 import pkgutil
@@ -26,6 +27,7 @@ from .identity.pairing import PairingStore
 from .identity.store import Identity, load_or_create
 from .identity.whitelist import Whitelist
 from .registry.api import RegistryAPI
+from .registry.config_push import filter_values, revision_for
 from .registry.manifest import ManifestError, validate_manifest
 from .registry.table import Registry
 from .slots import install_slots
@@ -62,6 +64,12 @@ class App:
         #: `NOT_FOUND`, and `_LazyMemory` turns that into an empty prompt
         #: section rather than a failed turn.
         self.memory_port: Any = None
+        #: RFC-0018: `module_id` -> config values to push. Empty until the C-18
+        #: `[modules.<id>]` table lands; tests inject `module_config_source`.
+        self.module_config_source: Any = None
+        #: RFC-0018: `(module_id, instance_id)` -> last revision sent, so a
+        #: reconnect resends the same revision instead of resetting state.
+        self._config_revisions: dict[tuple[str, str], int] = {}
         self.started = False
 
     # ------------------------------------------------------------------ lifecycle
@@ -361,11 +369,97 @@ class App:
         breaker = getattr(router, "breaker", None)
         if breaker is not None:
             breaker.reset(manifest.module_id, manifest.instance_id)
+        # RFC-0018: after the module is in the table, hand it the configuration
+        # it declared. A reconnect resends the SAME revision (see
+        # `revision_for(..., bump=False)`), so already-correct runtime state is
+        # not reset; the module ignores a revision it has applied.
+        self._schedule_config_push(connection, manifest)
         return {
             "accepted": registration.accepted,
             "session_id": registration.session_id,
             "tool_names": list(registration.tool_names),
         }
+
+    def _schedule_config_push(self, connection: Any, manifest: Any) -> None:
+        """Fire `module/config` as a task: `register_module` is sync by design.
+
+        The registration result must not wait on a push (the module may be slow
+        to apply it), and a failure must not turn a good registration into an
+        error — the task swallows its own exceptions inside
+        `push_module_config`.
+        """
+        try:
+            task = asyncio.get_running_loop().create_task(
+                self.push_module_config(connection, manifest)
+            )
+            # A background task's exception is otherwise only printed by the
+            # loop's "never retrieved" handler, long after registration.
+            task.add_done_callback(_log_config_push_failure)
+        except RuntimeError:
+            # No running loop (a unit test calling register_module directly):
+            # the push is best-effort, so skipping it is correct.
+            return
+
+    async def push_module_config(self, connection: Any, manifest: Any) -> None:
+        """Send `module/config` when the module declared keys core has values for.
+
+        Never raises: a config push is best-effort. A module that cannot apply a
+        value logs it itself; registration must not fail because of it.
+        """
+        declared = getattr(manifest, "config_schema", None) or {}
+        if not declared:
+            return  # module accepts nothing pushed (every pre-RFC-0018 module)
+        configured = self.module_config(manifest.module_id)
+        if not configured:
+            return
+        values, rejected = filter_values(declared, configured)
+        for key, reason in rejected:
+            self._audit_config(manifest, key, reason)
+        if not values:
+            return
+        key = (manifest.module_id, manifest.instance_id)
+        previous = self._config_revisions.get(key)
+        revision = revision_for(previous, bump=previous is None)
+        self._config_revisions[key] = revision
+        try:
+            await connection.notify(
+                "module/config", {"revision": revision, "values": values}
+            )
+        except Exception as exc:  # best-effort: the link may already be closing
+            log.warning(
+                "module/config push failed",
+                extra={"code": None, "msg": f"{type(exc).__name__}: {exc}"},
+            )
+
+    def module_config(self, module_id: str) -> dict[str, Any]:
+        """Configured values for one module, from `[modules.<id>]` (C-18, later).
+
+        Returns `{}` until the C-18 `[modules]` table lands: RFC-0018 defines the
+        channel first, the source second. An override hook keeps the channel
+        testable without inventing config keys the schema would reject.
+        """
+        source = getattr(self, "module_config_source", None)
+        if callable(source):
+            return dict(source(module_id) or {})
+        return {}
+
+    def _audit_config(self, manifest: Any, key: str, reason: str) -> None:
+        writer = getattr(self, "audit_writer", None)
+        if writer is None:
+            return
+        try:
+            writer.record({
+                "kind": "module.config_rejected",
+                "status": "ok",
+                "extra": {
+                    "module_id": manifest.module_id,
+                    "instance_id": manifest.instance_id,
+                    "key": key,
+                    "reason": reason,
+                },
+            })
+        except Exception:  # an audit sink must never break registration
+            log.warning("module/config audit failed", extra={"code": None, "msg": key})
 
     def _paired_devices(self, fingerprint: str) -> frozenset[str]:
         """`module#instance` names the whitelist pairs this key to.
@@ -396,6 +490,18 @@ class App:
         except VadeError as exc:
             return RpcError(exc.code, exc.message)
         return {"accepted": True, "cap_epoch": epoch, "tool_names": list(manifest.tool_names)}
+
+
+def _log_config_push_failure(task: Any) -> None:
+    """Surface a crashed config push without failing the registration."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.warning(
+            "module/config push crashed",
+            extra={"code": None, "msg": f"{type(exc).__name__}: {exc}"},
+        )
 
 
 def make_rpc_handler(app: App) -> Any:

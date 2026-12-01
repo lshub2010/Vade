@@ -205,3 +205,29 @@ class _RpcError(Exception):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(f"{code}: refused")
+
+
+async def test_on_config_applies_a_revision_and_ignores_a_missing_handler():
+    """RFC-0018: `module/config` is a notification; applying it never raises."""
+    app = ModuleApp("com.example.cfg", "1.0.0", instance_id="main")
+    seen: list[tuple[int, dict]] = []
+
+    app.on_config(lambda revision, values: seen.append((revision, dict(values))) or True)
+    assert await app.dispatch_config(4, {"k": "v"}) == {"applied": True}
+    assert seen == [(4, {"k": "v"})]
+
+    bare = ModuleApp("com.example.bare", "1.0.0", instance_id="main")
+    assert await bare.dispatch_config(1, {"k": "v"}) == {"applied": False, "reason": "no_handler"}
+
+
+async def test_an_async_config_handler_is_awaited():
+    app = ModuleApp("com.example.cfg2", "1.0.0", instance_id="main")
+    applied: list[int] = []
+
+    async def handler(revision, values):
+        applied.append(revision)
+        return True
+
+    app.on_config(handler)
+    assert await app.dispatch_config(9, {}) == {"applied": True}
+    assert applied == [9]

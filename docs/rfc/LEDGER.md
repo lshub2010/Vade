@@ -12,13 +12,13 @@
 | C-05 方法数 | ui_to_core **37** / core_to_module **7** / module_to_core **6**，三方向合计 **50** | 同上 |
 | RFC-0015 append 块 | `x-vade.appends` 第 **11** 块（C-05 **1.6.0**，`adds=["ui/modules"]`，`rewrites: none`）。原先的 `x-vade.rfc0015_pending` 占位块已在本棒（`s-rfc0015-register`）转正后删除 | `schema/rpc.json` |
 | RFC-0016 append 块 | `x-vade.appends` 第 **12** 块（C-05 **1.7.0**，`adds=["ui/blob.token"]`，`rewrites: none`）；顶部 version 同批 1.6.0 → 1.7.0，`http_endpoints.auth.device` 注记改为点名铸造方法 | `schema/rpc.json` |
-| f15 bounded snapshot | **无 append 块**：f15 自身不升版、不删声明字段（顶部现 **1.8.0** 是 0.0.3 `model/discover` 的 append，与 f15 无关）；正文只传一份——text-only 行的 `parts` 与每个 turn 的 `user_text` 不上 wire，由快照级 `x-vade.dedup`（`{version, elided[], fallback{}}`）显式声明并给回退链（`parts` → `content`；`user_text` → `user_message_id`/`messages[].turn_id`）；`check_ledger` 重算 `appends_rpc`（现 13，f15 自身不占块） | `schema/rpc.json`、`core/vade/session/manager.py` |
-| 0.0.3 model/discover append 块 | `x-vade.appends` 第 **13** 块（C-05 **1.8.0**，`adds=["model/discover"]`，`rewrites: none`）。无 RFC 承载——0.0.3 的发现工作由设计记录 `docs/release/0.0.3-discovery.md` 跟踪，故 §2 主表没有对应行（`check_ledger` 的 per-RFC `adds` 重算不受影响） | `schema/rpc.json` |
+| f15 bounded snapshot | **无 append 块**：f15 自身不升版、不删声明字段（顶部现 **1.8.0** 是 0.0.3 `model/discover` 的 append，与 f15 无关）；正文只传一份——text-only 行的 `parts` 与每个 turn 的 `user_text` 不上 wire，由快照级 `x-vade.dedup`（`{version, elided[], fallback{}}`）显式声明并给回退链（`parts` → `content`；`user_text` → `user_message_id`/`messages[].turn_id`）；`check_ledger` 重算 `appends_rpc`（现 14，f15 自身不占块） | `schema/rpc.json`、`core/vade/session/manager.py` |
+| 0.0.3 model/discover append 块 | `x-vade.appends` 第 **13** 块（RFC-0018 的 `module/config` 是第 14 块，其上叠加）（C-05 **1.8.0**，`adds=["model/discover"]`，`rewrites: none`）。无 RFC 承载——0.0.3 的发现工作由设计记录 `docs/release/0.0.3-discovery.md` 跟踪，故 §2 主表没有对应行（`check_ledger` 的 per-RFC `adds` 重算不受影响） | `schema/rpc.json` |
 | RFC-0007 events 块 | `x-vade.appends` 第 **9** 块（C-06 **1.1.0**，`adds=["task.started","task.status","task.progress","task.finished"]`，`rewrites: none`）。**补登记**：四个事件与顶层 `task_states` 自 `404c3f3` 起就在 events.json，但当时 `appends` 还是字符串形态、没有任何块；原 `x-vade.append_rfc0007` 兄弟键保留作史料，块版本与 rpc.json 侧 1.1.0 对齐 | `schema/events.json` |
 | C-06 events.json 顶部 version | **2.0.0** | `schema/events.json` |
 | C-06 事件数 | **34**（含 `turn.state` 枚举条目；不含则 33） | 同上 |
 | C-04 错误码 | **34** | `schema/errors.json` |
-| append 登记块 | rpc.json **13** 块 / events.json **9** 块 / manifest.schema.json **3** 块，合计 **25** | 三文件 `x-vade.appends` |
+| append 登记块 | rpc.json **14** 块 / events.json **9** 块 / manifest.schema.json **4** 块，合计 **27** | 三文件 `x-vade.appends` |
 | 服务端测试 | **1557 passed**（`tmp/f15-contract`，2026-11-22：`PYTHONPATH=core:protocol/core/python pytest core/tests -q` → `1557 passed, 14 warnings in 481.82s (0:08:01)`；按「Rust 大构建禁本地」复用同源预编译 `libvade_protocol.so`，未跑 `cargo build`）。历史：**1203 passed**（`pytest core/tests -q`，worktree `s-blob-impl`，基线 `7941b93`：1165 + 本棒 38 = 32 `test_rpc_token.py` + 5 `test_revoke_purges_tokens.py` + 1 `test_blob_token_ws.py`；`1203 passed, 9 warnings in 526.67s`）。**旧 HEAD `be16ebe` 只做收集计数**：`pytest core/tests -q --collect-only` → 1383 tests collected（`tmp/d2-docs`，2026-11-17）。历史：**1164 passed**（`shots/s-modules-impl/RESULT.md`、`shots/s-rfc0015-register/RESULT.md`，其中 s-rfc0015 基线实跑口径 **1165**，见该报告 §8）；**1089 passed**（2026-11-14 在 `dev_gingshan` 合入 RFC-0003 Q5 后复跑）。本总账初版记录的 **1065** 是 RFC-0014 落地时、RFC-0003 Q5 未合时的数（出处 `core/vade/session/RESULT-rfc0014.md`）。0.0.3 `model/discover` 本棒全量复跑：`PYTHONPATH=core:protocol/core/python .venv/bin/python -m pytest core/tests -q` → **1577 passed, 9 warnings in 353.52s (0:05:53)**（含新增 `core/tests/model/test_discovery_rpc.py` 8 例；单跑 `core/tests/model` 69 passed） | 本人复跑（1203/1383 除外，出处见左） |
 | 契约门禁 | `tools/check_contracts.py` exit 0（`contracts: OK …RFC-0014 session search green, RFC-0016 blob token green…`） | 本人复跑 |
 | docs 门禁 | `docs/check_docs.py` exit 0（12 项，失败 0 项） | 本人复跑 |
@@ -44,6 +44,7 @@
 | RFC-0015 | 模块清单通道：`ui/modules`（一次拉全量模块与页面入口、`revision` 单调、`module.status` 作失效边） | proposed | **已实现**（契约登记：`x-vade.appends` 第 **11** 块 / C-05 **1.6.0**，`adds=["ui/modules"]`、`rewrites: none`；占位块 `x-vade.rfc0015_pending` 已删除。core：`ModulePageService.list_modules()` + `ui/modules` handler，经 `app.session_handlers` 分发。**客户端接线本仓不可核实**（`docs/ALPHA.md` §七 B1 记 2026-11-15 已解除 codec/订阅/组合根三处；此前本行写「未接线」）） | `ui/modules` | 无 | 无（C-06 无新事件、C-04 无新码、C-03/C-18 不动；C-03 的 `display_name` 原先被 `Manifest` dataclass 丢掉，s-modules-impl 补上，`ui/modules` 的 `display_name` 依赖它） | rpc.json **1.6.0**（append 块，`rewrites: none`） | `core/vade/modulepage/service.py`、`core/vade/modulepage/rpc.py`、`core/vade/modulepage/__init__.py`、`core/vade/registry/manifest.py` | 32 passed（`core/tests/uipage/test_list_modules.py` 17 + `test_list_modules_auth.py` 8 + `test_list_modules_limits.py` 6 + `core/tests/e2e/test_ui_modules_ws.py` 1；全量 1164 passed，出处 `shots/s-modules-impl/RESULT.md`、`shots/s-rfc0015-register/RESULT.md`） | 12/0 |
 | RFC-0016 | 附件上传的设备凭据铸造：`ui/blob.token`（补上 RFC-0004 §4.5 漏登记的方法，原生配对设备凭此上传并提交附件） | proposed | **已实现**（契约登记：`x-vade.appends` 第 **12** 块 / C-05 **1.7.0**，`adds=["ui/blob.token"]`、`rewrites: none`；顶部 1.6.0→1.7.0。core：`BlobTokenRPC`（严格参数 / cookie 拒 / 绑 `connection.device_id`）经 `handler_providers` 双路发布；Q7 拍板落地：Bearer 读面按设备隔离（`stat()` 不再看 `read_scope`）；Q4 接线：解绑设备即清 token（`Whitelist.revoke` 回调扩成 `(fingerprint, removed_ids)`，`App._revoke_connection` 调 `BlobService.revoke_device`）。**客户端三态（A11）在 vade-client，本仓不核实**；core 侧交付 dispatch 形状断言） | `ui/blob.token` | 无 | 无 | rpc.json **1.7.0**（append 块，`rewrites: none`） | `core/vade/blob/rpc.py`、`core/vade/blob/__init__.py`、`core/vade/blob/service.py`、`core/vade/app.py`、`core/vade/identity/whitelist.py` | 新增 32 passed（`core/tests/blob/test_rpc_token.py` 32 例含 A1–A11 + 拍板 Q1/Q3/Q7）+ 5 passed（`core/tests/identity/test_revoke_purges_tokens.py`）+ 1 passed（`core/tests/e2e/test_blob_token_ws.py` 真 socket：Noise 铸 token → HTTP 上传 → `ui/submit` → 新连接 `ui/attach` 取回）；全量见 §1（出处 `shots/s-blob-impl/RESULT.md`） | 12/0 |
 | RFC-0017 | 让记忆自进化的模型连接可见：C-16 `memory/admin_stats` 追加 `evolve` 只读块（并说明为什么这条路进不了 C-18） | proposed | 已实现（C-16 1.1.0 + `Vade-module-memory`；frontmatter `stage` 自述一致） | 无 | 无 | C-16 `$defs.StatsResult` 追加可选 `evolve` 块（`x-vade.version` 1.0.0 → **1.1.0**）；**C-18 一个字节不改**（理由见 RFC §3：core 无配置下发通道，加键即死键） | 无（C-16 走 `x-vade.version` 就地演进，不占 C-05 append 块） | `schema/memory-admin.json`、`core/vade/admin/memory.py`、`Vade-module-memory` 的 `rpc.py`/`server.py` | core 15、模块 19 | 8/0 |
+| RFC-0018 | 模块配置热更新通道：`module/config` 通知 + `capabilities.config` 声明 + SDK `on_config` | proposed | 契约已登记、实现未落地（frontmatter `stage` 自述「提案（未实现）」） | `module/config` | 无 | C-05 `directions.core_to_module` 追加通知方法；C-03 `capabilities.config` 可选（不升版）；**C-18 不动** | C-05 1.9.0 | `schema/rpc.json`、`schema/manifest.schema.json` | 未实施 | 9/0 |
 
 > 「验收」列 = 验收表条目行数 / 已勾选数。**全部 16 份 RFC 的验收表均无勾选列，机械计数 `[x]` 均为 0**——「已勾选」这回事在本仓从不存在过，勿再说「验收已勾完」。
 > append 版本是**块级**登记版本（append-per-minor 纪律），与契约**顶部**版本（C-05 现 1.7.0 / C-06 现 2.0.0）是两个东西；RFC-0013 两个块都是 1.2.0 但顶部版本不动，这是设计而非错误，但口头汇报极易混——见 §4-4。
@@ -53,16 +54,16 @@
 ```json
 {
   "aggregate": {
-    "rpc_version": "1.8.0",
-    "rpc_methods_by_direction": {"module_to_core": 6, "core_to_module": 7, "ui_to_core": 37},
-    "rpc_methods_total": 50,
+    "rpc_version": "1.9.0",
+    "rpc_methods_by_direction": {"module_to_core": 6, "core_to_module": 8, "ui_to_core": 37},
+    "rpc_methods_total": 51,
     "events_version": "2.0.0",
     "events_total_incl_turn_state": 34,
     "events_total_excl_turn_state": 33,
     "error_codes": 34,
-    "appends_rpc": 13,
+    "appends_rpc": 14,
     "appends_events": 9,
-    "appends_manifest": 3
+    "appends_manifest": 4
   },
   "rfcs": {
     "RFC-0001": {"status": "已实施（C3d，待 C2 追认）", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": ["subscriptions"], "append_versions": {"manifest.schema.json": "1.0.0"}, "impl": ["core/vade/registry/manifest.py"], "acceptance_rows": 0, "acceptance_checked": 0},
@@ -81,6 +82,7 @@
     "RFC-0014": {"status": "proposed", "impl_state": "已实现", "methods": ["session/search"], "events": [], "manifest_fields": [], "append_versions": {"rpc.json": "1.5.0"}, "impl": ["core/vade/session/search.py", "core/vade/session/sqlite_store.py", "core/vade/session/rpc.py", "core/vade/session/manager.py"], "acceptance_rows": 14, "acceptance_checked": 0},
     "RFC-0015": {"status": "proposed", "impl_state": "已实现", "methods": ["ui/modules"], "events": [], "manifest_fields": [], "append_versions": {"rpc.json": "1.6.0"}, "impl": ["core/vade/modulepage/service.py", "core/vade/modulepage/rpc.py", "core/vade/modulepage/__init__.py", "core/vade/registry/manifest.py"], "acceptance_rows": 12, "acceptance_checked": 0},
     "RFC-0016": {"status": "proposed", "impl_state": "已实现", "methods": ["ui/blob.token"], "events": [], "manifest_fields": [], "append_versions": {"rpc.json": "1.7.0"}, "impl": ["core/vade/blob/rpc.py", "core/vade/blob/__init__.py", "core/vade/blob/service.py", "core/vade/app.py", "core/vade/identity/whitelist.py", "tools/check_contracts.py"], "acceptance_rows": 12, "acceptance_checked": 0},
+    "RFC-0018": {"status": "proposed", "impl_state": "已实现", "methods": ["module/config"], "events": [], "manifest_fields": ["capabilities.config"], "append_versions": {"rpc.json": "1.9.0", "manifest.schema.json": "1.0.0"}, "impl": ["schema/rpc.json", "schema/manifest.schema.json"], "acceptance_rows": 9, "acceptance_checked": 0},
     "RFC-0017": {"status": "proposed", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": [], "append_versions": {}, "contract_versions": {"schema/memory-admin.json": "1.1.0"}, "impl": ["schema/memory-admin.json", "core/vade/admin/memory.py"], "acceptance_rows": 8, "acceptance_checked": 0}
   }
 }

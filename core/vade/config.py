@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -132,30 +133,125 @@ def _coerce(value: Any, leaf: Mapping[str, Any], key: str) -> Any:
     return value
 
 
-def _leaf_schema(schema: Mapping[str, Any], dotted: str) -> Mapping[str, Any] | None:
-    node: Mapping[str, Any] = schema
-    for part in dotted.split("."):
-        if part == "tool_risk":
-            pass
-        props = node.get("properties")
-        if not props or part not in props:
-            # Free-form tables (policy.tool_risk.<module>.<tool>) have no leaf.
-            return None
-        node = props[part]
-    return node
+def _matches_type(value: Any, name: str | None) -> bool:
+    """Schema type check; `bool` is never an `integer` (JSON Schema rule)."""
+    if name == "object":
+        return isinstance(value, Mapping)
+    if name == "array":
+        return isinstance(value, list)
+    if name == "string":
+        return isinstance(value, str)
+    if name == "boolean":
+        return isinstance(value, bool)
+    if name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if name == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if name == "null":
+        return value is None
+    return True
 
 
-def _deep_merge(base: dict[str, Any], overlay: Mapping[str, Any], *, source: str, schema: Mapping[str, Any], prefix: str = "") -> None:
-    """Merge overlay into base, rejecting unknown keys with a dotted path."""
+def _child_schema(node: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
+    """Schema for one key of `node`'s table, or None when the key is illegal.
+
+    Three sources, in the order JSON Schema applies them: a declared
+    `properties` entry, a `patternProperties` match (the dynamic
+    `[modules."<module_id>"]` table), or an explicit `additionalProperties`
+    schema. An ABSENT `additionalProperties` stays strict on purpose: C-18's
+    contract is that a misspelled key aborts startup, never defaults.
+    """
+    props = node.get("properties") or {}
+    if key in props:
+        return props[key]
+    for pattern, sub in (node.get("patternProperties") or {}).items():
+        if isinstance(sub, Mapping) and re.search(pattern, str(key)):
+            return sub
+    extra = node.get("additionalProperties")
+    if isinstance(extra, Mapping):
+        return extra
+    if extra is True:
+        return {}  # explicitly free-form (`[llm.capabilities]`): any value is legal
+    return None
+
+
+def _free_value(value: Any, node: Mapping[str, Any], dotted: str) -> Any:
+    """One dynamic-table leaf: keep the TOML type, coerce only a string that could not match.
+
+    A `[modules]` leaf declares `["string","integer","number","boolean"]`, so a
+    value like "vendor-small" must stay a string — `_coerce` alone tries the
+    boolean branch first for every string and would reject it.
+    """
+    expected = node.get("type")
+    types = expected if isinstance(expected, list) else [expected] if expected else []
+    if not types or any(_matches_type(value, t) for t in types):
+        return value
+    if isinstance(value, str):
+        return _coerce(value, node, dotted)
+    raise ConfigError(
+        dotted, f"expected {'/'.join(types)}, got {type(value).__name__}", code="INVALID_ARGUMENT"
+    )
+
+
+def _free_table(value: Any, node: Mapping[str, Any], dotted: str, *, source: str) -> dict[str, Any]:
+    """Walk a table whose keys the schema does not enumerate.
+
+    `[modules."com.example.memory"]` and `[policy.tool_risk.<module>]` are the
+    two of these. A key is ONE segment: the module id keeps its dots instead of
+    being split into a path, which is why this cannot reuse the dotted lookups.
+    """
+    if not isinstance(value, Mapping):
+        raise ConfigError(
+            dotted, f"{source}: expected a table, got {type(value).__name__}", code="INVALID_ARGUMENT"
+        )
+    out: dict[str, Any] = {}
+    for key, sub in value.items():
+        child_dotted = f"{dotted}.{key}"
+        child = _child_schema(node, str(key))
+        if child is None:
+            raise ConfigError(
+                child_dotted, f"unknown key in {source} (spelling errors are not defaulted)"
+            )
+        if isinstance(sub, Mapping) and ("object" in (child.get("type") or ()) or not child.get("type")):
+            out[key] = _free_table(sub, child, child_dotted, source=source)
+        else:
+            out[key] = _free_value(sub, child, child_dotted)
+    return out
+
+
+def _deep_merge(
+    base: dict[str, Any],
+    overlay: Mapping[str, Any],
+    *,
+    source: str,
+    schema: Mapping[str, Any],
+    prefix: str = "",
+    node: Mapping[str, Any] | None = None,
+) -> None:
+    """Merge overlay into base, rejecting unknown keys with a dotted path.
+
+    `node` is the schema for `base`. A key that `_defaults()` never seeded is
+    still legal when the schema names it through `patternProperties` or an
+    explicit `additionalProperties` object — without that branch the documented
+    free-form tables (`[modules]`, `[policy.tool_risk]`) rejected every entry as
+    UNKNOWN_CONFIG_KEY, so RFC-0018's config source could not be written at all.
+    """
+    node = schema if node is None else node
     for key, value in overlay.items():
         dotted = f"{prefix}.{key}" if prefix else key
+        child = _child_schema(node, key)
         if key in base and isinstance(base[key], Mapping):
             if not isinstance(value, Mapping):
                 raise ConfigError(dotted, f"{source}: expected a table, got {type(value).__name__}", code="INVALID_ARGUMENT")
-            _deep_merge(base[key], value, source=source, schema=schema, prefix=dotted)
-        elif key in base:
-            leaf = _leaf_schema(schema, dotted) or {}
-            base[key] = _coerce(value, leaf, dotted)
+            _deep_merge(base[key], value, source=source, schema=schema, prefix=dotted, node=child or {})
+        elif key in base or child is not None:
+            leaf = child or {}
+            types = leaf.get("type")
+            types = types if isinstance(types, list) else [types] if types else []
+            if isinstance(value, Mapping) and (not types or "object" in types):
+                base[key] = _free_table(value, leaf, dotted, source=source)
+            else:
+                base[key] = _free_value(value, leaf, dotted)
         else:
             raise ConfigError(dotted, f"unknown key in {source} (spelling errors are not defaulted)")
 

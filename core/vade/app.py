@@ -17,6 +17,7 @@ import asyncio
 import importlib
 import inspect
 import pkgutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -64,8 +65,9 @@ class App:
         #: `NOT_FOUND`, and `_LazyMemory` turns that into an empty prompt
         #: section rather than a failed turn.
         self.memory_port: Any = None
-        #: RFC-0018: `module_id` -> config values to push. Empty until the C-18
-        #: `[modules.<id>]` table lands; tests inject `module_config_source`.
+        #: RFC-0018: `module_id` -> config values to push. Default source is the
+        #: C-18 1.2.0 `[modules.<module_id>]` table; a callable here overrides it
+        #: (tests, embedders), and `module_config` prefers it.
         self.module_config_source: Any = None
         #: RFC-0018: `(module_id, instance_id)` -> `(last revision sent, values
         #: sent with it)`. The values decide a bump: a reconnect with unchanged
@@ -446,16 +448,24 @@ class App:
             )
 
     def module_config(self, module_id: str) -> dict[str, Any]:
-        """Configured values for one module, from `[modules.<id>]` (C-18, later).
+        """Configured values for one module, from `[modules.<module_id>]` (C-18 1.2.0).
 
-        Returns `{}` until the C-18 `[modules]` table lands: RFC-0018 defines the
-        channel first, the source second. An override hook keeps the channel
-        testable without inventing config keys the schema would reject.
+        The table lookup is by WHOLE key on purpose: a module id is
+        `com.example.memory`, and `config.get("modules." + module_id)` would
+        split it into four path segments and always miss. `Config.section` hands
+        back the raw mapping, so the id keeps its dots.
+
+        `module_config_source`, when set to a callable, wins: tests drive the
+        channel with a plain lambda instead of writing a `core.toml`, and an
+        embedder can override the source without editing the file.
         """
         source = getattr(self, "module_config_source", None)
         if callable(source):
             return dict(source(module_id) or {})
-        return {}
+        table = self.config.section("modules").get(module_id)
+        if not isinstance(table, Mapping):
+            return {}
+        return {str(key): value for key, value in table.items()}
 
     def _audit_config(self, manifest: Any, key: str, reason: str) -> None:
         writer = getattr(self, "audit_writer", None)

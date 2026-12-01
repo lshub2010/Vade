@@ -67,9 +67,12 @@ class App:
         #: RFC-0018: `module_id` -> config values to push. Empty until the C-18
         #: `[modules.<id>]` table lands; tests inject `module_config_source`.
         self.module_config_source: Any = None
-        #: RFC-0018: `(module_id, instance_id)` -> last revision sent, so a
-        #: reconnect resends the same revision instead of resetting state.
-        self._config_revisions: dict[tuple[str, str], int] = {}
+        #: RFC-0018: `(module_id, instance_id)` -> `(last revision sent, values
+        #: sent with it)`. The values decide a bump: a reconnect with unchanged
+        #: values reuses its revision (the module ignores it), while a changed
+        #: value must get the next number — a reused one would be dropped by the
+        #: module's `revision <= applied` check.
+        self._config_pushes: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
         self.started = False
 
     # ------------------------------------------------------------------ lifecycle
@@ -370,9 +373,9 @@ class App:
         if breaker is not None:
             breaker.reset(manifest.module_id, manifest.instance_id)
         # RFC-0018: after the module is in the table, hand it the configuration
-        # it declared. A reconnect resends the SAME revision (see
-        # `revision_for(..., bump=False)`), so already-correct runtime state is
-        # not reset; the module ignores a revision it has applied.
+        # it declared. A reconnect with unchanged values resends the SAME
+        # revision (see `revision_for(..., changed=False)`), so already-correct
+        # runtime state is not reset; a changed value does bump.
         self._schedule_config_push(connection, manifest)
         return {
             "accepted": registration.accepted,
@@ -418,9 +421,11 @@ class App:
         if not values:
             return
         key = (manifest.module_id, manifest.instance_id)
-        previous = self._config_revisions.get(key)
-        revision = revision_for(previous, bump=previous is None)
-        self._config_revisions[key] = revision
+        previous_revision, previous_values = self._config_pushes.get(key, (None, None))
+        # Same values (a reconnect) reuse the revision the module already holds;
+        # any real change gets the next number, or the module drops it as stale.
+        revision = revision_for(previous_revision, changed=values != previous_values)
+        self._config_pushes[key] = (revision, dict(values))
         try:
             await connection.notify(
                 "module/config", {"revision": revision, "values": values}

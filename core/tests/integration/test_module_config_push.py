@@ -120,6 +120,50 @@ def test_a_reconnect_resends_the_same_revision():
     asyncio.run(scenario())
 
 
+def test_a_changed_value_bumps_the_revision_and_reverting_bumps_again():
+    """A reconnect reuses its revision; a new value must never be dropped.
+
+    The module ignores `revision <= config_revision`, so resending revision 1
+    with a new value is invisible. Values are the bump trigger, not the number
+    of registrations.
+    """
+    async def scenario():
+        configured = {"evolve_llm_model": "vendor-small"}
+        app = _app(configured)
+        manifest = _manifest({"evolve_llm_model": {"type": "string"}})
+
+        first = FakeConnection()
+        await _register(app, first, manifest)
+        assert first.notifications[0][1] == {
+            "revision": 1,
+            "values": {"evolve_llm_model": "vendor-small"},
+        }
+
+        # A reconnect with unchanged values keeps the revision.
+        second = FakeConnection()
+        await _register(app, second, manifest)
+        assert second.notifications[0][1]["revision"] == 1
+
+        configured["evolve_llm_model"] = "vendor-large"
+        third = FakeConnection()
+        await _register(app, third, manifest)
+        assert third.notifications[0][1] == {
+            "revision": 2,
+            "values": {"evolve_llm_model": "vendor-large"},
+        }
+
+        # Reverting is a change too: monotonic, never back to 1.
+        configured["evolve_llm_model"] = "vendor-small"
+        fourth = FakeConnection()
+        await _register(app, fourth, manifest)
+        assert fourth.notifications[0][1] == {
+            "revision": 3,
+            "values": {"evolve_llm_model": "vendor-small"},
+        }
+
+    asyncio.run(scenario())
+
+
 def test_a_secret_looking_key_is_rejected_and_audited_not_sent():
     async def scenario():
         recorded: list[dict] = []

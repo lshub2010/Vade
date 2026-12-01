@@ -68,10 +68,12 @@ def test_a_boolean_is_not_a_number():
 
 def test_revision_is_monotonic_and_a_resend_keeps_the_same_number():
     assert revision_for(None) == 1
-    assert revision_for(1) == 2
-    # A reconnect resends the revision already in force, so the module ignores
-    # it instead of resetting runtime state that is already correct.
-    assert revision_for(7, bump=False) == 7
+    # A changed value must be newer than what the module holds; the module
+    # drops anything `<= config_revision`.
+    assert revision_for(1, changed=True) == 2
+    # A reconnect carrying the same values resends the revision in force, so the
+    # module ignores it instead of resetting runtime state already correct.
+    assert revision_for(7, changed=False) == 7
 
 
 def test_the_notification_has_no_id():

@@ -215,6 +215,11 @@ class ModuleApp:
         """
         payload = dict(values) if isinstance(values, Mapping) else {}
         if self._config_handler is None:
+            # RFC-0018 §6 A7: a module without `on_config` must not crash, and the
+            # push must not vanish silently — core has no reply channel for a
+            # notification, so this log line is the only evidence an operator gets
+            # that a config went nowhere.
+            self.log.info("config.ignored", code=None, reason="no_handler", revision=revision)
             return {"applied": False, "reason": "no_handler"}
         try:
             result = self._config_handler(int(revision), payload)

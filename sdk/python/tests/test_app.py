@@ -231,3 +231,21 @@ async def test_an_async_config_handler_is_awaited():
     app.on_config(handler)
     assert await app.dispatch_config(9, {}) == {"applied": True}
     assert applied == [9]
+
+
+async def test_a_failing_config_handler_does_not_reach_the_transport():
+    """A notification has no reply channel: a raise must become a result.
+
+    `module/config` is fire-and-forget, so an exception escaping here would
+    unwind the transport's read loop and kill the module's connection.
+    """
+    app = ModuleApp("com.example.cfg3", "1.0.0", instance_id="main")
+
+    def handler(revision, values):
+        raise RuntimeError("boom")
+
+    app.on_config(handler)
+    assert await app.dispatch_config(3, {"k": "v"}) == {
+        "applied": False,
+        "reason": "handler_error",
+    }

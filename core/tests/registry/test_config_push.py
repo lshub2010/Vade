@@ -8,6 +8,7 @@ from vade.registry.config_push import (
     SECRET_KEY_RE,
     build_notification,
     filter_values,
+    looks_like_secret_value,
     revision_for,
 )
 
@@ -38,6 +39,72 @@ def test_a_secret_looking_key_is_never_sent_even_when_declared():
 @pytest.mark.parametrize("key", ["api_key", "apiKey", "API-KEY", "x-api-key", "token", "client_secret", "password"])
 def test_secret_key_pattern_covers_the_usual_spellings(key):
     assert SECRET_KEY_RE.search(key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "authorization",
+        "Authorization",
+        "bearer",
+        "bearer_token",
+        "aws_access_key",
+        "accessKey",
+        "access-key",
+        "session_key",
+        "signing_key",
+        "cookie",
+        "dsn",
+        "connection_string",
+        "connectionString",
+    ],
+)
+def test_secret_key_pattern_covers_cloud_and_header_spellings(key):
+    """AK/SK and header names are the ones a module is most likely to declare."""
+    assert SECRET_KEY_RE.search(key)
+    values, rejected = filter_values({key: {"type": "string"}}, {key: "literal"})
+    assert values == {}
+    assert rejected == [(key, "secret_key")]
+
+
+def test_a_url_with_embedded_credentials_is_never_sent():
+    """`endpoint` is an innocent key name; userinfo makes the value a secret."""
+    declared = {"endpoint": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"endpoint": "https://user:pw@host/v1"})
+    assert values == {}
+    assert rejected == [("endpoint", "secret_value")]
+
+
+def test_a_plain_url_still_passes():
+    declared = {"endpoint": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"endpoint": "https://host/v1"})
+    assert values == {"endpoint": "https://host/v1"}
+    assert rejected == []
+
+
+def test_a_username_without_a_password_still_counts_as_userinfo():
+    assert looks_like_secret_value("http://user@host/v1")
+
+
+def test_a_value_with_a_known_key_prefix_is_never_sent():
+    declared = {"keyish": {"type": "string"}}
+    values, rejected = filter_values(declared, {"keyish": "sk-live-abc"})
+    assert values == {}
+    assert rejected == [("keyish", "secret_value")]
+    assert looks_like_secret_value("ghp_deadbeef")
+    assert looks_like_secret_value("AKIA" + "FAKE0EXAMPLE")
+
+
+def test_a_malformed_url_does_not_raise():
+    """`urlsplit` raises on a broken authority; that must not abort the push."""
+    assert looks_like_secret_value("https://[::1/v1") is False
+
+
+def test_non_string_values_are_not_value_checked():
+    """The value check is for strings only; numbers keep their own semantics."""
+    declared = {"nudge_interval": {"type": "integer", "minimum": 1, "maximum": 100}}
+    values, rejected = filter_values(declared, {"nudge_interval": 5})
+    assert values == {"nudge_interval": 5} and rejected == []
 
 
 def test_values_must_fit_the_declared_shape():

@@ -6,15 +6,16 @@ status: proposed
 date: 2026-11-30
 owner: C2（`core_to_module` 方法）；落地跨 C4（SDK 钩子）与各模块仓
 proposer: 编排（承接 RFC-0017 §8 的遗留问题）
-rpc_version: "C-05 1.8.0 → 1.9.0（`core_to_module` 追加 `module/config`）；C-03 manifest `capabilities.config` 追加可选键；C-06 / C-04 / C-16 / C-18 不动"
+rpc_version: "C-05 1.8.0 → 1.9.0（`core_to_module` 追加 `module/config`）；C-03 manifest `capabilities.config` 追加可选键；C-06 / C-04 / C-16 不动；C-18 1.1.0 → **1.2.0**（§3.3 的 `[modules]` 动态段，按本节纪律作第二批单独登记）"
 appends_rpc: 13 → 14（新增第 14 块，`adds=["module/config"]`）
 appends_events: 9 → 9（不变：本提案无事件）
-affects: C-05 `schema/rpc.json`（`directions.core_to_module` 追加 `module/config`；`x-vade.version` 1.8.0 → **1.9.0**；`x-vade.appends` 追加第 14 块）；C-03 `schema/manifest.schema.json`（`capabilities.config` 可选对象，**不升版**：C-03 的 `capabilities.additionalProperties` 本来就是 `true`，新键只是被文档化）；`sdk/python/vade_sdk/{app.py,transport.py}`（`on_config` 注册表 + 分发）；**不动** C-18（`schema/config.schema.json` 一个字节不改）、**不动** C-06、C-04、C-16
+affects: C-05 `schema/rpc.json`（`directions.core_to_module` 追加 `module/config`；`x-vade.version` 1.8.0 → **1.9.0**；`x-vade.appends` 追加第 14 块）；C-03 `schema/manifest.schema.json`（`capabilities.config` 可选对象，**不升版**：C-03 的 `capabilities.additionalProperties` 本来就是 `true`，新键只是被文档化）；`sdk/python/vade_sdk/{app.py,transport.py}`（`on_config` 注册表 + 分发）；C-18 `schema/config.schema.json`（**1.1.0 → 1.2.0**：§3.3 的 `[modules]` 动态段，`patternProperties` 按 C-03 module_id 命名、每个值叶子带 `x-vade`；§3.3 写明这批单独做）与 `core/vade/config.py`（`_deep_merge` 认 `patternProperties`/`additionalProperties` 自由表）、`core/vade/app.py`（`module_config()` 读 `config.section("modules")`）；**不动** C-06、C-04、C-16
 related: RFC-0017（`memory/admin_stats` 的只读 `evolve` 块——那是"看见"，本提案是"改"）；`docs/design.md` §7.9.1 规则 4（密钥类只接受环境变量名）；`docs/design.md` §7.4（core 不承担拉起模块）
 type: C-05 追加（1 个通知方法）；C-03 文档化一个既有可选键；无破坏性变更
 stage: 提案（未实现）——本文件只定契约与实现约定
 implements_contracts:
   - schema/rpc.json@1.9.0
+  - schema/config.schema.json@1.2.0
 ---
 
 # RFC-0018 · 模块配置热更新通道
@@ -96,6 +97,8 @@ evolve_llm_model = "vendor-small"
 ```
 
 > **注意**：本节需要 C-18 升版（新增 `[modules]` 动态段）。`config.schema.json` 的根是 `additionalProperties: false`，动态模块段要用 `patternProperties` 表达。这一步单独一批做，不与本提案的通道实现混在一起——先有通道，再有配置源。
+>
+> **已落地（第二批，C-18 1.2.0）**：`schema/config.schema.json` 新增根级 `modules`（`patternProperties` 键 = C-03 的 module_id `^[a-z][a-z0-9]*(\.[a-z][a-z0-9_-]*)+$`，值叶子只允许 `string|integer|number|boolean` 且带 `x-vade{apply: hot, owner: C2}`）；`App.module_config()` 改为从 `config.section("modules")` 按**整键**取表（module_id 带点，点分路径会把它拆成四段而永远取不到），`module_config_source` 保留为测试/嵌入方覆盖点。同时修掉 `load_config` 的一个既有缺口：`_deep_merge` 原先只认 `properties`，任何 `patternProperties`/`additionalProperties` 自由表（含本仓早已文档化的 `[policy.tool_risk]`）写进去都报 `UNKNOWN_CONFIG_KEY`——通道即使有 schema 也装不进值。
 
 ## 4. 兼容性
 

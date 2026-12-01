@@ -1925,6 +1925,30 @@ def check_memory_admin(memory: dict) -> None:
           "memory-admin.json: api_key_env must be documented as the variable NAME")
 
 
+def check_contract_rfc_pointers() -> None:
+    """Every `x-vade.rfc` must name an RFC file that exists.
+
+    `tools/check_ledger.py` trusts this field as in-place implementation
+    evidence, so a typo (or a stale number) would silently point the ledger at
+    the wrong RFC. One direction only: the contract says which RFC changed it.
+    """
+    rfc_dir = ROOT / "docs" / "rfc"
+    for path in sorted((ROOT / "schema").glob("*.json")):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            FAILURES.append(f"schema/{path.name}: cannot read ({exc})")
+            continue
+        key = (doc.get("x-vade") or {}).get("rfc")
+        if key is None:
+            continue
+        check(isinstance(key, str) and bool(key.strip()),
+              f"schema/{path.name}: x-vade.rfc must be a non-empty string")
+        if isinstance(key, str) and key.strip():
+            check(any(rfc_dir.glob(f"{key.strip()}-*.md")),
+                  f"schema/{path.name}: x-vade.rfc {key!r} matches no docs/rfc/{key}-*.md")
+
+
 def main() -> int:
     manifest = load("manifest.schema.json")
     errors = load("errors.json")
@@ -1937,6 +1961,7 @@ def main() -> int:
     check(rpc.get("id") == "C-05", "rpc.json: id != C-05")
     check(config.get("x-vade", {}).get("contract") == "C-18", "config.schema.json: contract id != C-18")
     check_memory_admin(memory_admin)
+    check_contract_rfc_pointers()
 
     expected = declared_codes()
     actual = set(errors.get("codes", {}))

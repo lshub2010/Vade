@@ -86,6 +86,90 @@ def test_a_username_without_a_password_still_counts_as_userinfo():
     assert looks_like_secret_value("http://user@host/v1")
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "postgres://vade:pw@db:5432/vade",
+        "redis://:pw@cache:6379/0",
+        "mongodb+srv://u:p@cluster.example/db",
+        "amqp://guest:guest@rabbit:5672/",
+        "s3://AKIAFAKE:secret@bucket/key",
+    ],
+)
+def test_a_dsn_with_embedded_credentials_is_a_secret_value(value):
+    """`DATABASE_URL` is the canonical shape: non-http schemes carry userinfo too."""
+    declared = {"database_url": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"database_url": value})
+    assert values == {}
+    assert rejected == [("database_url", "secret_value")]
+    assert looks_like_secret_value(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["postgres://db:5432/vade", "redis://cache:6379/0", "s3://bucket/key", "amqp://rabbit:5672/"],
+)
+def test_a_dsn_without_credentials_still_passes(value):
+    """A DSN is a legitimate setting; only the userinfo section makes it a secret."""
+    declared = {"database_url": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"database_url": value})
+    assert values == {"database_url": value}
+    assert rejected == []
+    assert looks_like_secret_value(value) is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Bearer test-token",
+        "bearer\teyJhbGciOiJIUzI1NiJ9.x.y",
+        "Basic dXNlcjpwdw==",
+        "Digest username=\"u\", realm=\"r\"",
+        "Negotiate abcdef",
+    ],
+)
+def test_an_auth_header_value_is_a_secret_value(value):
+    """`auth` / `header` / `endpoint` are innocent key names; the scheme is not."""
+    declared = {"auth": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"auth": value})
+    assert values == {}
+    assert rejected == [("auth", "secret_value")]
+    assert looks_like_secret_value(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----"],
+)
+def test_a_pem_private_key_is_a_secret_value(value):
+    declared = {"signing_material": {"type": "string"}}
+    values, rejected = filter_values(declared, {"signing_material": value})
+    assert values == {}
+    assert rejected == [("signing_material", "secret_value")]
+    assert looks_like_secret_value(value)
+
+
+def test_the_reported_bypass_is_closed():
+    """Regression: three innocent-looking keys, three credentials, zero sent."""
+    declared = {
+        "database_url": {"type": "string"},
+        "auth": {"type": "string"},
+        "endpoint": {"type": "string"},
+    }
+    configured = {
+        "database_url": "postgres://vade:pw@db:5432/vade",
+        "auth": "Bearer test-token",
+        "endpoint": "Basic dXNlcjpwdw==",
+    }
+    values, rejected = filter_values(declared, configured)
+    assert values == {}
+    assert rejected == [
+        ("database_url", "secret_value"),
+        ("auth", "secret_value"),
+        ("endpoint", "secret_value"),
+    ]
+
+
 def test_a_value_with_a_known_key_prefix_is_never_sent():
     declared = {"keyish": {"type": "string"}}
     values, rejected = filter_values(declared, {"keyish": "sk-live-abc"})

@@ -19,18 +19,102 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, MutableMapping
+from urllib.parse import urlsplit
 
 from ._jsonschema import SchemaError, validate
 from .errors import VadeError
 
-__all__ = ["Config", "ConfigError", "load_config", "SCHEMA_PATH", "ENV_PREFIX"]
+__all__ = [
+    "Config",
+    "ConfigError",
+    "load_config",
+    "SCHEMA_PATH",
+    "ENV_PREFIX",
+    "SECRET_KEY_RE",
+    "SECRET_VALUE_PREFIXES",
+    "looks_like_secret_value",
+]
 
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schema" / "config.schema.json"
 ENV_PREFIX = "VADE_"
 ENV_NESTING = "__"
 
-_SECRET_KEY_NAMES = {"api_key", "apikey", "secret", "client_secret", "password", "token", "access_token"}
-_SECRET_VALUE_PREFIXES = ("sk-", "sk_", "ghp_", "xoxb-", "AKIA")
+#: A key name that could carry a credential. Defined HERE, not in `config_push`,
+#: so `core.toml` and the `module/config` wire share one definition: a key core
+#: aborts on at startup is never a key core later forwards. Matched on the
+#: normalised name so `apiKey`, `api_key`, `API-KEY` and `x-api-key` all trip.
+#: `access_key` / `session_key` / `signing_key` are the AK/SK spellings cloud
+#: SDKs use; `authorization` / `bearer` / `cookie` cover the header names a
+#: module might mistake for a plain setting.
+SECRET_KEY_RE = re.compile(
+    r"("
+    r"api[_-]?key|apikey"
+    r"|token"
+    r"|secret"
+    r"|password|passwd"
+    r"|credential"
+    r"|private[_-]?key"
+    r"|access[_-]?key"
+    r"|secret[_-]?key"
+    r"|session[_-]?key"
+    r"|signing[_-]?key"
+    r"|authorization"
+    r"|bearer"
+    r"|cookie"
+    r"|dsn"
+    r"|connection[_-]?string"
+    r")",
+    re.IGNORECASE,
+)
+
+#: Prefixes that make a *value* a credential rather than a setting.
+SECRET_VALUE_PREFIXES = ("sk-", "sk_", "ghp_", "xoxb-", "AKIA")
+
+#: Auth schemes whose value is a credential, not prose: `Bearer eyJ...`,
+#: `Basic <base64>`. `\s` covers a tab, which is legal after the scheme.
+_AUTH_SCHEME_RE = re.compile(r"^(?:bearer|basic|digest|negotiate)\s", re.IGNORECASE)
+
+#: A PEM private key is a credential no matter which key name carries it.
+_PEM_PREFIX = "-----BEGIN "
+
+
+def looks_like_secret_value(value: Any) -> bool:
+    """True when `value` itself looks like a credential, not just its key.
+
+    Four shapes trip, because the alternative — trusting the key name — lets
+    `endpoint` / `auth` / `database_url` through:
+
+    * a URL with userinfo, on ANY scheme (`https://user:pw@host/v1`,
+      `postgres://vade:pw@db:5432/vade`, `redis://:pw@cache`). A base_url or a
+      DSN is a legitimate setting; an embedded password is not.
+    * an auth header value (`Bearer ...`, `Basic ...`, `Digest ...`,
+      `Negotiate ...`), including a templated base64 blob after `Basic`.
+    * a PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
+    * a value starting with a known key prefix (`sk-`, `ghp_`, `AKIA`, ...).
+    """
+    if not isinstance(value, str):
+        return False
+    if value.startswith(SECRET_VALUE_PREFIXES):
+        return True
+    if value.startswith(_PEM_PREFIX):
+        return True
+    if _AUTH_SCHEME_RE.match(value):
+        return True
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        # A malformed authority (bad IPv6 literal, stray bracket) is not
+        # provably safe, but it is also not a credential we can see; let the
+        # declared-shape check reject it on its own terms.
+        return False
+    # `urlsplit` parses `host/db` as a path with an empty netloc, so requiring
+    # BOTH a scheme and a netloc keeps a bare word or a Windows path from being
+    # mistaken for an authority. Every real `scheme://` is covered, which is the
+    # point: `postgres://`, `redis://`, `s3://`, `mongodb+srv://`, `amqp://` are
+    # as credential-bearing as `https://`.
+    if parts.scheme and parts.netloc:
+        return bool(parts.username or parts.password)
+    return False
 
 
 class ConfigError(VadeError):
@@ -271,21 +355,27 @@ def _from_env(schema: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str
 
 
 def _check_secrets(values: Mapping[str, Any], schema: Mapping[str, Any], prefix: str = "") -> None:
-    """No literal credentials anywhere in core.toml/overrides/env."""
+    """No literal credentials anywhere in core.toml/overrides/env.
+
+    Key names and values use the SAME definition as `config_push`
+    (`SECRET_KEY_RE` / `looks_like_secret_value`), so `[modules."<id>"]` cannot
+    carry a key or a value the wire would later refuse to send: the invariant
+    "a literal credential in core.toml aborts startup" holds on both sides.
+    """
     for key, value in values.items():
         dotted = f"{prefix}.{key}" if prefix else key
         if isinstance(value, Mapping):
             _check_secrets(value, schema, dotted)
             continue
-        if key.endswith("_env"):
+        if str(key).endswith("_env"):
             continue  # env var NAME, allowed
-        if key.lower() in _SECRET_KEY_NAMES and isinstance(value, str) and value:
+        if isinstance(value, str) and value and SECRET_KEY_RE.search(str(key)):
             raise ConfigError(
                 dotted,
                 "secret literals are forbidden; put the value in an environment variable and use <name>_env = \"ENV_VAR_NAME\"",
                 code="INVALID_ARGUMENT",
             )
-        if isinstance(value, str) and value.startswith(_SECRET_VALUE_PREFIXES):
+        if isinstance(value, str) and looks_like_secret_value(value):
             raise ConfigError(dotted, "value looks like a credential; store it in an environment variable", code="INVALID_ARGUMENT")
 
 

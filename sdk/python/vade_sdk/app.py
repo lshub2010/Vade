@@ -207,13 +207,27 @@ class ModuleApp:
         return self
 
     async def dispatch_config(self, revision: int, values: Any) -> Any:
-        """Apply one `module/config` notification. Never raises to the transport."""
+        """Apply one `module/config` notification. Never raises to the transport.
+
+        A notification has no reply channel, so a failing handler must not
+        unwind into the transport's read loop: it is logged and reported as
+        `handler_error`, and the module keeps running on its previous config.
+        """
         payload = dict(values) if isinstance(values, Mapping) else {}
         if self._config_handler is None:
             return {"applied": False, "reason": "no_handler"}
-        result = self._config_handler(int(revision), payload)
-        if inspect.isawaitable(result):
-            result = await result
+        try:
+            result = self._config_handler(int(revision), payload)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            self.log.warning(
+                "config handler failed",
+                code=None,
+                revision=str(revision),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return {"applied": False, "reason": "handler_error"}
         return {"applied": bool(result)} if result is not None else {"applied": True}
 
     def on_event(self, handler: Callable[[str, Any], Any]) -> "ModuleApp":

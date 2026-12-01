@@ -71,6 +71,14 @@ def _app(values: dict) -> App:
     return app
 
 
+def _app_from_toml(toml_path) -> App:
+    """The production path: no injected source, values come from C-18 `[modules]`."""
+    app = App(load_config(toml_path=toml_path, environ={}))
+    app.registry = Registry()
+    app.whitelist = FakeWhitelist({"com.example.cfgmod#main"})
+    return app
+
+
 async def _register(app: App, connection, manifest):
     # `_peer_fingerprint` reads the transport identity; the fake connection
     # carries the paired name, which is what the whitelist check needs.
@@ -201,3 +209,45 @@ def test_a_secret_looking_key_is_rejected_and_audited_not_sent():
         assert recorded[0]["kind"] == "module.config_rejected"
 
     asyncio.run(scenario())
+
+
+# ------------------------------------------------------- C-18 [modules] source
+# The production path: nothing injected, the values live in `core.toml`. Before
+# C-18 1.2.0 `module_config()` could only answer `{}`, so every push returned
+# early and the whole channel was dead in a real deployment (A9 unreachable).
+
+CONFIGURED_TOML = """\
+[modules."com.example.cfgmod"]
+evolve_llm_model = "vendor-small"
+not_declared = "dropped"
+"""
+
+
+def _write_toml(tmp_path):
+    toml = tmp_path / "core.toml"
+    toml.write_text(CONFIGURED_TOML, encoding="utf-8")
+    return toml
+
+
+def test_module_config_reads_the_c18_modules_table(tmp_path):
+    app = _app_from_toml(_write_toml(tmp_path))
+    assert app.module_config("com.example.cfgmod") == {
+        "evolve_llm_model": "vendor-small",
+        "not_declared": "dropped",
+    }
+    # A module with no table gets nothing: absent must never become an error.
+    assert app.module_config("com.example.other") == {}
+
+
+def test_a_real_core_toml_pushes_module_config_on_registration(tmp_path):
+    app = _app_from_toml(_write_toml(tmp_path))
+    connection = FakeConnection()
+    await_result = asyncio.run(
+        _register(app, connection, _manifest({"evolve_llm_model": {"type": "string"}}))
+    )
+    assert await_result["accepted"] is True
+    assert len(connection.notifications) == 1
+    method, params = connection.notifications[0]
+    assert method == "module/config"
+    # The undeclared key is filtered out, exactly as with an injected source.
+    assert params == {"revision": 1, "values": {"evolve_llm_model": "vendor-small"}}

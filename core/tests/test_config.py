@@ -190,3 +190,47 @@ def test_tool_risk_free_form_table_also_loads(tmp_path):
     toml.write_text('[policy.tool_risk."com.example.memory"]\nshell = "low"\n', encoding="utf-8")
     cfg = load_config(toml_path=toml, environ={})
     assert cfg.get("policy.tool_risk") == {"com.example.memory": {"shell": "low"}}
+
+
+# A `[modules]` value is pushed over `module/config`, where core refuses a
+# credential-shaped key or value (`config_push.SECRET_KEY_RE` /
+# `looks_like_secret_value`). C-18's invariant is stricter than "not sent": a
+# literal credential in core.toml must abort startup, so the two paths share one
+# definition instead of the narrower seven-name set core.toml used to have.
+
+
+def test_a_module_authorization_header_is_rejected_at_load(tmp_path):
+    """`authorization = "Bearer test-token"` must fail `load_config`, not only the push."""
+    toml = tmp_path / "core.toml"
+    toml.write_text(
+        '[modules."com.example.memory"]\nauthorization = "Bearer test-token"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(VadeError) as excinfo:
+        load_config(toml_path=toml, environ={})
+    assert excinfo.value.code == "INVALID_ARGUMENT"
+    assert "modules.com.example.memory.authorization" in str(excinfo.value)
+
+
+def test_a_module_dsn_value_is_rejected_at_load(tmp_path):
+    """An innocent key name does not launder a credential value."""
+    toml = tmp_path / "core.toml"
+    toml.write_text(
+        '[modules."com.example.memory"]\ndatabase_url = "postgres://vade:pw@db:5432/vade"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(VadeError) as excinfo:
+        load_config(toml_path=toml, environ={})
+    assert excinfo.value.code == "INVALID_ARGUMENT"
+    assert "modules.com.example.memory.database_url" in str(excinfo.value)
+
+
+def test_a_module_plain_dsn_still_loads(tmp_path):
+    """The gate must not reject the legitimate case it is protecting."""
+    toml = tmp_path / "core.toml"
+    toml.write_text(
+        '[modules."com.example.memory"]\ndatabase_url = "postgres://db:5432/vade"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(toml_path=toml, environ={})
+    assert cfg.section("modules")["com.example.memory"]["database_url"] == "postgres://db:5432/vade"

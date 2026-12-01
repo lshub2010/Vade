@@ -36,8 +36,18 @@ def test_a_secret_looking_key_is_never_sent_even_when_declared():
     assert rejected == [("upstream_api_key", "secret_key")]
 
 
-@pytest.mark.parametrize("key", ["api_key", "apiKey", "API-KEY", "x-api-key", "token", "client_secret", "password"])
+@pytest.mark.parametrize(
+    "key",
+    ["api_key", "apiKey", "API-KEY", "x-api-key", "auth_token", "access_token",
+     "client_secret", "password"],
+)
 def test_secret_key_pattern_covers_the_usual_spellings(key):
+    """Bare `token` is deliberately NOT here.
+
+    `max_tokens` / `input_tokens` / `tokens_per_request` are model parameters;
+    a substring rule for `token` aborted startup on ordinary LLM config. Only
+    the credential-shaped spellings (`auth_token`, `access_token`, ...) count.
+    """
     assert SECRET_KEY_RE.search(key)
 
 
@@ -246,3 +256,48 @@ def test_token_matching_does_not_swallow_tokenizer():
     )
     assert values == {"tokenizer": "cl100k"}
     assert rejected == [("auth_token", "secret_key")]
+
+
+def test_llm_token_parameters_are_not_credentials():
+    """`max_tokens` / `input_tokens` are model parameters, not secrets.
+
+    Treating them as credential-shaped aborted startup and turned ordinary LLM
+    settings into dead keys — over-blocking is a bug, not extra safety.
+    """
+    declared = {k: {"type": "integer"} for k in
+                ("max_tokens", "input_tokens", "tokens_per_request", "token_count")}
+    values, rejected = filter_values(
+        declared, {"max_tokens": 1024, "input_tokens": 800,
+                   "tokens_per_request": 4096, "token_count": 3},
+    )
+    assert len(values) == 4 and rejected == []
+
+
+def test_credential_shaped_token_keys_are_still_refused():
+    declared = {k: {"type": "string"} for k in
+                ("auth_token", "access_token", "api_token", "x-token")}
+    _values, rejected = filter_values(
+        declared, {"auth_token": "a", "access_token": "b", "api_token": "c", "x-token": "d"},
+    )
+    assert {key for key, reason in rejected if reason == "secret_key"} == set(declared)
+
+
+def test_jdbc_and_query_string_credentials_are_refused():
+    """A DSN hides its authority in the path; a signed URL hides it in the query."""
+    from vade.config import looks_like_secret_value
+
+    for value in (
+        "jdbc:postgresql://u:pw@h:5432/db",
+        "https://api.example.com/v1?password=hunter2",
+        "https://api.example.com/v1?api_key=abc",
+        "Authorization: Bearer xyz",
+        " Bearer abc",              # leading whitespace is not a disguise
+    ):
+        assert looks_like_secret_value(value), value
+    for value in (
+        "jdbc:postgresql://host:5432/db",
+        "https://api.example.com/v1",
+        "https://x.com/v1?limit=10",
+        "ssh://git@github.com/org/repo",   # account name, not a secret
+    ):
+        assert not looks_like_secret_value(value), value

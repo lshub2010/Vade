@@ -19,7 +19,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, MutableMapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from ._jsonschema import SchemaError, validate
 from .errors import VadeError
@@ -49,10 +49,11 @@ ENV_NESTING = "__"
 SECRET_KEY_RE = re.compile(
     r"("
     r"api[_-]?key|apikey"
-    # `token` must be a whole word or a suffix (`auth_token`, `x-token`):
-    # a plain substring match also rejected `tokenizer = "cl100k"`, which is a
-    # legitimate setting and would have aborted startup.
-    r"|(?:^|[^a-z])(?:[a-z]+[_-])?tokens?(?:[_-][a-z]+)?(?![a-z])"
+    # `token` alone is NOT a credential word: `max_tokens`, `input_tokens`,
+    # `tokens_per_request` and `token_count` are ordinary model parameters, and
+    # treating them as secrets both aborted startup and turned them into dead
+    # keys. Only the credential-shaped spellings count.
+    r"|(?:^|[^a-z])(?:auth|access|api|refresh|id|bearer|session|security|x)[_-]?tokens?"
     r"|secret"
     r"|password|passwd"
     r"|credential"
@@ -75,9 +76,17 @@ SECRET_VALUE_PREFIXES = ("sk-", "sk_", "ghp_", "xoxb-", "AKIA")
 
 #: Auth schemes whose value is a credential, not prose: `Bearer eyJ...`,
 #: `Basic <base64>`. `\s` covers a tab, which is legal after the scheme.
-_AUTH_SCHEME_RE = re.compile(r"^(?:bearer|basic|digest|negotiate)\s", re.IGNORECASE)
+_AUTH_SCHEME_RE = re.compile(
+    r"^(?:[a-z0-9-]*authorization:\s*)?(?:bearer|basic|digest|negotiate)\s",
+    re.IGNORECASE,
+)
 
 #: A PEM private key is a credential no matter which key name carries it.
+#: Schemes where `user@host` is an account name, not a credential.
+_USERNAME_ONLY_SCHEMES = re.compile(r"^(?:ssh|git|svn|ftp|sftp)$", re.IGNORECASE)
+
+#: `jdbc:<subprotocol>://<rest>`: the authority is inside the path, not the netloc.
+_JDBC_RE = re.compile(r"^jdbc:[a-z0-9]+:(.+)$", re.IGNORECASE)
 _PEM_PREFIX = "-----BEGIN "
 
 
@@ -97,14 +106,22 @@ def looks_like_secret_value(value: Any) -> bool:
     """
     if not isinstance(value, str):
         return False
-    if value.startswith(SECRET_VALUE_PREFIXES):
+    # Leading whitespace is not a disguise: `" Bearer ..."` and
+    # `" -----BEGIN ..."` used to slip past the anchored checks.
+    stripped = value.lstrip()
+    if stripped.startswith(SECRET_VALUE_PREFIXES):
         return True
-    if value.startswith(_PEM_PREFIX):
+    if stripped.startswith(_PEM_PREFIX):
         return True
-    if _AUTH_SCHEME_RE.match(value):
+    if _AUTH_SCHEME_RE.match(stripped):
         return True
+    # `jdbc:postgresql://u:pw@h/db` puts the whole DSN in the path: urlsplit sees
+    # scheme `jdbc` and an empty netloc, so the authority check below never runs.
+    jdbc = _JDBC_RE.match(stripped)
+    if jdbc is not None:
+        return _url_carries_credentials(jdbc.group(1))
     try:
-        parts = urlsplit(value)
+        parts = urlsplit(stripped)
     except ValueError:
         # A malformed authority (bad IPv6 literal, stray bracket) is not
         # provably safe, but it is also not a credential we can see; let the
@@ -116,8 +133,38 @@ def looks_like_secret_value(value: Any) -> bool:
     # point: `postgres://`, `redis://`, `s3://`, `mongodb+srv://`, `amqp://` are
     # as credential-bearing as `https://`.
     if parts.scheme and parts.netloc:
-        return bool(parts.username or parts.password)
+        if parts.password:
+            return True
+        if parts.username and not _USERNAME_ONLY_SCHEMES.match(parts.scheme):
+            # `ssh://git@github.com/org/repo` names an account, not a secret;
+            # every other scheme treats a bare userinfo as a credential.
+            return True
+        # `https://api.example.com/v1?password=hunter2` — a signed URL carries
+        # the credential in the query, not in userinfo.
+        return _query_carries_credentials(parts.query)
     return False
+
+
+def _url_carries_credentials(value: str) -> bool:
+    """True when `value` (a `scheme://...` string) has userinfo or a secret query."""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    if parts.username or parts.password:
+        return True
+    return _query_carries_credentials(parts.query)
+
+
+def _query_carries_credentials(query: str) -> bool:
+    """True when the query string names a credential (signed URLs, `?api_key=`)."""
+    if not query:
+        return False
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True)
+    except ValueError:
+        return False
+    return any(SECRET_KEY_RE.search(name) for name, _ in pairs)
 
 
 class ConfigError(VadeError):

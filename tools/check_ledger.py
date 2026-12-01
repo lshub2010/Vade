@@ -79,6 +79,7 @@ def contract_truth() -> tuple[dict, dict]:
     rpc = json.loads((SCHEMA / "rpc.json").read_text(encoding="utf-8"))
     events = json.loads((SCHEMA / "events.json").read_text(encoding="utf-8"))
     manifest = json.loads((SCHEMA / "manifest.schema.json").read_text(encoding="utf-8"))
+    config = json.loads((SCHEMA / "config.schema.json").read_text(encoding="utf-8"))
     errors = json.loads((SCHEMA / "errors.json").read_text(encoding="utf-8"))
 
     per_dir = {name: len(direction) for name, direction in (rpc.get("directions") or {}).items()}
@@ -114,6 +115,14 @@ def contract_truth() -> tuple[dict, dict]:
             entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
             entry["manifest_fields"].extend(block.get("fields") or [])
             entry["append_versions"]["manifest.schema.json"] = block.get("version")
+    for block in (config.get("x-vade") or {}).get("appends") or []:
+        # C-18 evolves through its own `x-vade.appends` (the `[modules]` table),
+        # so a C-18 append is implementation evidence exactly like a C-03 one.
+        key = rfc_key(block.get("doc") or "")
+        if key:
+            entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
+            entry["manifest_fields"].extend(block.get("fields") or [])
+            entry["append_versions"]["config.schema.json"] = block.get("version")
     return aggregate, per_rfc
 
 

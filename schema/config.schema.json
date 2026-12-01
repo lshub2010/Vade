@@ -8,6 +8,7 @@
   "x-vade": {
     "contract": "C-18",
     "version": "1.2.0",
+    "rfc": "RFC-0018",
     "status": "frozen",
     "frozen_at": "2026-11-13",
     "owner": "C2",

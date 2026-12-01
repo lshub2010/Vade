@@ -12,7 +12,7 @@ appends_events: 9 → 9（不变：本提案无事件）
 affects: C-05 `schema/rpc.json`（`directions.core_to_module` 追加 `module/config`；`x-vade.version` 1.8.0 → **1.9.0**；`x-vade.appends` 追加第 14 块）；C-03 `schema/manifest.schema.json`（`capabilities.config` 可选对象，**不升版**：C-03 的 `capabilities.additionalProperties` 本来就是 `true`，新键只是被文档化）；`sdk/python/vade_sdk/{app.py,transport.py}`（`on_config` 注册表 + 分发）；C-18 `schema/config.schema.json`（**1.1.0 → 1.2.0**：§3.3 的 `[modules]` 动态段，`patternProperties` 按 C-03 module_id 命名、每个值叶子带 `x-vade`；§3.3 写明这批单独做）与 `core/vade/config.py`（`_deep_merge` 认 `patternProperties`/`additionalProperties` 自由表）、`core/vade/app.py`（`module_config()` 读 `config.section("modules")`）；**不动** C-06、C-04、C-16
 related: RFC-0017（`memory/admin_stats` 的只读 `evolve` 块——那是"看见"，本提案是"改"）；`docs/design.md` §7.9.1 规则 4（密钥类只接受环境变量名）；`docs/design.md` §7.4（core 不承担拉起模块）
 type: C-05 追加（1 个通知方法）；C-03 文档化一个既有可选键；无破坏性变更
-stage: 提案（未实现）——本文件只定契约与实现约定
+stage: 已实现（C-05 1.9.0 + C-18 1.2.0 + SDK `on_config` + `Vade-module-memory`；本轮落地）
 implements_contracts:
   - schema/rpc.json@1.9.0
   - schema/config.schema.json@1.2.0
@@ -63,7 +63,7 @@ RFC-0017 让管理员**看见**了模块自己的模型连接状态，但改不�
 
 | 字段 | 类型 | 约束 |
 |---|---|---|
-| `revision` | integer | ≥1，单调递增；模块记录见过的最大 revision，`<=` 已应用的直接忽略 |
+| `revision` | integer | ≥1，单调递增；模块按 **(revision, values)** 判重——两者都等于上次已应用的才忽略。core 的计数器只在内存，重启后从 1 重来，所以「revision 更低但值不同」必须照常应用，否则重启后的配置永远下不去 |
 | `values` | object | 键必须在模块 `capabilities.config.properties` 里；`additionalProperties: false` 由 core 在发送前过滤 |
 
 `values` 两侧都不承载凭据：**键名**命中密钥模式（`api_key`/`token`/`password`/`authorization`/`bearer`/`access_key`/`session_key`/`signing_key`/`cookie`/`dsn`/`connection_string` 等）记 `secret_key`；**值**命中以下任一形态记 `secret_value`：任何 `scheme://` 且带凭据段的 URL（`https://user:pw@host/v1`，同样包括 `postgres://u:p@db:5432/vade`、`redis://:pw@cache`、`mongodb+srv://u:p@cluster/db`、`amqp://u:p@rabbit/`、`s3://key:secret@bucket/k`——scheme 不限 http/https）、认证头值（`Bearer …`/`Basic …`/`Digest …`/`Negotiate …`，Base64 密文同样命中）、PEM 私钥（`-----BEGIN …`），或以常见密钥前缀（`sk-`/`sk_`/`ghp_`/`xoxb-`/`AKIA`）开头。两种都只记审计、绝不发送——否则这个 payload 就不能被记录。
@@ -132,7 +132,7 @@ evolve_llm_model = "vendor-small"
 | A5 | 同一 `revision` 重连后重发 | 模块只应用一次（第二次忽略） |
 | A6 | 值里出现 `api_key`/`token` 字面量键名 | core 拒绝发送并审计 `module.config_rejected`，原因 `secret_key` |
 | A7 | SDK 未注册 `on_config` | 收到通知不崩，日志 `config.ignored` |
-| A8 | C-18 未被改动 | `git diff` 里 `schema/config.schema.json` 为空 |
+| A8 | C-18 只按 §3.3 追加 `[modules]` 段（1.1.0 → 1.2.0），其余段逐字未改 | `git diff` 里 `schema/config.schema.json` 只含 `modules` 与 `x-vade.appends` 两块；根 `additionalProperties` 仍为 `false` |
 | A9 | memory 模块收到 `evolve_llm_base_url` | `memory/admin_stats` 的 `evolve.base_url` 立即反映新值（无需重启） |
 | A10 | 值本身是凭据：任何 `scheme://` 带凭据段的 URL（`postgres://vade:pw@db:5432/vade`、`redis://:pw@cache`）、认证头值（`Bearer eyJ…`、`Basic <base64>`）、PEM 私钥（`-----BEGIN RSA PRIVATE KEY-----`），或以 `sk-`/`ghp_`/`AKIA` 开头 | 键名无辜（`database_url`/`auth`/`endpoint`）也拒绝发送，原因 `secret_value`；不带凭据的 `postgres://db:5432/vade`、`https://host/v1` 正常下发 |
 
@@ -141,4 +141,4 @@ evolve_llm_model = "vendor-small"
 - 不做配置的**删除/回退**语义（只发当前值；要"清空"就配空串）。
 - 不做 core → 模块的密钥下发（永远只发环境变量名）。值侧同样不承载凭据：任何 `scheme://` 带凭据段的 URL（`https://user:pw@host/v1`、`postgres://u:p@db:5432/vade` 等）、认证头值（`Bearer …`/`Basic …`）、PEM 私钥（`-----BEGIN …`）或以常见密钥前缀（`sk-`/`ghp_`/`AKIA` 等）开头的值一律拒绝（原因 `secret_value`），因为审计的前提是这条通道上的每个值都可以被记录。
 - 不做模块 → core 的配置**上报**（RFC-0017 的 `evolve` 块已经是只读上报，不复用为配置通道）。
-- 不做 `[modules]` 段的 C-18 落地（§3.3，单独一批）。
+- ~~不做 `[modules]` 段的 C-18 落地（§3.3，单独一批）~~ —— 已在同一批落地（C-18 1.2.0）。

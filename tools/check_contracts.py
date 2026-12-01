@@ -1949,6 +1949,53 @@ def check_contract_rfc_pointers() -> None:
                   f"schema/{path.name}: x-vade.rfc {key!r} matches no docs/rfc/{key}-*.md")
 
 
+def check_module_config(rpc: dict, manifest: dict, config: dict) -> None:
+    """RFC-0018: the config channel is a NOTIFICATION and its shape is closed.
+
+    Three facts the RFC promises, none of which any other check covers:
+    `module/config` has no id and no result; the C-03 `capabilities.config`
+    value shapes use only the documented keyword subset; and C-18 registered the
+    `[modules]` source table it says it did.
+    """
+    entry = (rpc.get("directions", {}).get("core_to_module") or {}).get("module/config")
+    check(entry is not None, "rpc.json: core_to_module must declare module/config (RFC-0018)")
+    if entry is not None:
+        check(entry.get("kind") == "notification",
+              "rpc.json module/config: must declare kind=notification (no id, no reply)")
+        check(entry.get("result") in (None, "none (notification: no id, no reply)"),
+              f"rpc.json module/config: a notification must not declare a result (got {entry.get('result')!r})")
+        check(not entry.get("errors"),
+              "rpc.json module/config: a notification has no error envelope")
+    block = next((b for b in (rpc.get("x-vade") or {}).get("appends") or []
+                  if "RFC-0018" in str(b.get("doc") or "")), None)
+    check(block is not None, "rpc.json: missing the RFC-0018 append block for module/config")
+    if block is not None:
+        check(set(block.get("adds") or []) == {"module/config"},
+              "rpc.json: the RFC-0018 append must add exactly module/config")
+        check("none" in str(block.get("rewrites") or ""),
+              "rpc.json: the RFC-0018 append must be rewrite-free")
+
+    config_value = (manifest.get("$defs") or {}).get("configValue") or {}
+    allowed = {"type", "enum", "minimum", "maximum", "maxLength", "description"}
+    unknown = set(config_value.get("properties") or {}) - allowed
+    check(not unknown,
+          f"manifest.schema.json configValue: unsupported keywords {sorted(unknown)} "
+          f"(core validates pushed values against this subset only)")
+    check(set(config_value.get("properties") or {}) == allowed,
+          "manifest.schema.json configValue: keyword set must stay the documented six "
+          "(type/enum/minimum/maximum/maxLength/description)")
+
+    modules = (config.get("properties") or {}).get("modules")
+    check(modules is not None,
+          "config.schema.json: C-18 must declare the [modules] source table (RFC-0018 §3.3)")
+    if modules is not None:
+        check(modules.get("type") == "object",
+              "config.schema.json modules: must be an object")
+        check(bool(modules.get("patternProperties")),
+              "config.schema.json modules: table names must be constrained by patternProperties "
+              "(a free object would accept a typo'd module id as a silent dead key)")
+
+
 def main() -> int:
     manifest = load("manifest.schema.json")
     errors = load("errors.json")
@@ -1961,6 +2008,7 @@ def main() -> int:
     check(rpc.get("id") == "C-05", "rpc.json: id != C-05")
     check(config.get("x-vade", {}).get("contract") == "C-18", "config.schema.json: contract id != C-18")
     check_memory_admin(memory_admin)
+    check_module_config(rpc, manifest, config)
     check_contract_rfc_pointers()
 
     expected = declared_codes()

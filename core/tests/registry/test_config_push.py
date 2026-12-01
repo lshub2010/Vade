@@ -275,9 +275,10 @@ def test_llm_token_parameters_are_not_credentials():
 
 def test_credential_shaped_token_keys_are_still_refused():
     declared = {k: {"type": "string"} for k in
-                ("auth_token", "access_token", "api_token", "x-token")}
+                ("auth_token", "access_token", "api_token", "x-token",
+                 "token", "github_token", "webhook_token", "token_value")}
     _values, rejected = filter_values(
-        declared, {"auth_token": "a", "access_token": "b", "api_token": "c", "x-token": "d"},
+        declared, {k: "v" for k in declared},
     )
     assert {key for key, reason in rejected if reason == "secret_key"} == set(declared)
 

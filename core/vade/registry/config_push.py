@@ -34,7 +34,7 @@ from typing import Any, Mapping
 #: name or a value means, or one path accepts what the other refuses. Both
 #: definitions live in `config` (the lower layer); re-exported here so existing
 #: `from vade.registry.config_push import SECRET_KEY_RE` keeps working.
-from ..config import SECRET_KEY_RE, looks_like_secret_value
+from ..config import SECRET_KEY_RE, is_secret_key, looks_like_secret_value
 
 __all__ = [
     "SECRET_KEY_RE",
@@ -65,7 +65,7 @@ def filter_values(
         if not isinstance(key, str) or not key:
             rejected.append((str(key), "bad_key"))
             continue
-        if SECRET_KEY_RE.search(key):
+        if is_secret_key(key):
             # Never forwarded, even if the module declared it: the module is
             # not the authority on what a credential is.
             rejected.append((key, "secret_key"))

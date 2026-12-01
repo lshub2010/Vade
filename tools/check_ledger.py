@@ -246,14 +246,26 @@ def main() -> int:
         # as a C-18 append, but a contract can also bump in place. Deriving this
         # from the schema means deleting `contract_versions` from the ledger can
         # no longer hide a version bump — the contract still says who owns it.
+        # A contract naming this RFC must ALSO be covered by the ledger's
+        # `contract_versions`, at the version the file really carries: deriving
+        # `has_appends` from the schema alone let a ledger that silently dropped
+        # `contract_versions` pass, so a version bump could go unreported.
         for rel in sorted((ROOT / "schema").glob("*.json")):
             try:
                 doc = json.loads(rel.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if (doc.get("x-vade") or {}).get("rfc") == key:
-                has_appends = True
-                break
+            xvade = doc.get("x-vade") or {}
+            if xvade.get("rfc") != key:
+                continue
+            has_appends = True
+            claimed = (fact.get("contract_versions") or {}).get(f"schema/{rel.name}")
+            check(claimed is not None,
+                  f"{key}: schema/{rel.name} declares `x-vade.rfc: {key}` but the LEDGER "
+                  f"omits it from `contract_versions` — the version bump would go unreported")
+            check(claimed == xvade.get("version"),
+                  f"{key}: schema/{rel.name} is {xvade.get('version')!r} but the LEDGER "
+                  f"claims {claimed!r}")
         impl_state = fact.get("impl_state")
         impl_paths = fact.get("impl") or []
         contract_versions = fact.get("contract_versions") or {}

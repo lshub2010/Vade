@@ -109,16 +109,18 @@ def _mismatch(spec: Mapping[str, Any], value: Any) -> str | None:
     return None
 
 
-def revision_for(previous: int | None, *, bump: bool = True) -> int:
+def revision_for(previous: int | None, *, changed: bool = True) -> int:
     """Monotonic revision for one module instance.
 
-    `bump=False` returns the revision already in force (a reconnect resends the
-    SAME revision, and the module ignores it), which is what keeps a reconnect
-    from resetting runtime state that is already correct.
+    `changed=False` returns the revision already in force: a reconnect carrying
+    the SAME values must not reset runtime state, and the module ignores a
+    revision it has applied. `changed=True` bumps, because a module drops
+    `revision <= applied` — resending an old number with new values would be
+    silently ignored.
     """
     if previous is None:
         return 1
-    return previous + 1 if bump else previous
+    return previous + 1 if changed else previous
 
 
 def build_notification(revision: int, values: Mapping[str, Any]) -> dict[str, Any]:

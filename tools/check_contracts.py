@@ -775,9 +775,9 @@ def check_model_discover(rpc: dict) -> None:
         check(set(entry.get("errors") or []) == MODEL_DISCOVER_ERRORS,
               "rpc.json model/discover.errors must be exactly {UNAVAILABLE, INTERNAL} "
               "(no new code)")
-    check(rpc.get("version") == "1.8.0",
-          f"rpc.json: version must be 1.8.0 after the model/discover append "
-          f"(got {rpc.get('version')!r})")
+    check(rpc.get("version") in ("1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.8.0 after the model/discover append, or 1.9.0 once "
+          f"RFC-0018 appends on top (got {rpc.get('version')!r})")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1282,9 +1282,9 @@ def check_subagent_events(events: dict, declared_events: dict, schema_events: se
         & (set(directions.get("module_to_core") or {}) | set(directions.get("core_to_module") or {}))
     )
     check(not elsewhere, f"rpc.json: RFC-0012 methods must not be module-facing: {elsewhere}")
-    check(rpc.get("version") in ("1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0"),
+    check(rpc.get("version") in ("1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
           f"rpc.json: version must be 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), "
-          f"1.7.0 (RFC-0016) or 1.8.0 (0.0.3 model/discover, the current head) "
+          f"1.7.0 (RFC-0016), 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, the current head) "
           f"(got {rpc.get('version')!r})")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0012" in str(b.get("doc") or "")), None)
@@ -1544,10 +1544,10 @@ def check_session_meta(rpc: dict, events: dict) -> None:
             check(field in entry, f"rpc.json {name}: missing {field}")
         unknown = sorted(set(entry.get("errors") or []) - codes)
         check(not unknown, f"rpc.json {name}: errors not declared in C-04: {unknown}")
-    check(rpc.get("version") in ("1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0"),
+    check(rpc.get("version") in ("1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
           f"rpc.json: version must be 1.3.0 (RFC-0010), 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), "
-          f"1.6.0 (RFC-0015), 1.7.0 (RFC-0016) or 1.8.0 (0.0.3 model/discover, the current head) "
-          f"(got {rpc.get('version')!r})")
+          f"1.6.0 (RFC-0015), 1.7.0 (RFC-0016), 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, "
+          f"the current head) (got {rpc.get('version')!r})")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0010" in str(b.get("doc") or "")), None)
     check(rblock is not None, "rpc.json: missing the x-vade.appends block for RFC-0010")
@@ -1670,10 +1670,10 @@ def check_session_search(rpc: dict) -> None:
                   f"rpc.json session/search hit-row shape drifted: {sorted(set(rows[0]) ^ SESSION_SEARCH_HIT_KEYS)}")
         else:
             check(False, "rpc.json session/search.result.results: must declare the hit-row shape (one object)")
-    check(rpc.get("version") in ("1.5.0", "1.6.0", "1.7.0", "1.8.0"),
-          f"rpc.json: version must be 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), 1.7.0 (RFC-0016) or "
-          f"1.8.0 (0.0.3 model/discover, the current head) after the RFC-0014 append "
-          f"(got {rpc.get('version')!r})")
+    check(rpc.get("version") in ("1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), 1.7.0 (RFC-0016), "
+          f"1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, the current head) after the "
+          f"RFC-0014 append (got {rpc.get('version')!r})")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1776,9 +1776,9 @@ def check_blob_token(rpc: dict) -> None:
         check(set(entry.get("errors") or []) == BLOB_TOKEN_ERRORS,
               "rpc.json ui/blob.token.errors must be exactly the four reused C-04 codes (no new code)")
 
-    check(rpc.get("version") == "1.8.0",
-          f"rpc.json: version must be 1.8.0 (0.0.3 model/discover owns the C-05 head; "
-          f"the RFC-0016 append block itself stays 1.7.0) (got {rpc.get('version')!r})")
+    check(rpc.get("version") in ("1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018 on top); "
+          f"the RFC-0016 append block itself stays 1.7.0 (got {rpc.get('version')!r})")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1848,9 +1848,9 @@ def check_snapshot_contract(rpc: dict) -> None:
     wiring: a schema/gate that describes a marker the code never emits is the
     "test green, feature dead" failure this repo keeps re-learning.
     """
-    check(rpc.get("version") == "1.8.0",
-          f"rpc.json: version must be 1.8.0 (the 0.0.3 model/discover append is the "
-          f"C-05 head; f15 removes no field, adds no method and registers no block) "
+    check(rpc.get("version") in ("1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.8.0 or 1.9.0 (the C-05 head after model/discover and "
+          f"RFC-0018; f15 removes no field, adds no method and registers no block) "
           f"(got {rpc.get('version')!r})")
     blocks = (rpc.get("x-vade") or {}).get("appends") or []
     f15_blocks = [b for b in blocks if isinstance(b, dict)

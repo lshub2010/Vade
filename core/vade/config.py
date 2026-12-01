@@ -31,6 +31,7 @@ __all__ = [
     "SCHEMA_PATH",
     "ENV_PREFIX",
     "SECRET_KEY_RE",
+    "is_secret_key",
     "SECRET_VALUE_PREFIXES",
     "looks_like_secret_value",
 ]
@@ -46,14 +47,47 @@ ENV_NESTING = "__"
 #: `access_key` / `session_key` / `signing_key` are the AK/SK spellings cloud
 #: SDKs use; `authorization` / `bearer` / `cookie` cover the header names a
 #: module might mistake for a plain setting.
+#: Keys that talk ABOUT tokens (a count, a budget, a limit) rather than being one.
+#: `max_tokens`, `input_tokens`, `tokens_per_request`, `token_count` are ordinary
+#: model parameters; treating them as credentials aborted startup and turned them
+#: into dead keys. A bare `token` / `github_token` IS a credential, so a quantity
+#: key must be qualified on one side or the other.
+_TOKEN_UNITS = (
+    "count|limit|budget|size|len|length|usage|total|max|min|per|avg|input|output|"
+    "prompt|completion|context|request|requests|used|remaining"
+)
+_TOKEN_QUANTIFIERS = (
+    "max|min|num|total|per|avg|input|output|prompt|completion|context|budget|"
+    "count|used|remaining"
+)
+#: `<quantifier>_...token(s)` with an optional unit tail: max_tokens, max_tokens_per_request
+_TOKEN_QUANTITY_PREFIX_RE = re.compile(
+    rf"^(?:{_TOKEN_QUANTIFIERS})[_-](?:[a-z0-9]+[_-])*tokens?(?:[_-](?:{_TOKEN_UNITS}))*$",
+    re.IGNORECASE,
+)
+#: `token(s)_<unit>`: tokens_per_request, token_count
+_TOKEN_QUANTITY_SUFFIX_RE = re.compile(
+    rf"^tokens?[_-](?:{_TOKEN_UNITS})(?:[_-](?:{_TOKEN_UNITS}))*$",
+    re.IGNORECASE,
+)
+
+
+def _is_token_quantity(key: str) -> bool:
+    return bool(
+        _TOKEN_QUANTITY_PREFIX_RE.match(key) or _TOKEN_QUANTITY_SUFFIX_RE.match(key)
+    )
+
+
 SECRET_KEY_RE = re.compile(
     r"("
     r"api[_-]?key|apikey"
-    # `token` alone is NOT a credential word: `max_tokens`, `input_tokens`,
-    # `tokens_per_request` and `token_count` are ordinary model parameters, and
-    # treating them as secrets both aborted startup and turned them into dead
-    # keys. Only the credential-shaped spellings count.
-    r"|(?:^|[^a-z])(?:auth|access|api|refresh|id|bearer|session|security|x)[_-]?tokens?"
+    # `token` IS a credential word (`token`, `github_token`, `webhook_token`,
+    # `token_value`), but a bare substring rule also caught `max_tokens`,
+    # `input_tokens`, `tokens_per_request` and `token_count` — ordinary model
+    # parameters, which it then aborted at startup and turned into dead keys.
+    # So: whole word or suffix, EXCEPT the quantity prefixes below.
+    r"|tokens?(?![a-z])"
+    r"|[a-z0-9]+[_-]tokens?(?![a-z])"
     r"|secret"
     r"|password|passwd"
     r"|credential"
@@ -88,6 +122,18 @@ _USERNAME_ONLY_SCHEMES = re.compile(r"^(?:ssh|git|svn|ftp|sftp)$", re.IGNORECASE
 #: `jdbc:<subprotocol>://<rest>`: the authority is inside the path, not the netloc.
 _JDBC_RE = re.compile(r"^jdbc:[a-z0-9]+:(.+)$", re.IGNORECASE)
 _PEM_PREFIX = "-----BEGIN "
+
+
+def is_secret_key(key: str) -> bool:
+    """True when a config KEY names a credential.
+
+    The one place both `core.toml` validation and the `module/config` filter
+    ask, so a key core aborts on at startup is never a key core later forwards.
+    Quantity keys (`max_tokens`, `token_count`) are explicitly not credentials.
+    """
+    if _is_token_quantity(key):
+        return False
+    return bool(SECRET_KEY_RE.search(key))
 
 
 def looks_like_secret_value(value: Any) -> bool:
@@ -164,7 +210,7 @@ def _query_carries_credentials(query: str) -> bool:
         pairs = parse_qsl(query, keep_blank_values=True)
     except ValueError:
         return False
-    return any(SECRET_KEY_RE.search(name) for name, _ in pairs)
+    return any(is_secret_key(name) for name, _ in pairs)
 
 
 class ConfigError(VadeError):
@@ -419,7 +465,7 @@ def _check_secrets(values: Mapping[str, Any], schema: Mapping[str, Any], prefix:
             continue
         if str(key).endswith("_env"):
             continue  # env var NAME, allowed
-        if isinstance(value, str) and value and SECRET_KEY_RE.search(str(key)):
+        if isinstance(value, str) and value and is_secret_key(str(key)):
             raise ConfigError(
                 dotted,
                 "secret literals are forbidden; put the value in an environment variable and use <name>_env = \"ENV_VAR_NAME\"",

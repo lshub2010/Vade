@@ -66,7 +66,7 @@ RFC-0017 让管理员**看见**了模块自己的模型连接状态，但改不�
 | `revision` | integer | ≥1，单调递增；模块记录见过的最大 revision，`<=` 已应用的直接忽略 |
 | `values` | object | 键必须在模块 `capabilities.config.properties` 里；`additionalProperties: false` 由 core 在发送前过滤 |
 
-`values` 两侧都不承载凭据：**键名**命中密钥模式（`api_key`/`token`/`password`/`authorization`/`bearer`/`access_key`/`session_key`/`signing_key`/`cookie`/`dsn`/`connection_string` 等）记 `secret_key`；**值**是带 userinfo 的 URL（`scheme://user:pw@host/v1`）或以常见密钥前缀（`sk-`/`sk_`/`ghp_`/`xoxb-`/`AKIA`）开头记 `secret_value`。两种都只记审计、绝不发送——否则这个 payload 就不能被记录。
+`values` 两侧都不承载凭据：**键名**命中密钥模式（`api_key`/`token`/`password`/`authorization`/`bearer`/`access_key`/`session_key`/`signing_key`/`cookie`/`dsn`/`connection_string` 等）记 `secret_key`；**值**命中以下任一形态记 `secret_value`：任何 `scheme://` 且带凭据段的 URL（`https://user:pw@host/v1`，同样包括 `postgres://u:p@db:5432/vade`、`redis://:pw@cache`、`mongodb+srv://u:p@cluster/db`、`amqp://u:p@rabbit/`、`s3://key:secret@bucket/k`——scheme 不限 http/https）、认证头值（`Bearer …`/`Basic …`/`Digest …`/`Negotiate …`，Base64 密文同样命中）、PEM 私钥（`-----BEGIN …`），或以常见密钥前缀（`sk-`/`sk_`/`ghp_`/`xoxb-`/`AKIA`）开头。两种都只记审计、绝不发送——否则这个 payload 就不能被记录。
 
 ### 3.2 `capabilities.config`（C-03，可选）
 
@@ -134,11 +134,11 @@ evolve_llm_model = "vendor-small"
 | A7 | SDK 未注册 `on_config` | 收到通知不崩，日志 `config.ignored` |
 | A8 | C-18 未被改动 | `git diff` 里 `schema/config.schema.json` 为空 |
 | A9 | memory 模块收到 `evolve_llm_base_url` | `memory/admin_stats` 的 `evolve.base_url` 立即反映新值（无需重启） |
-| A10 | 值本身是凭据（`https://user:pw@host/v1`，或以 `sk-`/`ghp_`/`AKIA` 开头） | 键名无辜也拒绝发送，原因 `secret_value`；纯 `https://host/v1` 正常下发 |
+| A10 | 值本身是凭据：任何 `scheme://` 带凭据段的 URL（`postgres://vade:pw@db:5432/vade`、`redis://:pw@cache`）、认证头值（`Bearer eyJ…`、`Basic <base64>`）、PEM 私钥（`-----BEGIN RSA PRIVATE KEY-----`），或以 `sk-`/`ghp_`/`AKIA` 开头 | 键名无辜（`database_url`/`auth`/`endpoint`）也拒绝发送，原因 `secret_value`；不带凭据的 `postgres://db:5432/vade`、`https://host/v1` 正常下发 |
 
 ## 7. 不做的事
 
 - 不做配置的**删除/回退**语义（只发当前值；要"清空"就配空串）。
-- 不做 core → 模块的密钥下发（永远只发环境变量名）。值侧同样不承载凭据：URL 带 userinfo（`https://user:pw@host/v1`）或以常见密钥前缀（`sk-`/`ghp_`/`AKIA` 等）开头的值一律拒绝（原因 `secret_value`），因为审计的前提是这条通道上的每个值都可以被记录。
+- 不做 core → 模块的密钥下发（永远只发环境变量名）。值侧同样不承载凭据：任何 `scheme://` 带凭据段的 URL（`https://user:pw@host/v1`、`postgres://u:p@db:5432/vade` 等）、认证头值（`Bearer …`/`Basic …`）、PEM 私钥（`-----BEGIN …`）或以常见密钥前缀（`sk-`/`ghp_`/`AKIA` 等）开头的值一律拒绝（原因 `secret_value`），因为审计的前提是这条通道上的每个值都可以被记录。
 - 不做模块 → core 的配置**上报**（RFC-0017 的 `evolve` 块已经是只读上报，不复用为配置通道）。
 - 不做 `[modules]` 段的 C-18 落地（§3.3，单独一批）。

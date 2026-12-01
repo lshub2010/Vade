@@ -232,3 +232,17 @@ def test_the_notification_has_no_id():
     assert "id" not in frame
     assert frame["method"] == "module/config"
     assert frame["params"] == {"revision": 3, "values": {"k": "v"}}
+
+
+def test_token_matching_does_not_swallow_tokenizer():
+    """`token` is a credential word; `tokenizer` is a setting.
+
+    A plain substring match rejected `tokenizer = "cl100k"` at startup, which is
+    a legitimate config key — over-blocking is its own kind of bug.
+    """
+    declared = {"tokenizer": {"type": "string"}, "auth_token": {"type": "string"}}
+    values, rejected = filter_values(
+        declared, {"tokenizer": "cl100k", "auth_token": "abc"}
+    )
+    assert values == {"tokenizer": "cl100k"}
+    assert rejected == [("auth_token", "secret_key")]

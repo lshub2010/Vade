@@ -49,7 +49,10 @@ ENV_NESTING = "__"
 SECRET_KEY_RE = re.compile(
     r"("
     r"api[_-]?key|apikey"
-    r"|token"
+    # `token` must be a whole word or a suffix (`auth_token`, `x-token`):
+    # a plain substring match also rejected `tokenizer = "cl100k"`, which is a
+    # legitimate setting and would have aborted startup.
+    r"|(?:^|[^a-z])(?:[a-z]+[_-])?tokens?(?:[_-][a-z]+)?(?![a-z])"
     r"|secret"
     r"|password|passwd"
     r"|credential"

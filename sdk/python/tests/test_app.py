@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 
 import pytest
 
@@ -218,6 +220,35 @@ async def test_on_config_applies_a_revision_and_ignores_a_missing_handler():
 
     bare = ModuleApp("com.example.bare", "1.0.0", instance_id="main")
     assert await bare.dispatch_config(1, {"k": "v"}) == {"applied": False, "reason": "no_handler"}
+
+
+async def test_a_missing_config_handler_is_logged_not_swallowed():
+    """RFC-0018 §6 A7: no `on_config` must not crash — and must not be silent.
+
+    `module/config` is a notification, so core never learns that the push went
+    nowhere. The `config.ignored` line is the only evidence an operator has.
+    """
+    from vade_sdk.logging import JsonLogger
+
+    stream = io.StringIO()
+    app = ModuleApp(
+        "com.example.nocfg", "1.0.0", instance_id="main",
+        logger=JsonLogger("com.example.nocfg", "main", stream=stream),
+    )
+
+    assert await app.dispatch_config(7, {"k": "v"}) == {
+        "applied": False,
+        "reason": "no_handler",
+    }
+
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    ignored = [r for r in records if r["msg"] == "config.ignored"]
+    assert len(ignored) == 1, records
+    assert ignored[0]["level"] == "info"
+    assert ignored[0]["reason"] == "no_handler"
+    assert ignored[0]["revision"] == 7
+    # `code` is null on purpose (not an error); the logger drops nulls.
+    assert "code" not in ignored[0]
 
 
 async def test_an_async_config_handler_is_awaited():

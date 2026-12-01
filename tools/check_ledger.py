@@ -285,7 +285,12 @@ def main() -> int:
             check(impl_state in EMPTY_IMPL_STATES,
                   f"{key}: empty impl list but impl_state is {impl_state!r}")
         for rel in impl_paths:
-            check((ROOT / rel).exists(), f"{key}: implementation path does not exist: {rel}")
+            path = ROOT / rel
+            check(path.exists(), f"{key}: implementation path does not exist: {rel}")
+            # A directory proves nothing: `impl: ["core/vade/"]` used to pass.
+            if path.exists():
+                check(path.is_file(),
+                      f"{key}: implementation path must be a file, not a directory: {rel}")
 
         # acceptance table recount.
         rows_n, checked_n = acceptance_truth(rfc_path)

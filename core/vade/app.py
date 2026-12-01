@@ -73,6 +73,10 @@ class App:
         #: value must get the next number — a reused one would be dropped by the
         #: module's `revision <= applied` check.
         self._config_pushes: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        #: RFC-0018: in-flight `module/config` tasks. asyncio keeps only a WEAK
+        #: reference to a task; without this set a pending push can be collected
+        #: before it ever runs.
+        self._config_tasks: set[Any] = set()
         self.started = False
 
     # ------------------------------------------------------------------ lifecycle
@@ -395,6 +399,11 @@ class App:
             task = asyncio.get_running_loop().create_task(
                 self.push_module_config(connection, manifest)
             )
+            # asyncio holds only a weak reference: keep the task alive until it
+            # finishes, then drop it so a long-lived core does not accumulate
+            # completed tasks.
+            self._config_tasks.add(task)
+            task.add_done_callback(self._config_tasks.discard)
             # A background task's exception is otherwise only printed by the
             # loop's "never retrieved" handler, long after registration.
             task.add_done_callback(_log_config_push_failure)

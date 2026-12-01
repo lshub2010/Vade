@@ -164,6 +164,23 @@ def test_a_changed_value_bumps_the_revision_and_reverting_bumps_again():
     asyncio.run(scenario())
 
 
+def test_a_pending_push_task_is_held_then_released():
+    """asyncio keeps only a weak ref; the app must hold the task until it ends."""
+    async def scenario():
+        app = _app({"evolve_llm_model": "vendor-small"})
+        connection = FakeConnection()
+        manifest = _manifest({"evolve_llm_model": {"type": "string"}})
+        app._peer_fingerprint = lambda conn: "fp-test"
+        app.register_module(connection, manifest)
+        assert len(app._config_tasks) == 1  # strong ref while pending
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert app._config_tasks == set()  # done callback dropped it
+        assert len(connection.notifications) == 1
+
+    asyncio.run(scenario())
+
+
 def test_a_secret_looking_key_is_rejected_and_audited_not_sent():
     async def scenario():
         recorded: list[dict] = []

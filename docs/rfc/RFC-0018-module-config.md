@@ -122,10 +122,10 @@ evolve_llm_model = "vendor-small"
 |---|---|---|
 | A1 | 模块未声明 `capabilities.config` | core 不发 `module/config`（真 WS 断言零帧） |
 | A2 | 模块声明两个键，core 配了一个 | 只发配置的那个键 |
-| A3 | core 配置了模块未声明的键 | 该键被过滤，审计记 `config.rejected` 原因 `not_declared` |
+| A3 | core 配置了模块未声明的键 | 该键被过滤，审计记 `module.config_rejected`，原因 `not_declared` |
 | A4 | 值违反模块声明值域（如 `maxLength` 超限） | 被过滤 + 审计，不发 |
 | A5 | 同一 `revision` 重连后重发 | 模块只应用一次（第二次忽略） |
-| A6 | 值里出现 `api_key`/`token` 字面量键名 | core 拒绝发送并审计 `secret_key_rejected` |
+| A6 | 值里出现 `api_key`/`token` 字面量键名 | core 拒绝发送并审计 `module.config_rejected`，原因 `secret_key` |
 | A7 | SDK 未注册 `on_config` | 收到通知不崩，日志 `config.ignored` |
 | A8 | C-18 未被改动 | `git diff` 里 `schema/config.schema.json` 为空 |
 | A9 | memory 模块收到 `evolve_llm_base_url` | `memory/admin_stats` 的 `evolve.base_url` 立即反映新值（无需重启） |

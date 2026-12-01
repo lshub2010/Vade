@@ -11,10 +11,13 @@ Two rules are enforced here, not in the module:
 
 * **A secret is never sent.** A key whose name looks like a credential
   (`api_key` / `token` / `secret` / `password` / `access_key` / `authorization`
-  / `bearer` …) is rejected outright, and so is a value that *is* one — a URL
-  with userinfo (`https://u:p@host/v1`) or a value starting with a known key
-  prefix (`sk-`, `ghp_`, `AKIA`, …). Secrets travel as environment-variable
-  NAMES only (design §7.9.1 rule 4), so this payload can be logged and audited.
+  / `bearer` …) is rejected outright, and so is a value that *is* one:
+  a URL with userinfo on ANY scheme (`https://u:p@host/v1`,
+  `postgres://u:p@db/vade`, `redis://:pw@cache`), an auth header value
+  (`Bearer …`, `Basic …`), a PEM private key (`-----BEGIN …`), or a value
+  starting with a known key prefix (`sk-`, `ghp_`, `AKIA`, …). Secrets travel as
+  environment-variable NAMES only (design §7.9.1 rule 4), so this payload can be
+  logged and audited.
 * **A value must fit the declared shape.** The subset is `type` / `enum` /
   `minimum` / `maximum` / `maxLength`; core validates before sending so a
   module never has to defend against its own configuration.
@@ -25,13 +28,13 @@ running; a config push must never block registration or a turn.
 
 from __future__ import annotations
 
-import re
 from typing import Any, Mapping
-from urllib.parse import urlsplit
 
-#: Reused, not duplicated: `core.toml` and the wire must agree on what a
-#: credential prefix is, or one path accepts what the other refuses.
-from ..config import _SECRET_VALUE_PREFIXES
+#: Reused, not duplicated: `core.toml` and the wire must agree on what a key
+#: name or a value means, or one path accepts what the other refuses. Both
+#: definitions live in `config` (the lower layer); re-exported here so existing
+#: `from vade.registry.config_push import SECRET_KEY_RE` keeps working.
+from ..config import SECRET_KEY_RE, looks_like_secret_value
 
 __all__ = [
     "SECRET_KEY_RE",
@@ -43,59 +46,6 @@ __all__ = [
 ]
 
 CONFIG_METHOD = "module/config"
-
-#: A key name that could carry a credential. Matched on the normalised name so
-#: `apiKey`, `api_key`, `API-KEY` and `x-api-key` all trip. `access_key` /
-#: `session_key` / `signing_key` are the AK/SK spellings cloud SDKs use;
-#: `authorization` / `bearer` / `cookie` cover the header names a module might
-#: mistake for a plain setting.
-SECRET_KEY_RE = re.compile(
-    r"("
-    r"api[_-]?key|apikey"
-    r"|token"
-    r"|secret"
-    r"|password|passwd"
-    r"|credential"
-    r"|private[_-]?key"
-    r"|access[_-]?key"
-    r"|secret[_-]?key"
-    r"|session[_-]?key"
-    r"|signing[_-]?key"
-    r"|authorization"
-    r"|bearer"
-    r"|cookie"
-    r"|dsn"
-    r"|connection[_-]?string"
-    r")",
-    re.IGNORECASE,
-)
-
-#: Schemes whose userinfo section can carry a credential.
-_URL_SCHEMES = ("http://", "https://")
-
-
-def looks_like_secret_value(value: Any) -> bool:
-    """True when `value` itself looks like a credential, not just its key.
-
-    Two shapes trip: a URL with userinfo (`https://user:pw@host/v1` — a
-    base_url is a legitimate setting, an embedded password is not) and a value
-    starting with a known key prefix (`sk-`, `ghp_`, `AKIA`, ...). Checking the
-    key name alone is not enough: `endpoint` is an innocent name.
-    """
-    if not isinstance(value, str):
-        return False
-    if value.startswith(_SECRET_VALUE_PREFIXES):
-        return True
-    if value[:8].lower().startswith(_URL_SCHEMES):
-        try:
-            parts = urlsplit(value)
-            return bool(parts.username or parts.password)
-        except ValueError:
-            # A malformed authority (bad IPv6 literal, stray bracket) is not
-            # provably safe, but it is also not a credential we can see; let
-            # the declared-shape check reject it on its own terms.
-            return False
-    return False
 
 
 def filter_values(
@@ -125,8 +75,9 @@ def filter_values(
             rejected.append((key, "not_declared"))
             continue
         if looks_like_secret_value(value):
-            # Same reason as above, one level down: `base_url` is a fine key
-            # name and still must not carry `https://u:p@host`.
+            # Same reason as above, one level down: `base_url` / `endpoint` /
+            # `auth` are fine key names and still must not carry
+            # `postgres://u:p@db` or `Bearer ...`.
             rejected.append((key, "secret_value"))
             continue
         reason = _mismatch(spec, value)

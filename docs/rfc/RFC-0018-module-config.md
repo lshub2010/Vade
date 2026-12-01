@@ -63,7 +63,7 @@ RFC-0017 让管理员**看见**了模块自己的模型连接状态，但改不�
 
 | 字段 | 类型 | 约束 |
 |---|---|---|
-| `revision` | integer | ≥1，单调递增；模块按 **(revision, values)** 判重——两者都等于上次已应用的才忽略。core 的计数器只在内存，重启后从 1 重来，所以「revision 更低但值不同」必须照常应用，否则重启后的配置永远下不去 |
+| `revision` | integer | ≥1，单次 core 生命周期内单调递增（重启后从 1 重来）；模块按 **(revision, values)** 判重——两者都等于上次已应用的才忽略。core 的计数器只在内存，重启后从 1 重来，所以「revision 更低但值不同」必须照常应用，否则重启后的配置永远下不去 |
 | `values` | object | 键必须在模块 `capabilities.config.properties` 里；`additionalProperties: false` 由 core 在发送前过滤 |
 
 `values` 两侧都不承载凭据：**键名**命中密钥模式（`api_key`/`token`/`password`/`authorization`/`bearer`/`access_key`/`session_key`/`signing_key`/`cookie`/`dsn`/`connection_string` 等）记 `secret_key`；**值**命中以下任一形态记 `secret_value`：任何 `scheme://` 且带凭据段的 URL（`https://user:pw@host/v1`，同样包括 `postgres://u:p@db:5432/vade`、`redis://:pw@cache`、`mongodb+srv://u:p@cluster/db`、`amqp://u:p@rabbit/`、`s3://key:secret@bucket/k`——scheme 不限 http/https）、认证头值（`Bearer …`/`Basic …`/`Digest …`/`Negotiate …`，Base64 密文同样命中）、PEM 私钥（`-----BEGIN …`），或以常见密钥前缀（`sk-`/`sk_`/`ghp_`/`xoxb-`/`AKIA`）开头。两种都只记审计、绝不发送——否则这个 payload 就不能被记录。
@@ -98,7 +98,7 @@ evolve_llm_base_url = "https://up.example/v1"
 evolve_llm_model = "vendor-small"
 ```
 
-> **注意**：本节需要 C-18 升版（新增 `[modules]` 动态段）。`config.schema.json` 的根是 `additionalProperties: false`，动态模块段要用 `patternProperties` 表达。这一步单独一批做，不与本提案的通道实现混在一起——先有通道，再有配置源。
+> **注意**：本节需要 C-18 升版（新增 `[modules]` 动态段）。`config.schema.json` 的根是 `additionalProperties: false`，动态模块段要用 `patternProperties` 表达。本节与通道同批落地（C-18 1.2.0）；原本计划的「先通道、后配置源」被并成一批，因为只交通道会让整条链路在生产上是死代码。
 >
 > **已落地（第二批，C-18 1.2.0）**：`schema/config.schema.json` 新增根级 `modules`（`patternProperties` 键 = C-03 的 module_id `^[a-z][a-z0-9]*(\.[a-z][a-z0-9_-]*)+$`，值叶子只允许 `string|integer|number|boolean` 且带 `x-vade{apply: hot, owner: C2}`）；`App.module_config()` 改为从 `config.section("modules")` 按**整键**取表（module_id 带点，点分路径会把它拆成四段而永远取不到），`module_config_source` 保留为测试/嵌入方覆盖点。同时修掉 `load_config` 的一个既有缺口：`_deep_merge` 原先只认 `properties`，任何 `patternProperties`/`additionalProperties` 自由表（含本仓早已文档化的 `[policy.tool_risk]`）写进去都报 `UNKNOWN_CONFIG_KEY`——通道即使有 schema 也装不进值。
 
@@ -132,7 +132,7 @@ evolve_llm_model = "vendor-small"
 | A5 | 同一 `revision` 重连后重发 | 模块只应用一次（第二次忽略） |
 | A6 | 值里出现 `api_key`/`token` 字面量键名 | core 拒绝发送并审计 `module.config_rejected`，原因 `secret_key` |
 | A7 | SDK 未注册 `on_config` | 收到通知不崩，日志 `config.ignored` |
-| A8 | C-18 只按 §3.3 追加 `[modules]` 段（1.1.0 → 1.2.0），其余段逐字未改 | `git diff` 里 `schema/config.schema.json` 只含 `modules` 与 `x-vade.appends` 两块；根 `additionalProperties` 仍为 `false` |
+| A8 | C-18 只按 §3.3 追加 `[modules]` 段（1.1.0 → 1.2.0），其余段逐字未改 | `git diff` 里 `schema/config.schema.json` 只含 `modules`、`x-vade.appends` 与 `x-vade.rfc` 三处；根 `additionalProperties` 仍为 `false` |
 | A9 | memory 模块收到 `evolve_llm_base_url` | `memory/admin_stats` 的 `evolve.base_url` 立即反映新值（无需重启） |
 | A10 | 值本身是凭据：任何 `scheme://` 带凭据段的 URL（`postgres://vade:pw@db:5432/vade`、`redis://:pw@cache`）、认证头值（`Bearer eyJ…`、`Basic <base64>`）、PEM 私钥（`-----BEGIN RSA PRIVATE KEY-----`），或以 `sk-`/`ghp_`/`AKIA` 开头 | 键名无辜（`database_url`/`auth`/`endpoint`）也拒绝发送，原因 `secret_value`；不带凭据的 `postgres://db:5432/vade`、`https://host/v1` 正常下发 |
 

@@ -241,6 +241,19 @@ def main() -> int:
         # A path that merely exists proves nothing, so the in-place form must
         # name the contract file and its exact version, which is re-read here.
         has_appends = key in per_rfc
+        # A contract that names this RFC in `x-vade.rfc` IS evidence, whether or
+        # not the RFC's own append block registered it: C-18's `[modules]` lands
+        # as a C-18 append, but a contract can also bump in place. Deriving this
+        # from the schema means deleting `contract_versions` from the ledger can
+        # no longer hide a version bump — the contract still says who owns it.
+        for rel in sorted((ROOT / "schema").glob("*.json")):
+            try:
+                doc = json.loads(rel.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if (doc.get("x-vade") or {}).get("rfc") == key:
+                has_appends = True
+                break
         impl_state = fact.get("impl_state")
         impl_paths = fact.get("impl") or []
         contract_versions = fact.get("contract_versions") or {}

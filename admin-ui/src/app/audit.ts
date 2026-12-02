@@ -255,25 +255,24 @@ export function fromDateTimeLocal(value: string): number | null {
 // ------------------------------------------------------------------ 脱敏
 
 /**
- * 与 `core/vade/audit/redact.py` 的 `SENSITIVE_KEY` 同规则（第二道闸）。
+ * 与 `core/vade/config.py::is_secret_arg_key` 同规则（第二道闸）。
  *
  * 服务端已经脱敏过一次；这里再脱一次是纵深防御：`extra` 是自由字段，
  * 将来 core 换实现也别让页面把凭据显示出来。`[redacted]` 会被原样保留 ——
  * 页面要显示「有字段被丢弃」，而不是悄悄少一行。
+ *
+ * 这里的规则必须与后端逐条一致，否则页面与审计行的脱敏结果不同：
+ * 旧实现用一条宽正则（含 `auth`、`token`），把 `auth_mode`、`auth_url`、
+ * `max_tokens` 这类**合法配置**也遮成了 `[redacted]`，而后端已经不遮了。
  */
-const SENSITIVE_KEY = /(pass(word|wd|phrase)?|token|secret|credential|psk|private|api[_-]?key|access[_-]?key|auth|session[_-]?id|cookie)/i;
+const SENSITIVE_KEY = /(pass(word|wd|phrase)?|credential|psk|private|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|session[_-]?key|signing[_-]?key|authorization|cookie|dsn|connection[_-]?string|signature|tokens?(?![a-z])|[a-z0-9]+[_-]tokens?(?![a-z]))/i;
 
 /** 与 core 一致：token 的计数是数字指标，不是凭据。 */
-const SAFE_METRIC_KEYS = new Set([
-  'tokens',
-  'total_tokens',
-  'token_count',
-  'tokens_used',
-  'token_usage',
-  'prompt_tokens',
-  'completion_tokens',
-  'cached_tokens',
-]);
+const SAFE_METRIC_KEYS = new Set(['tokens', 'cached_tokens']);
+
+/** 与 core 一致：`token` 只在被限定语修饰时才是凭据，`max_tokens` 是参数。 */
+const TOKEN_QUANTITY =
+  /^(?:(?:max|min|num|total|per|avg|input|output|prompt|completion|context|budget|count|used|remaining)[_-](?:[a-z0-9]+[_-])*tokens?|tokens?[_-](?:[a-z0-9]+[_-])*(?:count|limit|budget|size|len|length|usage|total|max|min|per|avg|input|output|prompt|completion|context|request|requests|used|remaining))$/i;
 
 const REDACTED = '[redacted]';
 const MAX_STRING = 2_000;
@@ -296,7 +295,7 @@ function sanitize(value: unknown, depth: number = 0): unknown {
         break;
       }
       out[key] =
-        SAFE_METRIC_KEYS.has(key) || !SENSITIVE_KEY.test(key)
+        SAFE_METRIC_KEYS.has(key) || TOKEN_QUANTITY.test(key) || !SENSITIVE_KEY.test(key)
           ? sanitize(item, depth + 1)
           : REDACTED;
     }

@@ -447,3 +447,28 @@ def test_ordinary_query_parameters_are_not_credentials():
     for value in ("https://h/v1?auth=hunter2", "https://h/v1?token=abc",
                   "https://h/v1?signature=x"):
         assert looks_like_secret_value(value), value
+
+
+def test_line_keys_reuse_the_key_rule():
+    """A YAML/env blob's credential line is caught by the same rule as a config key.
+
+    An anchored whitelist missed `client_secret:` and `OPENAI_API_KEY=`; reusing
+    `is_secret_key` covers them without a second list to keep in sync.
+    """
+    for value in ("settings:\n  client_secret: hunter2",
+                  "dotenv: OPENAI_API_KEY=sk-abc",
+                  "db:\n  db.password: h",
+                  "x:\naws.secret_key: abc",
+                  "z:\npassphrase: p",
+                  "a:\nauth_key: k",
+                  "headers:\n  auth: Bearer x"):
+        assert looks_like_secret_value(value), value
+
+
+def test_prose_and_ordinary_parameters_stay_allowed():
+    """Templates and query parameters must not be blocked."""
+    for value in ("rules:\ntoken: 100", "You are terse.\nsignature: 此致",
+                  "steps:\ncount: 3", "note:\nauthor: 张三",
+                  "https://x/v1?key=sort", "https://x/v1?session=abc",
+                  "max_tokens=4096"):
+        assert not looks_like_secret_value(value), value

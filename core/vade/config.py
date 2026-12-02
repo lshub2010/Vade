@@ -145,7 +145,7 @@ _LINE_SECRET_KEY_RE = re.compile(
     r"private[_-]?key|access[_-]?key|secret[_-]?key|session[_-]?key|"
     r"signing[_-]?key|authorization|bearer|cookie|dsn|connection[_-]?string|"
     r"(?:auth|access|api|refresh|id|bearer|session|security|x)[_-]?tokens?|"
-    r"x[_-](?:auth|api[_-]?key|token))$",
+    r"passphrase|auth[_-]?key|x[_-](?:auth|api[_-]?key|token))$",
     re.IGNORECASE,
 )
 
@@ -204,9 +204,15 @@ def _line_looks_like_secret(line: str) -> bool:
     pair = _KEY_VALUE_LINE_RE.match(stripped)
     if pair is not None:
         name = pair.group(1)
-        if _LINE_SECRET_KEY_RE.match(name):
+        # A qualified key names the credential in its last segment:
+        # `db.password`, `aws.secret_key`, `oauth.access_token`. Matching the
+        # whole key with `^...$` missed every one of them.
+        # `db.password` -> `password`; `aws.secret_key` keeps its underscore,
+        # because `secret_key` is one credential word, not `secret` + `key`.
+        leaf = name.rsplit(".", 1)[-1]
+        if _LINE_SECRET_KEY_RE.match(name) or _LINE_SECRET_KEY_RE.match(leaf):
             return True
-        if _LINE_AUTH_PARAM_RE.match(name):
+        if _LINE_AUTH_PARAM_RE.match(name) or _LINE_AUTH_PARAM_RE.match(leaf):
             # `headers:\n  auth: Bearer x` — `auth`/`x-auth` as a line key is a
             # credential param. `token:` / `signature:` are NOT here: inside a
             # prompt template they are ordinary words (`rules:\ntoken: 100`).
@@ -272,7 +278,10 @@ def _url_carries_credentials(value: str) -> bool:
 #: `auth_provider` (ordinary settings), while `?auth=hunter2` in a URL is a
 #: credential. One regex for both either missed the query or blocked the config.
 _PARAM_SECRET_RE = re.compile(
-    r"^(?:x-)?(?:auth|passphrase|signature|key|sig|token|ticket|session|credential)$",
+    # Deliberately NOT `key` / `session` / `ticket` / `sig`: `?key=sort` and
+    # `?session=abc` are ordinary query parameters, and treating them as
+    # credentials aborted startup on legitimate config.
+    r"^(?:x-)?(?:auth|passphrase|signature|token|credential|apikey|api[_-]?key)$",
     re.IGNORECASE,
 )
 

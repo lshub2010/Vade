@@ -775,9 +775,9 @@ def check_model_discover(rpc: dict) -> None:
         check(set(entry.get("errors") or []) == MODEL_DISCOVER_ERRORS,
               "rpc.json model/discover.errors must be exactly {UNAVAILABLE, INTERNAL} "
               "(no new code)")
-    check(rpc.get("version") == "1.8.0",
-          f"rpc.json: version must be 1.8.0 after the model/discover append "
-          f"(got {rpc.get('version')!r})")
+    check(rpc.get("version") in ("1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.8.0 after the model/discover append, or 1.9.0 once "
+          f"RFC-0018 appends on top (got {rpc.get('version')!r})")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1282,9 +1282,9 @@ def check_subagent_events(events: dict, declared_events: dict, schema_events: se
         & (set(directions.get("module_to_core") or {}) | set(directions.get("core_to_module") or {}))
     )
     check(not elsewhere, f"rpc.json: RFC-0012 methods must not be module-facing: {elsewhere}")
-    check(rpc.get("version") in ("1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0"),
+    check(rpc.get("version") in ("1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
           f"rpc.json: version must be 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), "
-          f"1.7.0 (RFC-0016) or 1.8.0 (0.0.3 model/discover, the current head) "
+          f"1.7.0 (RFC-0016), 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, the current head) "
           f"(got {rpc.get('version')!r})")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0012" in str(b.get("doc") or "")), None)
@@ -1544,10 +1544,10 @@ def check_session_meta(rpc: dict, events: dict) -> None:
             check(field in entry, f"rpc.json {name}: missing {field}")
         unknown = sorted(set(entry.get("errors") or []) - codes)
         check(not unknown, f"rpc.json {name}: errors not declared in C-04: {unknown}")
-    check(rpc.get("version") in ("1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0"),
+    check(rpc.get("version") in ("1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
           f"rpc.json: version must be 1.3.0 (RFC-0010), 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), "
-          f"1.6.0 (RFC-0015), 1.7.0 (RFC-0016) or 1.8.0 (0.0.3 model/discover, the current head) "
-          f"(got {rpc.get('version')!r})")
+          f"1.6.0 (RFC-0015), 1.7.0 (RFC-0016), 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, "
+          f"the current head) (got {rpc.get('version')!r})")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0010" in str(b.get("doc") or "")), None)
     check(rblock is not None, "rpc.json: missing the x-vade.appends block for RFC-0010")
@@ -1670,10 +1670,10 @@ def check_session_search(rpc: dict) -> None:
                   f"rpc.json session/search hit-row shape drifted: {sorted(set(rows[0]) ^ SESSION_SEARCH_HIT_KEYS)}")
         else:
             check(False, "rpc.json session/search.result.results: must declare the hit-row shape (one object)")
-    check(rpc.get("version") in ("1.5.0", "1.6.0", "1.7.0", "1.8.0"),
-          f"rpc.json: version must be 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), 1.7.0 (RFC-0016) or "
-          f"1.8.0 (0.0.3 model/discover, the current head) after the RFC-0014 append "
-          f"(got {rpc.get('version')!r})")
+    check(rpc.get("version") in ("1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), 1.7.0 (RFC-0016), "
+          f"1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, the current head) after the "
+          f"RFC-0014 append (got {rpc.get('version')!r})")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1776,9 +1776,9 @@ def check_blob_token(rpc: dict) -> None:
         check(set(entry.get("errors") or []) == BLOB_TOKEN_ERRORS,
               "rpc.json ui/blob.token.errors must be exactly the four reused C-04 codes (no new code)")
 
-    check(rpc.get("version") == "1.8.0",
-          f"rpc.json: version must be 1.8.0 (0.0.3 model/discover owns the C-05 head; "
-          f"the RFC-0016 append block itself stays 1.7.0) (got {rpc.get('version')!r})")
+    check(rpc.get("version") in ("1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018 on top); "
+          f"the RFC-0016 append block itself stays 1.7.0 (got {rpc.get('version')!r})")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1848,9 +1848,9 @@ def check_snapshot_contract(rpc: dict) -> None:
     wiring: a schema/gate that describes a marker the code never emits is the
     "test green, feature dead" failure this repo keeps re-learning.
     """
-    check(rpc.get("version") == "1.8.0",
-          f"rpc.json: version must be 1.8.0 (the 0.0.3 model/discover append is the "
-          f"C-05 head; f15 removes no field, adds no method and registers no block) "
+    check(rpc.get("version") in ("1.8.0", "1.9.0"),
+          f"rpc.json: version must be 1.8.0 or 1.9.0 (the C-05 head after model/discover and "
+          f"RFC-0018; f15 removes no field, adds no method and registers no block) "
           f"(got {rpc.get('version')!r})")
     blocks = (rpc.get("x-vade") or {}).get("appends") or []
     f15_blocks = [b for b in blocks if isinstance(b, dict)
@@ -1949,6 +1949,53 @@ def check_contract_rfc_pointers() -> None:
                   f"schema/{path.name}: x-vade.rfc {key!r} matches no docs/rfc/{key}-*.md")
 
 
+def check_module_config(rpc: dict, manifest: dict, config: dict) -> None:
+    """RFC-0018: the config channel is a NOTIFICATION and its shape is closed.
+
+    Three facts the RFC promises, none of which any other check covers:
+    `module/config` has no id and no result; the C-03 `capabilities.config`
+    value shapes use only the documented keyword subset; and C-18 registered the
+    `[modules]` source table it says it did.
+    """
+    entry = (rpc.get("directions", {}).get("core_to_module") or {}).get("module/config")
+    check(entry is not None, "rpc.json: core_to_module must declare module/config (RFC-0018)")
+    if entry is not None:
+        check(entry.get("kind") == "notification",
+              "rpc.json module/config: must declare kind=notification (no id, no reply)")
+        check(entry.get("result") in (None, "none (notification: no id, no reply)"),
+              f"rpc.json module/config: a notification must not declare a result (got {entry.get('result')!r})")
+        check(not entry.get("errors"),
+              "rpc.json module/config: a notification has no error envelope")
+    block = next((b for b in (rpc.get("x-vade") or {}).get("appends") or []
+                  if "RFC-0018" in str(b.get("doc") or "")), None)
+    check(block is not None, "rpc.json: missing the RFC-0018 append block for module/config")
+    if block is not None:
+        check(set(block.get("adds") or []) == {"module/config"},
+              "rpc.json: the RFC-0018 append must add exactly module/config")
+        check("none" in str(block.get("rewrites") or ""),
+              "rpc.json: the RFC-0018 append must be rewrite-free")
+
+    config_value = (manifest.get("$defs") or {}).get("configValue") or {}
+    allowed = {"type", "enum", "minimum", "maximum", "maxLength", "description"}
+    unknown = set(config_value.get("properties") or {}) - allowed
+    check(not unknown,
+          f"manifest.schema.json configValue: unsupported keywords {sorted(unknown)} "
+          f"(core validates pushed values against this subset only)")
+    check(set(config_value.get("properties") or {}) == allowed,
+          "manifest.schema.json configValue: keyword set must stay the documented six "
+          "(type/enum/minimum/maximum/maxLength/description)")
+
+    modules = (config.get("properties") or {}).get("modules")
+    check(modules is not None,
+          "config.schema.json: C-18 must declare the [modules] source table (RFC-0018 §3.3)")
+    if modules is not None:
+        check(modules.get("type") == "object",
+              "config.schema.json modules: must be an object")
+        check(bool(modules.get("patternProperties")),
+              "config.schema.json modules: table names must be constrained by patternProperties "
+              "(a free object would accept a typo'd module id as a silent dead key)")
+
+
 def main() -> int:
     manifest = load("manifest.schema.json")
     errors = load("errors.json")
@@ -1961,6 +2008,7 @@ def main() -> int:
     check(rpc.get("id") == "C-05", "rpc.json: id != C-05")
     check(config.get("x-vade", {}).get("contract") == "C-18", "config.schema.json: contract id != C-18")
     check_memory_admin(memory_admin)
+    check_module_config(rpc, manifest, config)
     check_contract_rfc_pointers()
 
     expected = declared_codes()

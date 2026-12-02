@@ -158,6 +158,10 @@ class ModuleApp:
         #: are not tools and never appear in the manifest. A module author must
         #: register only handlers it owns (for example `memory/admin_list`).
         self._rpc_handlers: dict[str, Callable[[Mapping[str, Any]], Any]] = {}
+        #: RFC-0018: `module/config` handler (sync or async). `None` means the
+        #: module accepts no pushed configuration, which is the pre-RFC-0018
+        #: behaviour: the notification is acknowledged and ignored.
+        self._config_handler: Callable[[int, Mapping[str, Any]], Any] | None = None
         #: Optional event subscriber callback for `events/deliver`. The default
         #: behavior remains an acknowledgement; a module that declares
         #: subscriptions can opt in without changing the transport.
@@ -188,6 +192,48 @@ class ModuleApp:
         if inspect.isawaitable(result):
             result = await result
         return result
+
+    def on_config(self, handler: Callable[[int, Mapping[str, Any]], Any]) -> "ModuleApp":
+        """Register a `module/config` handler: `handler(revision, values)`.
+
+        RFC-0018. The handler must be idempotent: core resends the SAME revision
+        after a reconnect, and applying it twice must not reset runtime state.
+        Returning `False` means "rejected" and is only logged — the notification
+        has no reply channel, by design: a config push never blocks a turn.
+        """
+        if not callable(handler):
+            raise TypeError("config handler must be callable")
+        self._config_handler = handler
+        return self
+
+    async def dispatch_config(self, revision: int, values: Any) -> Any:
+        """Apply one `module/config` notification. Never raises to the transport.
+
+        A notification has no reply channel, so a failing handler must not
+        unwind into the transport's read loop: it is logged and reported as
+        `handler_error`, and the module keeps running on its previous config.
+        """
+        payload = dict(values) if isinstance(values, Mapping) else {}
+        if self._config_handler is None:
+            # RFC-0018 §6 A7: a module without `on_config` must not crash, and the
+            # push must not vanish silently — core has no reply channel for a
+            # notification, so this log line is the only evidence an operator gets
+            # that a config went nowhere.
+            self.log.info("config.ignored", code=None, reason="no_handler", revision=revision)
+            return {"applied": False, "reason": "no_handler"}
+        try:
+            result = self._config_handler(int(revision), payload)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            self.log.warning(
+                "config handler failed",
+                code=None,
+                revision=str(revision),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return {"applied": False, "reason": "handler_error"}
+        return {"applied": bool(result)} if result is not None else {"applied": True}
 
     def on_event(self, handler: Callable[[str, Any], Any]) -> "ModuleApp":
         """Register an `events/deliver` handler; may be sync or async."""

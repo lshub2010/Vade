@@ -129,3 +129,108 @@ def test_schema_is_the_declared_contract():
     assert cfg.schema["x-vade"]["merge_order"] == ["cli", "env", "overrides", "toml", "defaults"]
     for section in ("core", "tls", "policy", "audit", "memory", "evolve", "compaction", "skills", "server", "dev"):
         assert section in cfg.schema["properties"], section
+
+
+# ------------------------------------------------------------------ [modules]
+# RFC-0018 §3.3: `[modules."<module_id>"]` is the config source behind
+# `module/config`. A module_id contains dots, so it must stay ONE key.
+
+MODULES_TOML = """\
+[modules."com.example.memory"]
+evolve_llm_base_url = "https://up.example/v1"
+evolve_llm_model = "vendor-small"
+max_turns = 12
+enabled = true
+"""
+
+
+def test_modules_table_lands_under_the_whole_module_id(tmp_path):
+    toml = tmp_path / "core.toml"
+    toml.write_text(MODULES_TOML, encoding="utf-8")
+    cfg = load_config(toml_path=toml, environ={})
+    assert cfg.section("modules") == {
+        "com.example.memory": {
+            "evolve_llm_base_url": "https://up.example/v1",
+            "evolve_llm_model": "vendor-small",
+            "max_turns": 12,
+            "enabled": True,
+        }
+    }
+
+
+def test_modules_default_is_empty_and_hot():
+    cfg = load_config(environ={})
+    assert cfg.section("modules") == {}  # no table = no push, not an error
+    assert cfg.apply_of("modules") == "hot"
+    assert cfg.owner_of("modules") == "C2"
+
+
+def test_a_module_id_that_is_not_a_module_id_is_rejected(tmp_path):
+    """A typo in the dynamic key must abort, not become a setting nobody reads."""
+    toml = tmp_path / "core.toml"
+    toml.write_text('[modules."com.Example.Memory"]\nk = "v"\n', encoding="utf-8")
+    with pytest.raises(VadeError) as excinfo:
+        load_config(toml_path=toml, environ={})
+    assert excinfo.value.code == "UNKNOWN_CONFIG_KEY"
+    assert "modules.com.Example.Memory" in str(excinfo.value)
+
+
+def test_a_nested_table_under_a_module_id_is_rejected(tmp_path):
+    """RFC-0018 §3.2 declares scalars only, so a nested table could never be sent."""
+    toml = tmp_path / "core.toml"
+    toml.write_text('[modules."com.example.memory".nested]\nk = "v"\n', encoding="utf-8")
+    with pytest.raises(VadeError) as excinfo:
+        load_config(toml_path=toml, environ={})
+    assert excinfo.value.code == "INVALID_ARGUMENT"
+
+
+def test_tool_risk_free_form_table_also_loads(tmp_path):
+    """The same free-form merge path; `[policy.tool_risk]` was documented but unloadable."""
+    toml = tmp_path / "core.toml"
+    toml.write_text('[policy.tool_risk."com.example.memory"]\nshell = "low"\n', encoding="utf-8")
+    cfg = load_config(toml_path=toml, environ={})
+    assert cfg.get("policy.tool_risk") == {"com.example.memory": {"shell": "low"}}
+
+
+# A `[modules]` value is pushed over `module/config`, where core refuses a
+# credential-shaped key or value (`config_push.SECRET_KEY_RE` /
+# `looks_like_secret_value`). C-18's invariant is stricter than "not sent": a
+# literal credential in core.toml must abort startup, so the two paths share one
+# definition instead of the narrower seven-name set core.toml used to have.
+
+
+def test_a_module_authorization_header_is_rejected_at_load(tmp_path):
+    """`authorization = "Bearer test-token"` must fail `load_config`, not only the push."""
+    toml = tmp_path / "core.toml"
+    toml.write_text(
+        '[modules."com.example.memory"]\nauthorization = "Bearer test-token"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(VadeError) as excinfo:
+        load_config(toml_path=toml, environ={})
+    assert excinfo.value.code == "INVALID_ARGUMENT"
+    assert "modules.com.example.memory.authorization" in str(excinfo.value)
+
+
+def test_a_module_dsn_value_is_rejected_at_load(tmp_path):
+    """An innocent key name does not launder a credential value."""
+    toml = tmp_path / "core.toml"
+    toml.write_text(
+        '[modules."com.example.memory"]\ndatabase_url = "postgres://vade:pw@db:5432/vade"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(VadeError) as excinfo:
+        load_config(toml_path=toml, environ={})
+    assert excinfo.value.code == "INVALID_ARGUMENT"
+    assert "modules.com.example.memory.database_url" in str(excinfo.value)
+
+
+def test_a_module_plain_dsn_still_loads(tmp_path):
+    """The gate must not reject the legitimate case it is protecting."""
+    toml = tmp_path / "core.toml"
+    toml.write_text(
+        '[modules."com.example.memory"]\ndatabase_url = "postgres://db:5432/vade"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(toml_path=toml, environ={})
+    assert cfg.section("modules")["com.example.memory"]["database_url"] == "postgres://db:5432/vade"

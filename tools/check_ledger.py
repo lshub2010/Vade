@@ -79,6 +79,7 @@ def contract_truth() -> tuple[dict, dict]:
     rpc = json.loads((SCHEMA / "rpc.json").read_text(encoding="utf-8"))
     events = json.loads((SCHEMA / "events.json").read_text(encoding="utf-8"))
     manifest = json.loads((SCHEMA / "manifest.schema.json").read_text(encoding="utf-8"))
+    config = json.loads((SCHEMA / "config.schema.json").read_text(encoding="utf-8"))
     errors = json.loads((SCHEMA / "errors.json").read_text(encoding="utf-8"))
 
     per_dir = {name: len(direction) for name, direction in (rpc.get("directions") or {}).items()}
@@ -114,6 +115,14 @@ def contract_truth() -> tuple[dict, dict]:
             entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
             entry["manifest_fields"].extend(block.get("fields") or [])
             entry["append_versions"]["manifest.schema.json"] = block.get("version")
+    for block in (config.get("x-vade") or {}).get("appends") or []:
+        # C-18 evolves through its own `x-vade.appends` (the `[modules]` table),
+        # so a C-18 append is implementation evidence exactly like a C-03 one.
+        key = rfc_key(block.get("doc") or "")
+        if key:
+            entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
+            entry["manifest_fields"].extend(block.get("fields") or [])
+            entry["append_versions"]["config.schema.json"] = block.get("version")
     return aggregate, per_rfc
 
 
@@ -232,6 +241,31 @@ def main() -> int:
         # A path that merely exists proves nothing, so the in-place form must
         # name the contract file and its exact version, which is re-read here.
         has_appends = key in per_rfc
+        # A contract that names this RFC in `x-vade.rfc` IS evidence, whether or
+        # not the RFC's own append block registered it: C-18's `[modules]` lands
+        # as a C-18 append, but a contract can also bump in place. Deriving this
+        # from the schema means deleting `contract_versions` from the ledger can
+        # no longer hide a version bump — the contract still says who owns it.
+        # A contract naming this RFC must ALSO be covered by the ledger's
+        # `contract_versions`, at the version the file really carries: deriving
+        # `has_appends` from the schema alone let a ledger that silently dropped
+        # `contract_versions` pass, so a version bump could go unreported.
+        for rel in sorted((ROOT / "schema").glob("*.json")):
+            try:
+                doc = json.loads(rel.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            xvade = doc.get("x-vade") or {}
+            if xvade.get("rfc") != key:
+                continue
+            has_appends = True
+            claimed = (fact.get("contract_versions") or {}).get(f"schema/{rel.name}")
+            check(claimed is not None,
+                  f"{key}: schema/{rel.name} declares `x-vade.rfc: {key}` but the LEDGER "
+                  f"omits it from `contract_versions` — the version bump would go unreported")
+            check(claimed == xvade.get("version"),
+                  f"{key}: schema/{rel.name} is {xvade.get('version')!r} but the LEDGER "
+                  f"claims {claimed!r}")
         impl_state = fact.get("impl_state")
         impl_paths = fact.get("impl") or []
         contract_versions = fact.get("contract_versions") or {}

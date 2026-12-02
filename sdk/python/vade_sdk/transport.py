@@ -490,6 +490,16 @@ class Client:
             if request_id is not None:
                 await self._reply_error(request_id, "NOT_FOUND", f"module {self.app.module_id} declares no prompts")
             return
+        if method == "module/config":
+            # RFC-0018: a notification (no id, no reply). `dispatch_config`
+            # never raises, so a bad handler cannot kill the socket.
+            revision = params.get("revision")
+            try:
+                revision_int = int(revision)
+            except (TypeError, ValueError):
+                revision_int = 0
+            await self.app.dispatch_config(revision_int, params.get("values"))
+            return
         if method == "events/deliver":
             topic = str(params.get("topic") or "")
             payload = params.get("payload")

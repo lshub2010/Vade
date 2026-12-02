@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Mapping
 
 from ..config import is_secret_arg_key, looks_like_secret_value
@@ -81,6 +82,16 @@ def digest_args(args: Mapping[str, Any] | None) -> str:
     return _own_digest(payload)
 
 
+#: A bare sha256 hex digest. It is the PRODUCT of redaction (`value_digest` on an
+#: `ask_user` row, RFC-0008 §8: store the digest, never the answer), so masking
+#: it again would erase the only record that an answer arrived.
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_digest(value: str) -> bool:
+    return bool(_DIGEST_RE.match(value))
+
+
 def _redact_value(value: Any, depth: int = 0) -> Any:
     if depth > 4:
         return "[truncated]"
@@ -105,8 +116,9 @@ def _redact_value(value: Any, depth: int = 0) -> Any:
         # A credential can hide in an innocent-looking VALUE: `{"note": "Bearer x"}`,
         # `{"endpoint": "https://u:pw@h"}`. Key-name redaction cannot see those,
         # and an audit row is readable by a read-only browser session.
-        if looks_like_secret_value(value) or any(
-            pattern.search(value) for pattern in _VALUE_SECRET_PATTERNS
+        if not _is_digest(value) and (
+            looks_like_secret_value(value)
+            or any(pattern.search(value) for pattern in _VALUE_SECRET_PATTERNS)
         ):
             return REDACTED
         return value if len(value) <= MAX_STR else value[:MAX_STR] + f"...(+{len(value) - MAX_STR})"

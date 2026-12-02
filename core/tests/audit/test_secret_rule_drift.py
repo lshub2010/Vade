@@ -98,3 +98,21 @@ def test_ordinary_values_survive():
         "url": "https://api.example.com/v1"
     }
     assert redact_args({"max_tokens": 4096}) == {"max_tokens": 4096}
+
+
+def test_a_sha256_digest_is_not_redacted_again():
+    """`value_digest` IS the redaction product (RFC-0008 §8: store the digest).
+
+    Masking a bare digest erases the only record that an answer arrived — the
+    `ask_user` audit row would say `[redacted]` instead of "answered, here is
+    the fingerprint".
+    """
+    from vade.audit.redact import redact_args
+
+    digest = "a" * 64
+    assert redact_args({"value_digest": digest}) == {"value_digest": digest}
+    # A digest-shaped value is fine; a real secret next to it still is not.
+    assert redact_args({"value_digest": digest, "note": "Bearer abcdefghijklmnop"}) == {
+        "value_digest": digest,
+        "note": "[redacted]",
+    }

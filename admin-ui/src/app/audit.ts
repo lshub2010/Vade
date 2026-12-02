@@ -261,18 +261,40 @@ export function fromDateTimeLocal(value: string): number | null {
  * 将来 core 换实现也别让页面把凭据显示出来。`[redacted]` 会被原样保留 ——
  * 页面要显示「有字段被丢弃」，而不是悄悄少一行。
  *
- * 这里的规则必须与后端逐条一致，否则页面与审计行的脱敏结果不同：
- * 旧实现用一条宽正则（含 `auth`、`token`），把 `auth_mode`、`auth_url`、
- * `max_tokens` 这类**合法配置**也遮成了 `[redacted]`，而后端已经不遮了。
+ * 规则必须与后端逐条一致，否则页面与审计行的脱敏结果不同。两个方向都错过：
+ * 旧实现用一条宽正则，把 `auth_mode`、`auth_url`、`max_tokens` 这类**合法配置**
+ * 也遮成 `[redacted]`（后端不遮）；同时又漏了 `secret`、`auth_key`、`bearer`。
+ * 改动这里时同步跑 `core/tests/audit/test_secret_rule_drift.py` 的同一份语料。
  */
-const SENSITIVE_KEY = /(pass(word|wd|phrase)?|credential|psk|private|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|session[_-]?key|signing[_-]?key|authorization|cookie|dsn|connection[_-]?string|signature|tokens?(?![a-z])|[a-z0-9]+[_-]tokens?(?![a-z]))/i;
+
+/** 键名里的凭据词（与后端 `SECRET_KEY_RE` 一致）。 */
+const SECRET_KEY_WORD =
+  /(pass(word|wd|phrase)|credential|psk|private[_-]?key|api[_-]?key|apikey|auth[_-]?key|access[_-]?key|secret|session[_-]?key|signing[_-]?key|authorization|cookie|dsn|connection[_-]?string|signature|bearer|tokens?(?![a-z])|[a-z0-9]+[_-]tokens?(?![a-z]))/i;
+
+/** 只在参数位置才算凭据的键（后端 `ARGUMENT_SECRET_KEYS`）。 */
+const ARGUMENT_SECRET_KEYS = new Set(['auth', 'x-auth', 'x_auth', 'psk', 'session_id']);
 
 /** 与 core 一致：token 的计数是数字指标，不是凭据。 */
 const SAFE_METRIC_KEYS = new Set(['tokens', 'cached_tokens']);
 
-/** 与 core 一致：`token` 只在被限定语修饰时才是凭据，`max_tokens` 是参数。 */
-const TOKEN_QUANTITY =
-  /^(?:(?:max|min|num|total|per|avg|input|output|prompt|completion|context|budget|count|used|remaining)[_-](?:[a-z0-9]+[_-])*tokens?|tokens?[_-](?:[a-z0-9]+[_-])*(?:count|limit|budget|size|len|length|usage|total|max|min|per|avg|input|output|prompt|completion|context|request|requests|used|remaining))$/i;
+/**
+ * 与 core 一致：`token` 只在被限定语修饰时才是凭据，`max_tokens` 是参数。
+ *
+ * 后端是两条独立正则（前缀式 / 后缀式），不是一条合并式——合并会把
+ * `max_tokens_per_request` 判成凭据。改动这里必须与 `config.py` 的两条逐字对齐。
+ */
+const TOKEN_QUANTITY_PREFIX =
+  /^(?:max|min|num|total|per|avg|input|output|prompt|completion|context|budget|count|used|remaining)[_-](?:[a-z0-9]+[_-])*tokens?(?:[_-](?:count|limit|budget|size|len|length|usage|total|max|min|per|avg|input|output|prompt|completion|context|request|requests|used|remaining))*$/i;
+const TOKEN_QUANTITY_SUFFIX =
+  /^tokens?[_-](?:count|limit|budget|size|len|length|usage|total|max|min|per|avg|input|output|prompt|completion|context|request|requests|used|remaining)(?:[_-](?:count|limit|budget|size|len|length|usage|total|max|min|per|avg|input|output|prompt|completion|context|request|requests|used|remaining))*$/i;
+
+/** 一个键名是否属于凭据，逐条对齐后端 `is_secret_arg_key`。 */
+function isSecretArgKey(key: string): boolean {
+  if (SAFE_METRIC_KEYS.has(key)) return false;
+  if (TOKEN_QUANTITY_PREFIX.test(key) || TOKEN_QUANTITY_SUFFIX.test(key)) return false;
+  if (ARGUMENT_SECRET_KEYS.has(key.toLowerCase())) return true;
+  return SECRET_KEY_WORD.test(key);
+}
 
 const REDACTED = '[redacted]';
 const MAX_STRING = 2_000;
@@ -294,10 +316,7 @@ function sanitize(value: unknown, depth: number = 0): unknown {
         out['…'] = `${entries.length - MAX_ITEMS} more`;
         break;
       }
-      out[key] =
-        SAFE_METRIC_KEYS.has(key) || TOKEN_QUANTITY.test(key) || !SENSITIVE_KEY.test(key)
-          ? sanitize(item, depth + 1)
-          : REDACTED;
+      out[key] = isSecretArgKey(key) ? REDACTED : sanitize(item, depth + 1);
     }
     return out;
   }

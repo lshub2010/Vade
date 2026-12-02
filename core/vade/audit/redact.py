@@ -18,7 +18,8 @@ import hashlib
 import json
 from typing import Any, Mapping
 
-from ..config import is_secret_arg_key
+from ..config import is_secret_arg_key, looks_like_secret_value
+from ..loop.toolcard import SECRET_PATTERNS as _VALUE_SECRET_PATTERNS
 
 __all__ = [
     "is_sensitive_key", "digest_args", "redact_args",
@@ -101,6 +102,13 @@ def _redact_value(value: Any, depth: int = 0) -> Any:
             items.append(f"... {len(value) - MAX_ITEMS} more")
         return items
     if isinstance(value, str):
+        # A credential can hide in an innocent-looking VALUE: `{"note": "Bearer x"}`,
+        # `{"endpoint": "https://u:pw@h"}`. Key-name redaction cannot see those,
+        # and an audit row is readable by a read-only browser session.
+        if looks_like_secret_value(value) or any(
+            pattern.search(value) for pattern in _VALUE_SECRET_PATTERNS
+        ):
+            return REDACTED
         return value if len(value) <= MAX_STR else value[:MAX_STR] + f"...(+{len(value) - MAX_STR})"
     if isinstance(value, (int, float, bool)) or value is None:
         return value

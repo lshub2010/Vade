@@ -15,6 +15,8 @@ import json
 import re
 from typing import Any, Mapping
 
+from ..config import is_secret_arg_key
+
 __all__ = ["build_args_preview", "redact_value", "PREVIEW_MAX_BYTES", "SECRET_PATTERNS"]
 
 #: Byte ceiling of the serialized preview (RFC-0006 §5.1).
@@ -24,27 +26,15 @@ MAX_REDACTED_PATHS = 16
 
 _MASK = "***"
 
-#: Key-name matching is two-stage, because the multi-word names below contain
-#: the separators the tokenizer removes:
-#:   1. normalize the WHOLE key (lowercase, separators dropped) and match the
-#:      compound alternatives — `api_key`, `api-key`, `X-Api-Key`,
-#:      `aws_secret_access_key` all collapse to a `…apikey` ending;
-#:   2. split into tokens and match them whole-word, which is what keeps
-#:      `author` out of `auth` and catches the `_token`/`_secret`/`_password`
-#:      suffixes (`refresh_token`, `client_secret`, `db_password`).
-#: Matching only the split tokens (the pre-fix behaviour) made every alternative
-#: carrying `[_-]?` dead code: a token can never contain `_` or `-`.
-_SECRET_KEY_WORD = re.compile(
-    r"(?:pass(?:word|phrase)?|secret|token|credential|cookie|authorization|auth|dsn)"
-)
-_SECRET_KEY_COMPOUND = (
-    "apikey", "accesskey", "privatekey", "sessionid", "connectionstring",
-)
-_KEY_SPLIT = re.compile(r"[_.\-\s]+")
-#: `apiKey`/`clientSecret` split before the token pass; cheap, and the compound
-#: pass already covers the leading-word forms.
-_CAMEL_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+#: Key redaction is NOT decided here any more. This file used to run its own
+#: two-stage rule (normalise the whole key, then whole-word match the split
+#: tokens), which disagreed with the audit trail in both directions: it masked
+#: `auth_mode` / `auth_url` (legitimate settings) and left `signature` in the
+#: clear. A tool card and an audit row are two views of the same call, so they
+#: now ask the same predicate — `config.is_secret_arg_key`, i.e. the C-18
+#: `is_secret_key` rule plus the positional `auth` / `psk` / `session_id` names.
+#: `SECRET_PATTERNS` below is a different axis and stays: it scrubs VALUES of
+#: innocent-looking keys, which a name rule cannot do.
 
 
 #: Applied to every string value; a hit replaces the WHOLE value, not the match,
@@ -72,26 +62,6 @@ def redact_value(value: str) -> str | None:
     return None
 
 
-def _normalize_key(key: str) -> str:
-    return _NON_ALNUM.sub("", key.lower())
-
-
-def _key_tokens(key: str) -> list[str]:
-    return [token for token in _KEY_SPLIT.split(_CAMEL_BREAK.sub("_", key)) if token]
-
-
-def _key_is_secret(key: str) -> bool:
-    """Whole-key normalization first, then whole-token matching (see above)."""
-    normalized = _normalize_key(key)
-    if not normalized:
-        return False
-    if any(normalized.endswith(name) for name in _SECRET_KEY_COMPOUND):
-        return True
-    if _SECRET_KEY_WORD.fullmatch(normalized):
-        return True
-    return any(_SECRET_KEY_WORD.fullmatch(_normalize_key(token)) for token in _key_tokens(key))
-
-
 def _compress(value: Any, *, depth: int, redacted: list[str], path: str,
               str_max: int, arr_max: int, obj_max: int, max_depth: int,
               typed: bool) -> Any:
@@ -106,7 +76,7 @@ def _compress(value: Any, *, depth: int, redacted: list[str], path: str,
                 break
             key = str(raw_key)
             child_path = f"{path}.{key}" if path else key
-            if _key_is_secret(key):
+            if is_secret_arg_key(key):
                 _note(redacted, child_path)
                 key = _MASK
                 while key in out:

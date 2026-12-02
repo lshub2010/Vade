@@ -132,11 +132,6 @@ _PEM_PREFIX = "-----BEGIN "
 #: matter what the value looks like.
 _KEY_VALUE_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9_.-]*)\s*[:=]\s*\S", re.IGNORECASE)
 
-#: Keys that identify a credential on a `name: value` line of a multi-line blob.
-#: Deliberately narrower than `is_secret_key`: `token:` and `signature:` are
-#: ordinary words in a prompt template (`rules:\ntoken: 100`,
-#: `You are terse.\nsignature: 此致`), and blocking those made legitimate
-#: templates impossible to store. A line key must be unambiguous.
 #: Line keys that are ordinary prose inside a template. `token: 100` and
 #: `signature: 此致` appear in prompts; `is_secret_key` would call them
 #: credentials, so they are exempt ON A LINE only (a config KEY named `token`
@@ -145,15 +140,6 @@ _PROSE_LINE_KEY_RE = re.compile(r"^(?:tokens?|signature)$", re.IGNORECASE)
 
 #: Line keys that are credential PARAMS (not config keys): `auth:`, `x-auth:`.
 _LINE_AUTH_PARAM_RE = re.compile(r"^(?:x-)?auth$", re.IGNORECASE)
-
-_LINE_SECRET_KEY_RE = re.compile(
-    r"^(?:api[_-]?key|apikey|secret|password|passwd|credential|"
-    r"private[_-]?key|access[_-]?key|secret[_-]?key|session[_-]?key|"
-    r"signing[_-]?key|authorization|bearer|cookie|dsn|connection[_-]?string|"
-    r"(?:auth|access|api|refresh|id|bearer|session|security|x)[_-]?tokens?|"
-    r"passphrase|auth[_-]?key|x[_-](?:auth|api[_-]?key|token))$",
-    re.IGNORECASE,
-)
 
 
 def is_secret_key(key: str) -> bool:

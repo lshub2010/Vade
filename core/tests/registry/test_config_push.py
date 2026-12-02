@@ -420,3 +420,30 @@ def test_multiline_templates_are_not_mistaken_for_credentials():
     for value in ("profile:\n  password: hunter2", "x:\napi_key: abc",
                   "cfg:\nauth_token: t"):
         assert looks_like_secret_value(value), value
+
+
+def test_qualified_line_keys_are_still_credentials():
+    """`db.password` / `aws.secret_key` name the credential in the last segment.
+
+    Anchoring the line rule with `^...$` dropped every qualified key — a YAML
+    blob's literal password went straight to the module.
+    """
+    for value in ("db:\n  db.password: hunter2", "x:\naws.secret_key: abc",
+                  "y:\noauth.access_token: t", "z:\npassphrase: p",
+                  "a:\nauth_key: k"):
+        assert looks_like_secret_value(value), value
+
+
+def test_ordinary_query_parameters_are_not_credentials():
+    """`?key=sort` and `?session=abc` are settings, not secrets.
+
+    Treating them as credentials aborted startup on legitimate config, which is
+    worse than the leak it was meant to close.
+    """
+    for value in ("https://x/v1?key=sort", "https://x/v1?session=abc",
+                  "https://x/v1?key=price&order=asc"):
+        assert not looks_like_secret_value(value), value
+    # ...while the credential params still trip.
+    for value in ("https://h/v1?auth=hunter2", "https://h/v1?token=abc",
+                  "https://h/v1?signature=x"):
+        assert looks_like_secret_value(value), value

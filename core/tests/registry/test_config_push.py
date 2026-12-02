@@ -139,11 +139,15 @@ def test_a_dsn_without_credentials_still_passes(value):
     ],
 )
 def test_an_auth_header_value_is_a_secret_value(value):
-    """`auth` / `header` / `endpoint` are innocent key names; the scheme is not."""
-    declared = {"auth": {"type": "string", "maxLength": 512}}
-    values, rejected = filter_values(declared, {"auth": value})
+    """`headers` / `endpoint` are innocent key names; the scheme is not.
+
+    `auth` itself is a credential word now, so this uses `headers`: the
+    value-shape check has to stand on its own.
+    """
+    declared = {"headers": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"headers": value})
     assert values == {}
-    assert rejected == [("auth", "secret_value")]
+    assert rejected == [("headers", "secret_value")]
     assert looks_like_secret_value(value)
 
 
@@ -160,22 +164,26 @@ def test_a_pem_private_key_is_a_secret_value(value):
 
 
 def test_the_reported_bypass_is_closed():
-    """Regression: three innocent-looking keys, three credentials, zero sent."""
+    """Regression: innocent-looking key names, credentials, zero sent."""
     declared = {
         "database_url": {"type": "string"},
+        "headers": {"type": "string"},
         "auth": {"type": "string"},
         "endpoint": {"type": "string"},
     }
     configured = {
         "database_url": "postgres://vade:pw@db:5432/vade",
-        "auth": "Bearer test-token",
+        "headers": "Bearer test-token",
+        # `auth` is refused on the NAME now, before the value is looked at.
+        "auth": "hunter2",
         "endpoint": "Basic dXNlcjpwdw==",
     }
     values, rejected = filter_values(declared, configured)
     assert values == {}
     assert rejected == [
         ("database_url", "secret_value"),
-        ("auth", "secret_value"),
+        ("headers", "secret_value"),
+        ("auth", "secret_key"),
         ("endpoint", "secret_value"),
     ]
 
@@ -302,3 +310,72 @@ def test_jdbc_and_query_string_credentials_are_refused():
         "ssh://git@github.com/org/repo",   # account name, not a secret
     ):
         assert not looks_like_secret_value(value), value
+
+
+def test_a_fragment_carries_a_credential_too():
+    """`#access_token=` is the OAuth implicit-flow spelling; `urlsplit` hides it.
+
+    `.query` and `.fragment` are separate fields, so a check that only looked at
+    the query let a signed URL through verbatim.
+    """
+    declared = {"authorize_url": {"type": "string", "maxLength": 512}}
+    for value in (
+        "https://host/v1#password=x",
+        "https://host/v1#access_token=x",
+        "https://host/v1/cb#access_token=x&token_type=bearer",
+        "host/v1#access_token=x",  # no scheme: still a fragment, still a token
+    ):
+        assert looks_like_secret_value(value), value
+        values, rejected = filter_values(declared, {"authorize_url": value})
+        assert values == {} and rejected == [("authorize_url", "secret_value")], value
+    # A plain anchor is not a credential.
+    for value in ("https://host/v1#section-2", "https://host/v1#top"):
+        assert looks_like_secret_value(value) is False, value
+        assert filter_values(declared, {"authorize_url": value})[0] == {"authorize_url": value}
+
+
+def test_a_credential_on_a_later_line_is_still_a_credential():
+    """A module setting is one string; the credential may be on line two.
+
+    Checking only the first line let `"foo\\nBearer x"` through, whether the
+    value came from `core.toml` or from the `module/config` filter.
+    """
+    declared = {"note": {"type": "string", "maxLength": 512}}
+    for value in (
+        "foo\nBearer x",
+        "note\n-----BEGIN RSA PRIVATE KEY-----",
+        "note\nsk-live-abc",
+        "profile:\n  auth: Basic dXNlcjpwdw==",
+    ):
+        assert looks_like_secret_value(value), value
+        values, rejected = filter_values(declared, {"note": value})
+        assert values == {} and rejected == [("note", "secret_value")], value
+    # Multi-line prose stays prose: every line must be clean for the value to pass.
+    for value in ("line one\nline two", "https://a/v1\nhttps://b/v1", ""):
+        assert looks_like_secret_value(value) is False, value
+
+
+@pytest.mark.parametrize("key", ["auth", "auth_key", "x-auth", "passphrase", "signature",
+                                 "signature_secret"])
+def test_auth_passphrase_and_signature_are_credential_key_names(key):
+    """`auth` was the reported hole: `?auth=hunter2` matched nothing."""
+    assert SECRET_KEY_RE.search(key), key
+    values, rejected = filter_values({key: {"type": "string"}}, {key: "literal"})
+    assert values == {} and rejected == [(key, "secret_key")]
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["author", "authority", "authorized_keys", "author_email", "oauth", "oauth2",
+     "oauth_client_name", "oauth_provider", "authenticated", "authn_realm"],
+)
+def test_words_containing_auth_are_not_credential_key_names(key):
+    """Over-blocking is its own bug: `author` / `authority` / `oauth2` must survive.
+
+    `auth` is the only new alternative with a substring hazard, so it carries a
+    letter lookaround on both sides: `author` continues with a letter, `oauth2`
+    is preceded by one. Config keys spelled that way stay plain settings.
+    """
+    assert not SECRET_KEY_RE.search(key), key
+    values, rejected = filter_values({key: {"type": "string"}}, {key: "public-value"})
+    assert values == {key: "public-value"} and rejected == []

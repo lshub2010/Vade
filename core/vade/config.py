@@ -97,6 +97,13 @@ SECRET_KEY_RE = re.compile(
     r"|session[_-]?key"
     r"|signing[_-]?key"
     r"|authorization"
+    # `auth` is a credential word in the query/param sense (`?auth=hunter2`,
+    # `x-auth`), but a plain substring rule also caught `author`, `authority`,
+    # `authenticated` and `oauth2` — ordinary words. Letters on either side
+    # disqualify it, so only a standalone `auth` segment counts.
+    r"|(?<![a-z])auth(?![a-z])"
+    r"|passphrase"
+    r"|signature"
     r"|bearer"
     r"|cookie"
     r"|dsn"
@@ -123,6 +130,12 @@ _USERNAME_ONLY_SCHEMES = re.compile(r"^(?:ssh|git|svn|ftp|sftp)$", re.IGNORECASE
 _JDBC_RE = re.compile(r"^jdbc:[a-z0-9]+:(.+)$", re.IGNORECASE)
 _PEM_PREFIX = "-----BEGIN "
 
+#: A `name: value` / `name=value` line inside a multi-line value (a YAML or env
+#: blob a module stores as one string). The NAME decides, exactly as it does for
+#: a dotted config key: `profile:\n  password: hunter2` is a credential no
+#: matter what the value looks like.
+_KEY_VALUE_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9_.-]*)\s*[:=]\s*\S", re.IGNORECASE)
+
 
 def is_secret_key(key: str) -> bool:
     """True when a config KEY names a credential.
@@ -142,26 +155,45 @@ def looks_like_secret_value(value: Any) -> bool:
     Four shapes trip, because the alternative — trusting the key name — lets
     `endpoint` / `auth` / `database_url` through:
 
-    * a URL with userinfo, on ANY scheme (`https://user:pw@host/v1`,
-      `postgres://vade:pw@db:5432/vade`, `redis://:pw@cache`). A base_url or a
-      DSN is a legitimate setting; an embedded password is not.
+    * a URL with an embedded password, on ANY scheme (`https://user:pw@host/v1`,
+      `postgres://vade:***@db:5432/vade`, `redis://:pw@cache`). A base_url or a
+      DSN is a legitimate setting; an embedded password is not. The credential
+      may hide in the fragment rather than the query (`#access_token=x`), which
+      `urlsplit` keeps in a separate field, so both are parsed.
     * an auth header value (`Bearer ...`, `Basic ...`, `Digest ...`,
       `Negotiate ...`), including a templated base64 blob after `Basic`.
     * a PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
     * a value starting with a known key prefix (`sk-`, `ghp_`, `AKIA`, ...).
+
+    Every line is checked, not just the first: a module setting is a string,
+    and `"foo\nBearer x"` or `"note\n-----BEGIN RSA PRIVATE KEY-----"` are
+    multi-line values where the credential is on line two. Checking only the
+    head left those through.
     """
     if not isinstance(value, str):
         return False
+    return any(_line_looks_like_secret(line) for line in value.splitlines())
+
+
+def _line_looks_like_secret(line: str) -> bool:
+    """One line of a value: the anchored prefix/PEM/auth/URL checks."""
     # Leading whitespace is not a disguise: `" Bearer ..."` and
     # `" -----BEGIN ..."` used to slip past the anchored checks.
-    stripped = value.lstrip()
+    stripped = line.lstrip()
+    if not stripped:
+        return False
     if stripped.startswith(SECRET_VALUE_PREFIXES):
         return True
     if stripped.startswith(_PEM_PREFIX):
         return True
     if _AUTH_SCHEME_RE.match(stripped):
         return True
-    # `jdbc:postgresql://u:pw@h/db` puts the whole DSN in the path: urlsplit sees
+    pair = _KEY_VALUE_LINE_RE.match(stripped)
+    if pair is not None and is_secret_key(pair.group(1)):
+        # `password: hunter2` on any line: the key name is the tell, so the
+        # value does not have to look like anything in particular.
+        return True
+    # `jdbc:postgresql://u:***@h/db` puts the whole DSN in the path: urlsplit sees
     # scheme `jdbc` and an empty netloc, so the authority check below never runs.
     jdbc = _JDBC_RE.match(stripped)
     if jdbc is not None:
@@ -182,24 +214,35 @@ def looks_like_secret_value(value: Any) -> bool:
         if parts.password:
             return True
         if parts.username and not _USERNAME_ONLY_SCHEMES.match(parts.scheme):
-            # `ssh://git@github.com/org/repo` names an account, not a secret;
-            # every other scheme treats a bare userinfo as a credential.
+            # `git@github.com/org/repo` names an account, not a secret;
+            # every other scheme treats a bare user as a credential.
             return True
         # `https://api.example.com/v1?password=hunter2` — a signed URL carries
-        # the credential in the query, not in userinfo.
-        return _query_carries_credentials(parts.query)
+        # the credential in the query, not in the authority.
+        if _query_carries_credentials(parts.query):
+            return True
+        # `https://host/v1#access_token=x` — the OAuth implicit-flow spelling:
+        # the token sits after `#`, which `urlsplit` puts in `.fragment`.
+        return _query_carries_credentials(parts.fragment)
+    # Not `scheme://` (a bare `host/v1#access_token=x`, or a comment-looking
+    # line). A fragment that is shaped like a query string is still a credential
+    # carrier; requiring `=` keeps prose after a `#` from tripping this.
+    if parts.fragment and "=" in parts.fragment:
+        return _query_carries_credentials(parts.fragment)
     return False
 
 
 def _url_carries_credentials(value: str) -> bool:
-    """True when `value` (a `scheme://...` string) has userinfo or a secret query."""
+    """True when `value` (a `scheme://...` string) has a userinfo or a secret query."""
     try:
         parts = urlsplit(value)
     except ValueError:
         return False
     if parts.username or parts.password:
         return True
-    return _query_carries_credentials(parts.query)
+    if _query_carries_credentials(parts.query):
+        return True
+    return _query_carries_credentials(parts.fragment)
 
 
 def _query_carries_credentials(query: str) -> bool:

@@ -1966,6 +1966,24 @@ def check_module_config(rpc: dict, manifest: dict, config: dict) -> None:
               f"rpc.json module/config: a notification must not declare a result (got {entry.get('result')!r})")
         check(not entry.get("errors"),
               "rpc.json module/config: a notification has no error envelope")
+        # RFC-0018 §7.9.1: the payload IS `{revision, values}`. The shape here is
+        # prose, not JSON Schema (`"int (>= 1, monotonic)"`), so the one thing a
+        # gate can pin is the KEY SET: a third key is a field no module can
+        # expect, and a missing one silently breaks every consumer. Without
+        # this, adding `"id": 1` or deleting `revision` still passed.
+        params = entry.get("params")
+        check(isinstance(params, dict) and set(params) == {"revision", "values"},
+              "rpc.json module/config: params must be exactly {revision, values} "
+              f"(got {sorted(params) if isinstance(params, dict) else params!r})")
+        if isinstance(params, dict) and set(params) == {"revision", "values"}:
+            check(all(isinstance(v, str) and v.strip() for v in params.values()),
+                  f"rpc.json module/config: params entries must be non-empty descriptions "
+                  f"(got {params!r})")
+        # A notification carries no `id` — an `id` is what makes a peer wait for
+        # a reply, and the channel deliberately has none.
+        check("id" not in entry,
+              "rpc.json module/config: a notification must not declare id "
+              "(core would wait for a reply that never comes)")
     block = next((b for b in (rpc.get("x-vade") or {}).get("appends") or []
                   if "RFC-0018" in str(b.get("doc") or "")), None)
     check(block is not None, "rpc.json: missing the RFC-0018 append block for module/config")

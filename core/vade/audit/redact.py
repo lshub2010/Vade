@@ -16,31 +16,33 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from typing import Any, Mapping
 
+from ..config import is_secret_arg_key
+
 __all__ = [
-    "SENSITIVE_KEY", "SAFE_METRIC_KEYS", "digest_args", "redact_args",
-    "summarize_args", "MAX_STR",
+    "is_sensitive_key", "digest_args", "redact_args",
+    "summarize_args", "MAX_STR", "SAFE_METRIC_KEYS",
 ]
 
-#: Field names whose *values* never reach an audit row. Over-redaction is the
-#: intended failure mode: `api_key_hint` is redacted too, and that is fine.
-SENSITIVE_KEY = re.compile(
-    r"(pass(word|wd|phrase)?|token|secret|credential|psk|private|"
-    r"api[_-]?key|access[_-]?key|auth|session[_-]?id|cookie)",
-    re.IGNORECASE,
-)
+#: Field names whose *values* never reach an audit row.
+#:
+#: The rule is NOT restated here: `config.is_secret_key` decides (via
+#: `is_secret_arg_key`, which adds the positional `auth`/`psk`/`session_id`
+#: names). This module used to carry its own substring regex, and it drifted:
+#: it redacted `max_tokens` / `auth_mode` / `auth_url` (so the audit page could
+#: not show legitimate model parameters or auth config) and let `signature` /
+#: `dsn` / `connection_string` through (so those credentials reached the trail).
+#: One rule, one place.
+is_sensitive_key = is_secret_arg_key
 
-#: `SENSITIVE_KEY` deliberately matches any name *containing* "token", which
-#: also catches the numeric token COUNTS every `llm.call` row carries. Those
-#: counts drive the usage budget (`admin/app.py` `config_usage`), so redacting
-#: them would silently report 0 tokens used. Credentials are strings; counts
-#: are the only names allowed through the regex.
-SAFE_METRIC_KEYS = frozenset({
-    "tokens", "total_tokens", "token_count", "tokens_used", "token_usage",
-    "prompt_tokens", "completion_tokens", "cached_tokens",
-})
+#: `is_secret_key` really does flag a few keys that are numbers, not
+#: credentials: bare `tokens` and `cached_tokens` carry the usage counts every
+#: `llm.call` row needs (`admin/app.py` `config_usage` sums them, so redacting
+#: them reports 0 tokens used). Only names the rule WOULD flag belong here —
+#: `max_tokens` / `input_tokens` / `tokens_per_request` are already exempted as
+#: quantities by `is_secret_key` and need no entry (see the test).
+SAFE_METRIC_KEYS = frozenset({"tokens", "cached_tokens"})
 
 MAX_STR = 200
 MAX_ITEMS = 32
@@ -91,7 +93,7 @@ def _redact_value(value: Any, depth: int = 0) -> Any:
             if name in SAFE_METRIC_KEYS:
                 out[name] = _redact_value(item, depth + 1)
             else:
-                out[name] = REDACTED if SENSITIVE_KEY.search(name) else _redact_value(item, depth + 1)
+                out[name] = REDACTED if is_sensitive_key(name) else _redact_value(item, depth + 1)
         return out
     if isinstance(value, (list, tuple)):
         items = [_redact_value(item, depth + 1) for item in list(value)[:MAX_ITEMS]]

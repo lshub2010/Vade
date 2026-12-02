@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from vade.config import is_secret_key
 from vade.registry.config_push import (
     SECRET_KEY_RE,
     build_notification,
@@ -139,11 +140,15 @@ def test_a_dsn_without_credentials_still_passes(value):
     ],
 )
 def test_an_auth_header_value_is_a_secret_value(value):
-    """`auth` / `header` / `endpoint` are innocent key names; the scheme is not."""
-    declared = {"auth": {"type": "string", "maxLength": 512}}
-    values, rejected = filter_values(declared, {"auth": value})
+    """`headers` / `endpoint` are innocent key names; the scheme is not.
+
+    `auth` itself is a credential word now, so this uses `headers`: the
+    value-shape check has to stand on its own.
+    """
+    declared = {"headers": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"headers": value})
     assert values == {}
-    assert rejected == [("auth", "secret_value")]
+    assert rejected == [("headers", "secret_value")]
     assert looks_like_secret_value(value)
 
 
@@ -160,22 +165,26 @@ def test_a_pem_private_key_is_a_secret_value(value):
 
 
 def test_the_reported_bypass_is_closed():
-    """Regression: three innocent-looking keys, three credentials, zero sent."""
+    """Regression: innocent-looking key names, credentials, zero sent."""
     declared = {
         "database_url": {"type": "string"},
+        "headers": {"type": "string"},
         "auth": {"type": "string"},
         "endpoint": {"type": "string"},
     }
     configured = {
         "database_url": "postgres://vade:pw@db:5432/vade",
-        "auth": "Bearer test-token",
+        "headers": "Bearer test-token",
+        # `auth` as a config KEY is legitimate (`auth_mode`, `auth_url`); the
+        # credential spelling is `?auth=` in a URL, covered by the param rule.
+        "auth": "device_code",
         "endpoint": "Basic dXNlcjpwdw==",
     }
     values, rejected = filter_values(declared, configured)
-    assert values == {}
+    assert values == {"auth": "device_code"}
     assert rejected == [
         ("database_url", "secret_value"),
-        ("auth", "secret_value"),
+        ("headers", "secret_value"),
         ("endpoint", "secret_value"),
     ]
 
@@ -301,4 +310,165 @@ def test_jdbc_and_query_string_credentials_are_refused():
         "https://x.com/v1?limit=10",
         "ssh://git@github.com/org/repo",   # account name, not a secret
     ):
+        assert not looks_like_secret_value(value), value
+
+
+def test_a_fragment_carries_a_credential_too():
+    """`#access_token=` is the OAuth implicit-flow spelling; `urlsplit` hides it.
+
+    `.query` and `.fragment` are separate fields, so a check that only looked at
+    the query let a signed URL through verbatim.
+    """
+    declared = {"authorize_url": {"type": "string", "maxLength": 512}}
+    for value in (
+        "https://host/v1#password=x",
+        "https://host/v1#access_token=x",
+        "https://host/v1/cb#access_token=x&token_type=bearer",
+        "host/v1#access_token=x",  # no scheme: still a fragment, still a token
+    ):
+        assert looks_like_secret_value(value), value
+        values, rejected = filter_values(declared, {"authorize_url": value})
+        assert values == {} and rejected == [("authorize_url", "secret_value")], value
+    # A plain anchor is not a credential.
+    for value in ("https://host/v1#section-2", "https://host/v1#top"):
+        assert looks_like_secret_value(value) is False, value
+        assert filter_values(declared, {"authorize_url": value})[0] == {"authorize_url": value}
+
+
+def test_a_credential_on_a_later_line_is_still_a_credential():
+    """A module setting is one string; the credential may be on line two.
+
+    Checking only the first line let `"foo\\nBearer x"` through, whether the
+    value came from `core.toml` or from the `module/config` filter.
+    """
+    declared = {"note": {"type": "string", "maxLength": 512}}
+    for value in (
+        "foo\nBearer x",
+        "note\n-----BEGIN RSA PRIVATE KEY-----",
+        "note\nsk-live-abc",
+        "profile:\n  auth: Basic dXNlcjpwdw==",
+    ):
+        assert looks_like_secret_value(value), value
+        values, rejected = filter_values(declared, {"note": value})
+        assert values == {} and rejected == [("note", "secret_value")], value
+    # Multi-line prose stays prose: every line must be clean for the value to pass.
+    for value in ("line one\nline two", "https://a/v1\nhttps://b/v1", ""):
+        assert looks_like_secret_value(value) is False, value
+
+
+@pytest.mark.parametrize("key", ["passphrase", "signature_secret", "auth_key"])
+def test_passphrase_and_signature_are_credential_key_names(key):
+    """These stay credential-shaped as config keys."""
+    assert SECRET_KEY_RE.search(key), key
+    values, rejected = filter_values({key: {"type": "string"}}, {key: "literal"})
+    assert values == {} and rejected == [(key, "secret_key")]
+
+
+@pytest.mark.parametrize("key", ["auth", "x-auth"])
+def test_bare_auth_is_a_credential_param_not_a_config_key(key):
+    """`auth` moved out of the key-name rule on purpose.
+
+    As a config key it is `auth_mode` / `auth_url` / `auth_provider` — ordinary
+    settings that aborted startup when the rule matched them. As a URL/header
+    param (`?auth=`, `x-auth`) it is still a credential, checked by
+    `_PARAM_SECRET_RE` and by the `name: value` line rule.
+    """
+    assert not is_secret_key(key), key
+    assert looks_like_secret_value(f"https://h/v1?{key}=hunter2"), key
+    assert looks_like_secret_value(f"headers:\n  {key}: Bearer x"), key
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["author", "authority", "authorized_keys", "author_email", "oauth", "oauth2",
+     "oauth_client_name", "oauth_provider", "authenticated", "authn_realm"],
+)
+def test_words_containing_auth_are_not_credential_key_names(key):
+    """Over-blocking is its own bug: `author` / `authority` / `oauth2` must survive.
+
+    `auth` is the only new alternative with a substring hazard, so it carries a
+    letter lookaround on both sides: `author` continues with a letter, `oauth2`
+    is preceded by one. Config keys spelled that way stay plain settings.
+    """
+    assert not SECRET_KEY_RE.search(key), key
+    values, rejected = filter_values({key: {"type": "string"}}, {key: "public-value"})
+    assert values == {key: "public-value"} and rejected == []
+
+
+def test_auth_star_config_keys_are_not_credentials():
+    """`auth_mode` / `auth_url` are settings; only `auth` as a PARAM is a secret.
+
+    Blocking `auth_*` by key name aborted startup on legitimate module config
+    and had no escape hatch (`auth_mode_env` was blocked too), which is worse
+    than the leak it was meant to close.
+    """
+    for key in ("auth_mode", "auth_type", "auth_provider", "auth_url",
+                "auth_timeout", "auth0_domain", "auth_method", "x_auth"):
+        assert not is_secret_key(key), key
+    for key in ("auth_token", "access_token", "api_key", "passphrase"):
+        assert is_secret_key(key), key
+    # In a query string `auth` IS the credential.
+    assert looks_like_secret_value("https://h/v1?auth=hunter2")
+    assert not looks_like_secret_value("https://h/v1?limit=10")
+
+
+def test_multiline_templates_are_not_mistaken_for_credentials():
+    """`token:` / `signature:` are ordinary words inside a prompt template."""
+    for value in ("You are terse.\nsignature: 此致", "rules:\ntoken: 100",
+                  "note:\nauthor: 张三", "steps:\ncount: 3"):
+        assert not looks_like_secret_value(value), value
+    for value in ("profile:\n  password: hunter2", "x:\napi_key: abc",
+                  "cfg:\nauth_token: t"):
+        assert looks_like_secret_value(value), value
+
+
+def test_qualified_line_keys_are_still_credentials():
+    """`db.password` / `aws.secret_key` name the credential in the last segment.
+
+    Anchoring the line rule with `^...$` dropped every qualified key — a YAML
+    blob's literal password went straight to the module.
+    """
+    for value in ("db:\n  db.password: hunter2", "x:\naws.secret_key: abc",
+                  "y:\noauth.access_token: t", "z:\npassphrase: p",
+                  "a:\nauth_key: k"):
+        assert looks_like_secret_value(value), value
+
+
+def test_ordinary_query_parameters_are_not_credentials():
+    """`?key=sort` and `?session=abc` are settings, not secrets.
+
+    Treating them as credentials aborted startup on legitimate config, which is
+    worse than the leak it was meant to close.
+    """
+    for value in ("https://x/v1?key=sort", "https://x/v1?session=abc",
+                  "https://x/v1?key=price&order=asc"):
+        assert not looks_like_secret_value(value), value
+    # ...while the credential params still trip.
+    for value in ("https://h/v1?auth=hunter2", "https://h/v1?token=abc",
+                  "https://h/v1?signature=x"):
+        assert looks_like_secret_value(value), value
+
+
+def test_line_keys_reuse_the_key_rule():
+    """A YAML/env blob's credential line is caught by the same rule as a config key.
+
+    An anchored whitelist missed `client_secret:` and `OPENAI_API_KEY=`; reusing
+    `is_secret_key` covers them without a second list to keep in sync.
+    """
+    for value in ("settings:\n  client_secret: hunter2",
+                  "dotenv: OPENAI_API_KEY=sk-abc",
+                  "db:\n  db.password: h",
+                  "x:\naws.secret_key: abc",
+                  "z:\npassphrase: p",
+                  "a:\nauth_key: k",
+                  "headers:\n  auth: Bearer x"):
+        assert looks_like_secret_value(value), value
+
+
+def test_prose_and_ordinary_parameters_stay_allowed():
+    """Templates and query parameters must not be blocked."""
+    for value in ("rules:\ntoken: 100", "You are terse.\nsignature: 此致",
+                  "steps:\ncount: 3", "note:\nauthor: 张三",
+                  "https://x/v1?key=sort", "https://x/v1?session=abc",
+                  "max_tokens=4096"):
         assert not looks_like_secret_value(value), value

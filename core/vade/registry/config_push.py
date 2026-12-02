@@ -76,7 +76,7 @@ def filter_values(
             continue
         if looks_like_secret_value(value):
             # Same reason as above, one level down: `base_url` / `endpoint` /
-            # `auth` are fine key names and still must not carry
+            # `headers` are fine key names and still must not carry
             # `postgres://u:p@db` or `Bearer ...`.
             rejected.append((key, "secret_value"))
             continue

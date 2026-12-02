@@ -71,3 +71,30 @@ def test_the_metric_whitelist_only_lists_names_the_rule_would_flag():
          "input_tokens": 12, "tokens_per_request": 1}
     ) == {"tokens": 42, "cached_tokens": 7, "max_tokens": 4096,
           "input_tokens": 12, "tokens_per_request": 1}
+
+
+def test_a_credential_hidden_in_a_value_is_redacted():
+    """Key-name redaction cannot see `{"note": "Bearer x"}`.
+
+    An audit row is readable by a read-only browser session, so a credential in
+    an innocent-looking value must not survive to the row either.
+    """
+    from vade.audit.redact import redact_args
+
+    for args in (
+        {"note": "Bearer abcdefghijklmnop"},
+        {"endpoint": "https://user:pw@host/v1"},
+        {"config": "profile:\n  password: hunter2"},
+        {"blob": "-----BEGIN RSA PRIVATE KEY-----"},
+    ):
+        assert redact_args(args) == {next(iter(args)): "[redacted]"}, args
+
+
+def test_ordinary_values_survive():
+    from vade.audit.redact import redact_args
+
+    assert redact_args({"note": "hello world"}) == {"note": "hello world"}
+    assert redact_args({"url": "https://api.example.com/v1"}) == {
+        "url": "https://api.example.com/v1"
+    }
+    assert redact_args({"max_tokens": 4096}) == {"max_tokens": 4096}

@@ -92,16 +92,12 @@ SECRET_KEY_RE = re.compile(
     r"|password|passwd"
     r"|credential"
     r"|private[_-]?key"
+    r"|auth[_-]?key"
     r"|access[_-]?key"
     r"|secret[_-]?key"
     r"|session[_-]?key"
     r"|signing[_-]?key"
     r"|authorization"
-    # `auth` is a credential word in the query/param sense (`?auth=hunter2`,
-    # `x-auth`), but a plain substring rule also caught `author`, `authority`,
-    # `authenticated` and `oauth2` — ordinary words. Letters on either side
-    # disqualify it, so only a standalone `auth` segment counts.
-    r"|(?<![a-z])auth(?![a-z])"
     r"|passphrase"
     r"|signature"
     r"|bearer"
@@ -135,6 +131,23 @@ _PEM_PREFIX = "-----BEGIN "
 #: a dotted config key: `profile:\n  password: hunter2` is a credential no
 #: matter what the value looks like.
 _KEY_VALUE_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9_.-]*)\s*[:=]\s*\S", re.IGNORECASE)
+
+#: Keys that identify a credential on a `name: value` line of a multi-line blob.
+#: Deliberately narrower than `is_secret_key`: `token:` and `signature:` are
+#: ordinary words in a prompt template (`rules:\ntoken: 100`,
+#: `You are terse.\nsignature: 此致`), and blocking those made legitimate
+#: templates impossible to store. A line key must be unambiguous.
+#: Line keys that are credential PARAMS (not config keys): `auth:`, `x-auth:`.
+_LINE_AUTH_PARAM_RE = re.compile(r"^(?:x-)?auth$", re.IGNORECASE)
+
+_LINE_SECRET_KEY_RE = re.compile(
+    r"^(?:api[_-]?key|apikey|secret|password|passwd|credential|"
+    r"private[_-]?key|access[_-]?key|secret[_-]?key|session[_-]?key|"
+    r"signing[_-]?key|authorization|bearer|cookie|dsn|connection[_-]?string|"
+    r"(?:auth|access|api|refresh|id|bearer|session|security|x)[_-]?tokens?|"
+    r"x[_-](?:auth|api[_-]?key|token))$",
+    re.IGNORECASE,
+)
 
 
 def is_secret_key(key: str) -> bool:
@@ -189,7 +202,16 @@ def _line_looks_like_secret(line: str) -> bool:
     if _AUTH_SCHEME_RE.match(stripped):
         return True
     pair = _KEY_VALUE_LINE_RE.match(stripped)
-    if pair is not None and is_secret_key(pair.group(1)):
+    if pair is not None:
+        name = pair.group(1)
+        if _LINE_SECRET_KEY_RE.match(name):
+            return True
+        if _LINE_AUTH_PARAM_RE.match(name):
+            # `headers:\n  auth: Bearer x` — `auth`/`x-auth` as a line key is a
+            # credential param. `token:` / `signature:` are NOT here: inside a
+            # prompt template they are ordinary words (`rules:\ntoken: 100`).
+            return True
+    if pair is not None and _LINE_SECRET_KEY_RE.match(pair.group(1)):
         # `password: hunter2` on any line: the key name is the tell, so the
         # value does not have to look like anything in particular.
         return True
@@ -245,6 +267,16 @@ def _url_carries_credentials(value: str) -> bool:
     return _query_carries_credentials(parts.fragment)
 
 
+#: Query/param names that are credentials. Deliberately separate from
+#: `SECRET_KEY_RE`: `auth` as a CONFIG KEY is `auth_mode` / `auth_url` /
+#: `auth_provider` (ordinary settings), while `?auth=hunter2` in a URL is a
+#: credential. One regex for both either missed the query or blocked the config.
+_PARAM_SECRET_RE = re.compile(
+    r"^(?:x-)?(?:auth|passphrase|signature|key|sig|token|ticket|session|credential)$",
+    re.IGNORECASE,
+)
+
+
 def _query_carries_credentials(query: str) -> bool:
     """True when the query string names a credential (signed URLs, `?api_key=`)."""
     if not query:
@@ -253,7 +285,7 @@ def _query_carries_credentials(query: str) -> bool:
         pairs = parse_qsl(query, keep_blank_values=True)
     except ValueError:
         return False
-    return any(is_secret_key(name) for name, _ in pairs)
+    return any(is_secret_key(name) or _PARAM_SECRET_RE.match(name) for name, _ in pairs)
 
 
 class ConfigError(VadeError):

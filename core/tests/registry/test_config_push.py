@@ -1,0 +1,304 @@
+"""RFC-0018: what core is allowed to push, and what it must never push."""
+
+from __future__ import annotations
+
+import pytest
+
+from vade.registry.config_push import (
+    SECRET_KEY_RE,
+    build_notification,
+    filter_values,
+    looks_like_secret_value,
+    revision_for,
+)
+
+
+DECLARED = {
+    "evolve_llm_base_url": {"type": "string", "maxLength": 512},
+    "evolve_llm_model": {"type": "string", "maxLength": 128},
+    "nudge_interval": {"type": "integer", "minimum": 1, "maximum": 100},
+    "allow_transcript": {"type": "boolean"},
+    "mode": {"type": "string", "enum": ["cheap", "smart"]},
+}
+
+
+def test_only_declared_keys_are_sent():
+    values, rejected = filter_values(DECLARED, {"evolve_llm_model": "m", "unknown": "x"})
+    assert values == {"evolve_llm_model": "m"}
+    assert rejected == [("unknown", "not_declared")]
+
+
+def test_a_secret_looking_key_is_never_sent_even_when_declared():
+    """The module is not the authority on what a credential is."""
+    declared = dict(DECLARED, **{"upstream_api_key": {"type": "string"}})
+    values, rejected = filter_values(declared, {"upstream_api_key": "sk-live-x"})
+    assert values == {}
+    assert rejected == [("upstream_api_key", "secret_key")]
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["api_key", "apiKey", "API-KEY", "x-api-key", "auth_token", "access_token",
+     "client_secret", "password"],
+)
+def test_secret_key_pattern_covers_the_usual_spellings(key):
+    """Bare `token` is deliberately NOT here.
+
+    `max_tokens` / `input_tokens` / `tokens_per_request` are model parameters;
+    a substring rule for `token` aborted startup on ordinary LLM config. Only
+    the credential-shaped spellings (`auth_token`, `access_token`, ...) count.
+    """
+    assert SECRET_KEY_RE.search(key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "authorization",
+        "Authorization",
+        "bearer",
+        "bearer_token",
+        "aws_access_key",
+        "accessKey",
+        "access-key",
+        "session_key",
+        "signing_key",
+        "cookie",
+        "dsn",
+        "connection_string",
+        "connectionString",
+    ],
+)
+def test_secret_key_pattern_covers_cloud_and_header_spellings(key):
+    """AK/SK and header names are the ones a module is most likely to declare."""
+    assert SECRET_KEY_RE.search(key)
+    values, rejected = filter_values({key: {"type": "string"}}, {key: "literal"})
+    assert values == {}
+    assert rejected == [(key, "secret_key")]
+
+
+def test_a_url_with_embedded_credentials_is_never_sent():
+    """`endpoint` is an innocent key name; userinfo makes the value a secret."""
+    declared = {"endpoint": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"endpoint": "https://user:pw@host/v1"})
+    assert values == {}
+    assert rejected == [("endpoint", "secret_value")]
+
+
+def test_a_plain_url_still_passes():
+    declared = {"endpoint": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"endpoint": "https://host/v1"})
+    assert values == {"endpoint": "https://host/v1"}
+    assert rejected == []
+
+
+def test_a_username_without_a_password_still_counts_as_userinfo():
+    assert looks_like_secret_value("http://user@host/v1")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "postgres://vade:pw@db:5432/vade",
+        "redis://:pw@cache:6379/0",
+        "mongodb+srv://u:p@cluster.example/db",
+        "amqp://guest:guest@rabbit:5672/",
+        "s3://AKIAFAKE:secret@bucket/key",
+    ],
+)
+def test_a_dsn_with_embedded_credentials_is_a_secret_value(value):
+    """`DATABASE_URL` is the canonical shape: non-http schemes carry userinfo too."""
+    declared = {"database_url": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"database_url": value})
+    assert values == {}
+    assert rejected == [("database_url", "secret_value")]
+    assert looks_like_secret_value(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["postgres://db:5432/vade", "redis://cache:6379/0", "s3://bucket/key", "amqp://rabbit:5672/"],
+)
+def test_a_dsn_without_credentials_still_passes(value):
+    """A DSN is a legitimate setting; only the userinfo section makes it a secret."""
+    declared = {"database_url": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"database_url": value})
+    assert values == {"database_url": value}
+    assert rejected == []
+    assert looks_like_secret_value(value) is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Bearer test-token",
+        "bearer\teyJhbGciOiJIUzI1NiJ9.x.y",
+        "Basic dXNlcjpwdw==",
+        "Digest username=\"u\", realm=\"r\"",
+        "Negotiate abcdef",
+    ],
+)
+def test_an_auth_header_value_is_a_secret_value(value):
+    """`auth` / `header` / `endpoint` are innocent key names; the scheme is not."""
+    declared = {"auth": {"type": "string", "maxLength": 512}}
+    values, rejected = filter_values(declared, {"auth": value})
+    assert values == {}
+    assert rejected == [("auth", "secret_value")]
+    assert looks_like_secret_value(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----"],
+)
+def test_a_pem_private_key_is_a_secret_value(value):
+    declared = {"signing_material": {"type": "string"}}
+    values, rejected = filter_values(declared, {"signing_material": value})
+    assert values == {}
+    assert rejected == [("signing_material", "secret_value")]
+    assert looks_like_secret_value(value)
+
+
+def test_the_reported_bypass_is_closed():
+    """Regression: three innocent-looking keys, three credentials, zero sent."""
+    declared = {
+        "database_url": {"type": "string"},
+        "auth": {"type": "string"},
+        "endpoint": {"type": "string"},
+    }
+    configured = {
+        "database_url": "postgres://vade:pw@db:5432/vade",
+        "auth": "Bearer test-token",
+        "endpoint": "Basic dXNlcjpwdw==",
+    }
+    values, rejected = filter_values(declared, configured)
+    assert values == {}
+    assert rejected == [
+        ("database_url", "secret_value"),
+        ("auth", "secret_value"),
+        ("endpoint", "secret_value"),
+    ]
+
+
+def test_a_value_with_a_known_key_prefix_is_never_sent():
+    declared = {"keyish": {"type": "string"}}
+    values, rejected = filter_values(declared, {"keyish": "sk-live-abc"})
+    assert values == {}
+    assert rejected == [("keyish", "secret_value")]
+    assert looks_like_secret_value("ghp_deadbeef")
+    assert looks_like_secret_value("AKIA" + "FAKE0EXAMPLE")
+
+
+def test_a_malformed_url_does_not_raise():
+    """`urlsplit` raises on a broken authority; that must not abort the push."""
+    assert looks_like_secret_value("https://[::1/v1") is False
+
+
+def test_non_string_values_are_not_value_checked():
+    """The value check is for strings only; numbers keep their own semantics."""
+    declared = {"nudge_interval": {"type": "integer", "minimum": 1, "maximum": 100}}
+    values, rejected = filter_values(declared, {"nudge_interval": 5})
+    assert values == {"nudge_interval": 5} and rejected == []
+
+
+def test_values_must_fit_the_declared_shape():
+    values, rejected = filter_values(
+        DECLARED,
+        {
+            "evolve_llm_base_url": "x" * 513,   # maxLength
+            "nudge_interval": 0,                 # minimum
+            "allow_transcript": "yes",           # type
+            "mode": "nope",                      # enum
+        },
+    )
+    assert values == {}
+    assert dict(rejected) == {
+        "evolve_llm_base_url": "too_long",
+        "nudge_interval": "below_minimum",
+        "allow_transcript": "wrong_type",
+        "mode": "not_in_enum",
+    }
+
+
+def test_a_boolean_is_not_a_number():
+    values, rejected = filter_values(
+        {"nudge_interval": {"type": "integer"}}, {"nudge_interval": True}
+    )
+    assert values == {} and rejected == [("nudge_interval", "wrong_type")]
+
+
+def test_revision_is_monotonic_and_a_resend_keeps_the_same_number():
+    assert revision_for(None) == 1
+    # A changed value must be newer than what the module holds; the module
+    # drops anything `<= config_revision`.
+    assert revision_for(1, changed=True) == 2
+    # A reconnect carrying the same values resends the revision in force, so the
+    # module ignores it instead of resetting runtime state already correct.
+    assert revision_for(7, changed=False) == 7
+
+
+def test_the_notification_has_no_id():
+    frame = build_notification(3, {"k": "v"})
+    assert "id" not in frame
+    assert frame["method"] == "module/config"
+    assert frame["params"] == {"revision": 3, "values": {"k": "v"}}
+
+
+def test_token_matching_does_not_swallow_tokenizer():
+    """`token` is a credential word; `tokenizer` is a setting.
+
+    A plain substring match rejected `tokenizer = "cl100k"` at startup, which is
+    a legitimate config key — over-blocking is its own kind of bug.
+    """
+    declared = {"tokenizer": {"type": "string"}, "auth_token": {"type": "string"}}
+    values, rejected = filter_values(
+        declared, {"tokenizer": "cl100k", "auth_token": "abc"}
+    )
+    assert values == {"tokenizer": "cl100k"}
+    assert rejected == [("auth_token", "secret_key")]
+
+
+def test_llm_token_parameters_are_not_credentials():
+    """`max_tokens` / `input_tokens` are model parameters, not secrets.
+
+    Treating them as credential-shaped aborted startup and turned ordinary LLM
+    settings into dead keys — over-blocking is a bug, not extra safety.
+    """
+    declared = {k: {"type": "integer"} for k in
+                ("max_tokens", "input_tokens", "tokens_per_request", "token_count")}
+    values, rejected = filter_values(
+        declared, {"max_tokens": 1024, "input_tokens": 800,
+                   "tokens_per_request": 4096, "token_count": 3},
+    )
+    assert len(values) == 4 and rejected == []
+
+
+def test_credential_shaped_token_keys_are_still_refused():
+    declared = {k: {"type": "string"} for k in
+                ("auth_token", "access_token", "api_token", "x-token",
+                 "token", "github_token", "webhook_token", "token_value")}
+    _values, rejected = filter_values(
+        declared, {k: "v" for k in declared},
+    )
+    assert {key for key, reason in rejected if reason == "secret_key"} == set(declared)
+
+
+def test_jdbc_and_query_string_credentials_are_refused():
+    """A DSN hides its authority in the path; a signed URL hides it in the query."""
+    from vade.config import looks_like_secret_value
+
+    for value in (
+        "jdbc:postgresql://u:pw@h:5432/db",
+        "https://api.example.com/v1?password=hunter2",
+        "https://api.example.com/v1?api_key=abc",
+        "Authorization: Bearer xyz",
+        " Bearer abc",              # leading whitespace is not a disguise
+    ):
+        assert looks_like_secret_value(value), value
+    for value in (
+        "jdbc:postgresql://host:5432/db",
+        "https://api.example.com/v1",
+        "https://x.com/v1?limit=10",
+        "ssh://git@github.com/org/repo",   # account name, not a secret
+    ):
+        assert not looks_like_secret_value(value), value

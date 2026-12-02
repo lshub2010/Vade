@@ -48,6 +48,13 @@
       {
         "contract": "C-03",
         "version": "1.0.0",
+        "fields": ["capabilities.config"],
+        "doc": "docs/rfc/RFC-0018-module-config.md",
+        "why": "RFC-0018 needs a declaration surface before core can push any configuration: without it, core would have to guess which keys a module accepts, and an undeclared key becomes a dead setting that the page can change and the module ignores (the exact failure RFC-0017 §3 refused). Appended only: `capabilities.required` is still `['tools']` and a module that declares nothing never receives a `module/config` notification. `core/vade/registry/manifest.py` must parse it into `Manifest.config_schema`, or the field is silently dropped — the same failure mode as the two rows above."
+      },
+      {
+        "contract": "C-03",
+        "version": "1.0.0",
         "fields": ["capabilities.models"],
         "doc": "docs/rfc/RFC-0005-model-capabilities-usage.md",
         "why": "No capability declaration surface existed, so a UI could only guess whether a model reads images (RFC-0004 §9's unknown-capability path costs a full 5 MiB upload before UNSUPPORTED). Appended only: `capabilities.required` is still `['tools']`, and an old core ignores the unknown key with a warning, exactly as C-03 promises. `core/vade/registry/manifest.py` must keep parsing it into `Manifest.models` or the schema field becomes a silently dropped key — the same failure mode as the C-14 row above."
@@ -158,6 +165,19 @@
             "maxLength": 64
           }
         },
+        "config": {
+          "type": "object",
+          "description": "RFC-0018. Keys this module accepts through the core->module `module/config` NOTIFICATION, with the value shape each one must have. OPTIONAL: a module that declares nothing never receives a config push, which is the behaviour of every module written before RFC-0018. Core sends only declared keys and never a secret-looking key name (api_key / token / secret / password) — secrets travel as environment-variable NAMES only (design §7.9.1 rule 4). Value constraints are a deliberately small subset (type / enum / minimum / maximum / maxLength) so core can validate without a JSON-Schema engine.",
+          "required": ["properties"],
+          "additionalProperties": false,
+          "properties": {
+            "properties": {
+              "type": "object",
+              "maxProperties": 32,
+              "additionalProperties": {"$ref": "#/$defs/configValue"}
+            }
+          }
+        },
         "models": {
           "type": "array",
           "description": "RFC-0005 append (§4.3). Models this module serves, one entry each; `name` is what `model/list` puts after `<module_id>/`. OPTIONAL and additive: a module that declares nothing still appears as `<module_id>/*` with every capability null (an empty array is NOT 'serves no model'). Capped at 16 so a manifest cannot become a second model directory; more than 16 is MANIFEST_INVALID, while a single bad ENTRY is dropped with a warning so one typo cannot take the module offline. Omitted capability fields are UNKNOWN (null), never false/[].",
@@ -235,6 +255,20 @@
     }
   },
   "$defs": {
+    "configValue": {
+      "type": "object",
+      "description": "RFC-0018 value shape for one config key. Only these five keywords are allowed; anything else is rejected by tools/check_contracts.py so core never has to interpret an arbitrary JSON Schema.",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["string", "integer", "number", "boolean"]},
+        "enum": {"type": "array", "minItems": 1, "maxItems": 32},
+        "minimum": {"type": "number"},
+        "maximum": {"type": "number"},
+        "maxLength": {"type": "integer", "minimum": 1, "maximum": 4096},
+        "description": {"type": "string", "maxLength": 200}
+      }
+    },
     "tool": {
       "type": "object",
       "required": [

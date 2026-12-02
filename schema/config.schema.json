@@ -7,7 +7,8 @@
   "additionalProperties": false,
   "x-vade": {
     "contract": "C-18",
-    "version": "1.1.0",
+    "version": "1.2.0",
+    "rfc": "RFC-0018",
     "status": "frozen",
     "frozen_at": "2026-11-13",
     "owner": "C2",
@@ -33,7 +34,16 @@
         "after_digest": "sha256 hex of the new value set"
       },
       "note": "Never carries secret VALUES, only key names and digests. C5a emits it; C2 defines the shape here."
-    }
+    },
+    "appends": [
+      {
+        "contract": "C-18",
+        "version": "1.2.0",
+        "fields": ["modules"],
+        "doc": "docs/rfc/RFC-0018-module-config.md",
+        "why": "RFC-0018 registered the wire (`module/config` in C-05, `capabilities.config` in C-03) but stopped at the config SOURCE: with no `[modules]` table, `App.module_config()` could only answer `{}`, `push_module_config` returned before its first send, and the channel was dead in a real deployment (acceptance A9 unreachable). This block is that source. Append-only: no existing section, key, default or apply mode is renamed or retyped; a `core.toml` with no `[modules]` table loads byte-for-byte as before (`default: {}`) and every pre-RFC-0018 module keeps its own environment. Only the table NAME is dynamic — `patternProperties` keyed by C-03's module_id — so a typo'd module id is refused at startup instead of becoming a setting no module reads."
+      }
+    ]
   },
   "properties": {
     "core": {
@@ -367,6 +377,36 @@
         "warn_ratio": {"type": "number", "minimum": 0.1, "maximum": 1, "default": 0.8, "x-vade": {"apply": "hot", "owner": "C3", "note": "used >= limit * warn_ratio enters `warn`; used >= limit is `exceeded`."}},
         "include_aux": {"type": "boolean", "default": true, "x-vade": {"apply": "hot", "owner": "C3", "note": "Count non-chat calls (compaction/memory/evolve) against the budget; false = chat only."}},
         "enforce": {"type": "string", "enum": ["block", "warn"], "default": "block", "x-vade": {"apply": "hot", "owner": "C3", "note": "block = FR-8.49: an exceeded budget refuses `ui/submit` with BUDGET_EXCEEDED. It degrades to a warning (usage.budget.degraded=true) when the ledger is untrustworthy (source=none), so an unreliable number cannot swallow a message."}}
+      }
+    },
+    "modules": {
+      "type": "object",
+      "description": "RFC-0018 §3.3 — the config source behind the `module/config` notification: one table per module_id ([modules.\"com.example.memory\"]), values pushed on that module's registration. Additive to C-18 1.1.0, following the [attach]/[tasks]/[ui] precedent; the ROOT stays additionalProperties:false, so a misspelled SECTION is still UNKNOWN_CONFIG_KEY at startup. Only the table name is dynamic, and it is a C-03 module_id (`patternProperties`): a typo'd id would otherwise be a value no module ever reads, which is the dead-key failure this RFC exists to remove. Core never forwards a key blind: `registry/config_push.filter_values` narrows the table to the module's manifest `capabilities.config.properties` and audits each refusal as `module.config_rejected` (secret_key / not_declared / wrong_type / …), and a module that declares no `capabilities.config` receives nothing at all. Values are hot in the RFC sense: they ride the next registration (a reconnect), never a core restart; a module already connected when the value changes keeps the old one until it reconnects. An empty table is legal and means 'no push' — the module keeps reading its own environment. Set it in core.toml or config.overrides.json; the env overlay cannot name a dotted module id (`VADE_MODULES__…` splits on `__` and the id's own dots become path separators), a limitation that predates this section and applies to [policy.tool_risk] too.",
+      "default": {},
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9_-]*)+$": {
+          "type": "object",
+          "description": "Configured values for one module_id. Flat scalars only: RFC-0018 §3.2 caps a module's declaration to string/integer/number/boolean, so a nested table could never be delivered and is refused by the type check instead of being silently dropped.",
+          "additionalProperties": {
+            "type": ["string", "integer", "number", "boolean"],
+            "x-vade": {
+              "apply": "hot",
+              "owner": "C2",
+              "note": "One module config value, delivered in `module/config.params.values`. `hot` = the module sees it on its next registration/push; no core restart. Undeclared keys are filtered out and audited, never sent."
+            }
+          },
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2",
+            "note": "One module's table. The key is a C-03 module_id (`^[a-z][a-z0-9]*(\\.[a-z][a-z0-9_-]*)+$`), so `[modules.\"com.example.memory\"]` is one table and not a nested path."
+          }
+        }
+      },
+      "x-vade": {
+        "apply": "hot",
+        "owner": "C2",
+        "note": "RFC-0018 §3.3. Read by `App.module_config()`. The default is `{}`: an absent table and an empty table both mean no push, so making it optional costs nothing at startup. Secrets keep the C-18 rule: this table accepts an env-var NAME, a literal `sk-...` aborts startup."
       }
     }
   }

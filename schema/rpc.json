@@ -1,6 +1,6 @@
 {
   "id": "C-05",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "status": "frozen",
   "frozen_at": "2026-11-14",
   "owner": "C2",
@@ -195,6 +195,20 @@
           "no new error code (C-04 stays 34), no new event (C-06 stays 34), no new config key (C-18 untouched); `llm.base_url` already exists. A core that predates it answers C-04 NOT_FOUND with an `unknown method` message (JSON-RPC -32601 is the standard form) and the client hides the refresh control"
         ],
         "rewrites": "none. One ui_to_core method appended (0.0.3 model discovery); C-05 version 1.7.0 -> 1.8.0 per the append-per-minor discipline (1.1.0 four methods, 1.2.0 three, 1.3.0 ten, 1.4.0 two, 1.5.0 one, 1.6.0 one, 1.7.0 one, 1.8.0 one). No existing method, error code, direction or field changed. Recorded in docs/rfc/LEDGER.md; design record docs/release/0.0.3-discovery.md."
+      },
+      {
+        "contract": "C-05",
+        "version": "1.9.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0018-module-config.md",
+        "adds": ["module/config"],
+        "notes": [
+          "one core_to_module NOTIFICATION appended: after a successful module/register, core pushes the keys the module declared in `capabilities.config.properties`. It has no id and no reply — a module that rejects a value logs it and keeps running, because a config push must never block registration",
+          "`revision` is monotonic and a module applies each revision at most once; a value <= the last applied revision is ignored, so a reconnect cannot reset runtime state that is already correct",
+          "only declared keys are sent. A key whose name looks like a secret (api_key / token / secret / password) is never sent at all: secrets travel as environment-variable NAMES only (design §7.9.1 rule 4), so the payload can be logged",
+          "no new error code (C-04 stays 34), no new event (C-06 stays 34), no new C-18 key (the `[modules.<id>]` source table is a separate C-18 change). A module that predates this answers nothing — it has no `capabilities.config`, so core never sends the notification"
+        ],
+        "rewrites": "none. One core_to_module method appended (RFC-0018); C-05 version 1.8.0 -> 1.9.0 per the append-per-minor discipline (1.1.0 four methods, 1.2.0 three, 1.3.0 ten, 1.4.0 two, 1.5.0 one, 1.6.0 one, 1.7.0 one, 1.8.0 one, 1.9.0 one). No existing method, error code, direction or field changed. Recorded in docs/rfc/LEDGER.md."
       }
     ],
     "rfc0005_append": {
@@ -433,6 +447,16 @@
           "MODULE_DRAINING"
         ],
         "notes": "Core stops routing new calls. In-flight calls finish or time out, then close."
+      },
+      "module/config": {
+        "kind": "notification",
+        "params": {
+          "revision": "int (>= 1, monotonic)",
+          "values": "object (keys declared in the module's capabilities.config.properties)"
+        },
+        "result": "none (notification: no id, no reply)",
+        "errors": [],
+        "notes": "RFC-0018. Runtime configuration for the module's OWN private settings (e.g. which upstream its evolve model calls). Core filters to declared keys and refuses secret-looking key names, so the payload never carries a credential — only environment-variable names do (design §7.9.1 rule 4). A module applies a revision at most once and never replies; a rejected value is its own log line, not an error envelope, because a config push must never block registration."
       },
       "state/get": {
         "params": {

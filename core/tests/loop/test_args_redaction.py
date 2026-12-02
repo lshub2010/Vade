@@ -14,6 +14,7 @@ import pytest
 from vade.loop.toolcard import (
     MAX_REDACTED_PATHS, PREVIEW_MAX_BYTES, SECRET_PATTERNS, build_args_preview,
 )
+from vade.config import is_secret_arg_key
 
 # 夹具值运行时拼装：仓库不留 key 形字面量（gitleaks 工作区归零），运行时值与原字面量一致
 _BEARER_FIXTURE = "sk-" + "ABCDEFGHIJKLMNOP"
@@ -71,9 +72,9 @@ def test_a_multi_word_key_name_is_masked_by_name_alone(key):
     """B1: the key name redacts the value — NOT the value scrubber.
 
     The sample value (`abc123`) matches no `SECRET_PATTERNS`, so this can only
-    pass through `_key_is_secret`. The pre-fix code split the key on `[_.-]+`
-    first, which made every `api[_-]?key`-style alternative unreachable and let
-    the plain value through untouched.
+    pass through the shared key rule (`config.is_secret_arg_key`). The pre-fix
+    code split the key on `[_.-]+` first, which made every `api[_-]?key`-style
+    alternative unreachable and let the plain value through untouched.
     """
     preview = build_args_preview({key: "abc123"}, "low")
     assert preview["args_preview_redacted"] == [key]
@@ -90,6 +91,27 @@ def test_prefixed_camel_and_suffixed_key_names_are_masked(key):
     preview = build_args_preview({key: "abc123"}, "low")
     assert preview["args_preview_redacted"] == [key]
     assert "abc123" not in preview["args_preview"]
+
+
+#: 与 `core/tests/audit/test_secret_rule_drift.py` 同一条漂移。工具卡与审计行
+#: 是同一个调用的两个视图，口径必须一样：否则同一个参数在两个地方一隐一现。
+_DRIFT_KEYS = {
+    "max_tokens": False,     # 量词豁免：模型参数，不是凭据
+    "auth_mode": False,      # auth 已移出键名规则
+    "auth_url": False,
+    "signature": True,       # 漏脱过：凭据进了审计行 / 预览
+    "dsn": True,
+    "connection_string": True,
+}
+
+
+@pytest.mark.parametrize("key,secret", sorted(_DRIFT_KEYS.items()))
+def test_key_masking_agrees_with_the_config_rule(key, secret):
+    """`abc123` 不命中任何 `SECRET_PATTERNS`，所以只看键名判定。"""
+    preview = build_args_preview({key: "abc123"}, "low")
+    assert is_secret_arg_key(key) is secret
+    assert (preview["args_preview_redacted"] == [key]) is secret
+    assert ("abc123" not in preview["args_preview"]) is secret
 
 
 def test_a_short_base64_shaped_value_is_scrubbed_at_32_chars():

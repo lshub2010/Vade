@@ -137,6 +137,12 @@ _KEY_VALUE_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9_.-]*)\s*[:=]\s*\S", re.IGNOR
 #: ordinary words in a prompt template (`rules:\ntoken: 100`,
 #: `You are terse.\nsignature: 此致`), and blocking those made legitimate
 #: templates impossible to store. A line key must be unambiguous.
+#: Line keys that are ordinary prose inside a template. `token: 100` and
+#: `signature: 此致` appear in prompts; `is_secret_key` would call them
+#: credentials, so they are exempt ON A LINE only (a config KEY named `token`
+#: is still a credential).
+_PROSE_LINE_KEY_RE = re.compile(r"^(?:tokens?|signature)$", re.IGNORECASE)
+
 #: Line keys that are credential PARAMS (not config keys): `auth:`, `x-auth:`.
 _LINE_AUTH_PARAM_RE = re.compile(r"^(?:x-)?auth$", re.IGNORECASE)
 
@@ -201,6 +207,14 @@ def _line_looks_like_secret(line: str) -> bool:
         return True
     if _AUTH_SCHEME_RE.match(stripped):
         return True
+    # `dotenv: OPENAI_API_KEY=sk-abc` — the credential name sits mid-line after
+    # a `NAME=` token, which the leading-key rule cannot see.
+    for match in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=", stripped):
+        name = match.group(1)
+        if _PROSE_LINE_KEY_RE.match(name):
+            continue
+        if is_secret_key(name):
+            return True
     pair = _KEY_VALUE_LINE_RE.match(stripped)
     if pair is not None:
         name = pair.group(1)
@@ -210,17 +224,21 @@ def _line_looks_like_secret(line: str) -> bool:
         # `db.password` -> `password`; `aws.secret_key` keeps its underscore,
         # because `secret_key` is one credential word, not `secret` + `key`.
         leaf = name.rsplit(".", 1)[-1]
-        if _LINE_SECRET_KEY_RE.match(name) or _LINE_SECRET_KEY_RE.match(leaf):
-            return True
-        if _LINE_AUTH_PARAM_RE.match(name) or _LINE_AUTH_PARAM_RE.match(leaf):
-            # `headers:\n  auth: Bearer x` — `auth`/`x-auth` as a line key is a
-            # credential param. `token:` / `signature:` are NOT here: inside a
-            # prompt template they are ordinary words (`rules:\ntoken: 100`).
-            return True
-    if pair is not None and _LINE_SECRET_KEY_RE.match(pair.group(1)):
-        # `password: hunter2` on any line: the key name is the tell, so the
-        # value does not have to look like anything in particular.
-        return True
+        # Reuse the KEY rule, not a hand-maintained whitelist: an anchored list
+        # missed `client_secret:` and env blobs (`OPENAI_API_KEY=...`) that the
+        # key rule already covers. The only exceptions are words that are
+        # ordinary prose inside a template (`token:`, `signature:`), which
+        # `is_secret_key` would otherwise treat as credentials.
+        for candidate in (name, leaf):
+            if _PROSE_LINE_KEY_RE.match(candidate):
+                # `token: 100` / `signature: 此致` inside a template.
+                continue
+            # `auth` / `x-auth` as a line key is a credential param
+            # (`headers:\n  auth: Bearer x`); everything else defers to the
+            # same key rule `core.toml` uses, so `client_secret:` and
+            # `OPENAI_API_KEY=` are covered without a second whitelist.
+            if is_secret_key(candidate) or _LINE_AUTH_PARAM_RE.match(candidate):
+                return True
     # `jdbc:postgresql://u:***@h/db` puts the whole DSN in the path: urlsplit sees
     # scheme `jdbc` and an empty netloc, so the authority check below never runs.
     jdbc = _JDBC_RE.match(stripped)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from vade.config import is_secret_key
 from vade.registry.config_push import (
     SECRET_KEY_RE,
     build_notification,
@@ -174,16 +175,16 @@ def test_the_reported_bypass_is_closed():
     configured = {
         "database_url": "postgres://vade:pw@db:5432/vade",
         "headers": "Bearer test-token",
-        # `auth` is refused on the NAME now, before the value is looked at.
-        "auth": "hunter2",
+        # `auth` as a config KEY is legitimate (`auth_mode`, `auth_url`); the
+        # credential spelling is `?auth=` in a URL, covered by the param rule.
+        "auth": "device_code",
         "endpoint": "Basic dXNlcjpwdw==",
     }
     values, rejected = filter_values(declared, configured)
-    assert values == {}
+    assert values == {"auth": "device_code"}
     assert rejected == [
         ("database_url", "secret_value"),
         ("headers", "secret_value"),
-        ("auth", "secret_key"),
         ("endpoint", "secret_value"),
     ]
 
@@ -355,13 +356,26 @@ def test_a_credential_on_a_later_line_is_still_a_credential():
         assert looks_like_secret_value(value) is False, value
 
 
-@pytest.mark.parametrize("key", ["auth", "auth_key", "x-auth", "passphrase", "signature",
-                                 "signature_secret"])
-def test_auth_passphrase_and_signature_are_credential_key_names(key):
-    """`auth` was the reported hole: `?auth=hunter2` matched nothing."""
+@pytest.mark.parametrize("key", ["passphrase", "signature_secret", "auth_key"])
+def test_passphrase_and_signature_are_credential_key_names(key):
+    """These stay credential-shaped as config keys."""
     assert SECRET_KEY_RE.search(key), key
     values, rejected = filter_values({key: {"type": "string"}}, {key: "literal"})
     assert values == {} and rejected == [(key, "secret_key")]
+
+
+@pytest.mark.parametrize("key", ["auth", "x-auth"])
+def test_bare_auth_is_a_credential_param_not_a_config_key(key):
+    """`auth` moved out of the key-name rule on purpose.
+
+    As a config key it is `auth_mode` / `auth_url` / `auth_provider` — ordinary
+    settings that aborted startup when the rule matched them. As a URL/header
+    param (`?auth=`, `x-auth`) it is still a credential, checked by
+    `_PARAM_SECRET_RE` and by the `name: value` line rule.
+    """
+    assert not is_secret_key(key), key
+    assert looks_like_secret_value(f"https://h/v1?{key}=hunter2"), key
+    assert looks_like_secret_value(f"headers:\n  {key}: Bearer x"), key
 
 
 @pytest.mark.parametrize(
@@ -379,3 +393,30 @@ def test_words_containing_auth_are_not_credential_key_names(key):
     assert not SECRET_KEY_RE.search(key), key
     values, rejected = filter_values({key: {"type": "string"}}, {key: "public-value"})
     assert values == {key: "public-value"} and rejected == []
+
+
+def test_auth_star_config_keys_are_not_credentials():
+    """`auth_mode` / `auth_url` are settings; only `auth` as a PARAM is a secret.
+
+    Blocking `auth_*` by key name aborted startup on legitimate module config
+    and had no escape hatch (`auth_mode_env` was blocked too), which is worse
+    than the leak it was meant to close.
+    """
+    for key in ("auth_mode", "auth_type", "auth_provider", "auth_url",
+                "auth_timeout", "auth0_domain", "auth_method", "x_auth"):
+        assert not is_secret_key(key), key
+    for key in ("auth_token", "access_token", "api_key", "passphrase"):
+        assert is_secret_key(key), key
+    # In a query string `auth` IS the credential.
+    assert looks_like_secret_value("https://h/v1?auth=hunter2")
+    assert not looks_like_secret_value("https://h/v1?limit=10")
+
+
+def test_multiline_templates_are_not_mistaken_for_credentials():
+    """`token:` / `signature:` are ordinary words inside a prompt template."""
+    for value in ("You are terse.\nsignature: 此致", "rules:\ntoken: 100",
+                  "note:\nauthor: 张三", "steps:\ncount: 3"):
+        assert not looks_like_secret_value(value), value
+    for value in ("profile:\n  password: hunter2", "x:\napi_key: abc",
+                  "cfg:\nauth_token: t"):
+        assert looks_like_secret_value(value), value

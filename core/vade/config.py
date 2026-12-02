@@ -32,6 +32,8 @@ __all__ = [
     "ENV_PREFIX",
     "SECRET_KEY_RE",
     "is_secret_key",
+    "ARGUMENT_SECRET_KEYS",
+    "is_secret_arg_key",
     "SECRET_VALUE_PREFIXES",
     "looks_like_secret_value",
 ]
@@ -152,6 +154,37 @@ def is_secret_key(key: str) -> bool:
     if _is_token_quantity(key):
         return False
     return bool(SECRET_KEY_RE.search(key))
+
+
+#: Argument keys that carry a credential by POSITION, not by word.
+#:
+#: `is_secret_key` answers a CONFIG question, so bare `auth` is deliberately
+#: not a credential there: as a `core.toml` key it is `auth_mode` / `auth_url`
+#: (settings), and aborting startup on `auth_*` was the bug RFC-0018 fixed.
+#: A runtime ARGUMENT named `auth` / `x-auth` is still the header a request
+#: carries (`headers: {auth: "Bearer ..."}`), which the value checks only catch
+#: when the value is recognisably a token — an opaque one would pass.
+#: `psk` and `session_id` are the same story: a pre-shared key and a bearer
+#: value, but never `core.toml` key names, so they stay out of `SECRET_KEY_RE`
+#: and cannot abort a startup.
+#:
+#: Audit rows and tool-card previews redact runtime arguments, so they ask
+#: here — one list, next to the key rule it extends, instead of one copy per
+#: consumer (which is how the audit and tool-card rules drifted apart).
+ARGUMENT_SECRET_KEYS = frozenset({"auth", "x_auth", "psk", "session_id"})
+
+
+def is_secret_arg_key(key: str) -> bool:
+    """True when a runtime ARGUMENT key carries a credential.
+
+    `is_secret_key` plus `ARGUMENT_SECRET_KEYS`. This is the single rule every
+    redactor calls (audit rows, tool-card previews); the extra names live here
+    rather than in each caller so the two can never disagree again.
+    """
+    normalized = str(key).strip().lower().replace("-", "_")
+    if normalized in ARGUMENT_SECRET_KEYS:
+        return True
+    return is_secret_key(key)
 
 
 def looks_like_secret_value(value: Any) -> bool:

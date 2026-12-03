@@ -53,13 +53,24 @@ class FakeModule:
         identity_path: Path | str = DEFAULT_IDENTITY,
         timeout: float = DEFAULT_TIMEOUT,
         ssl_context: Any | None = None,
+        compression: str | None = "deflate",
     ) -> None:
         from websockets.sync.client import connect
 
         self.url = url
         self.timeout = timeout
         self.identity = load_or_create(identity_path)
-        self._ws = connect(url, open_timeout=timeout, close_timeout=timeout, ssl=ssl_context, max_size=2**20)
+        # `compression=None` is for wire-level tests (G5): permessage-deflate
+        # hides plaintext on its own, so it must be off before a "no plaintext
+        # on the wire" result can be attributed to Noise.
+        self._ws = connect(
+            url,
+            open_timeout=timeout,
+            close_timeout=timeout,
+            ssl=ssl_context,
+            max_size=2**20,
+            compression=compression,
+        )
         self.session = CryptoSession(
             self.identity.ffi,
             mode="ik",

@@ -78,7 +78,7 @@
 | G2 审批/审计/Admin 闭环 | **已达成** | `core/vade/admin/`、`core/vade/audit/` |
 | G3 三端聊天 | **进行中**：三端可构建，聊天写侧已接 | `vade-client` `v0.1.0-beta.3` |
 | G4 iOS 真机 | 暂缓（用户 2026-11-13 决定） | — |
-| G5 抓包 0 泄漏、可交付 | 未达成（抓包验证未做） | — |
+| G5 抓包 0 泄漏、可交付 | **已达成（应用层）** | `core/tests/e2e/test_g5_wire_capture.py` |
 
 ## 待定 / 风险
 
@@ -117,3 +117,29 @@
 | 31 | 失败/自纠能不能学到东西 | **已定（v1.17）：能，但只产 `lesson`**（D81），带证据、标 unverified；不产 skill | 编排者 |
 | 32 | 配置项散落没有 schema | **已定（v1.17）：C-18 全量 schema**，未知键拒绝启动（D85） | 编排者 |
 | 33 | 产品叫什么 | **已定：Vade Agent Runtime / 简称 Vade**（原名 Vademecum，现更名），中文「偕行」；技术标识一律小写 `vade`，配置文件名沿用 `core.toml` | 用户 |
+
+### G5 验收证据（AC-3）
+
+判据 `docs/requirements.md:144`：工具参数关键字在抓包结果中 0 命中。
+`docs/agents/60-F1-integration.md:84-98` 强调「只证明 TLS 挡住明文是假绿」。
+
+本仓传输层是**明文 WebSocket + 应用层 Noise IK**（`ws://`，无 TLS），观测面比 TLS
+方案更干净：socket 字节就是线上字节，canary 不出现只能是 Noise 在生效。
+
+`core/tests/e2e/test_g5_wire_capture.py` 三条用例，缺一不可：
+
+| 用例 | 作用 | 实测 |
+|---|---|---|
+| `test_g5_the_wire_carries_no_plaintext_tool_arguments` | 真 core + 真模块握手 + 真 RPC，记录双向全部字节 | 抓到 **1774 字节**，canary 0 命中，`read_file` 0 命中 |
+| `test_g5_negative_control_the_proxy_does_capture_plaintext` | 同一抓包器能抓到明文 HTTP 里的 canary | 命中（证明 0 命中不是「什么都没抓」） |
+| `test_g5_aead_hides_the_canary_even_from_the_decryptor_owner` | Noise seal 后密文不含 canary，且能解回原文 | 通过（证明 AEAD 本身生效） |
+
+**变异验证**：把 `CryptoSession.seal` 改成「只加帧头、明文发送」→ 主用例**真红**；
+恢复后 3 passed。这证明测试确实在检测加密，而不是恒真。
+
+抓包方式说明：容器内 `libpcap0.8t64` 镜像 404 装不上 tcpdump，改用**记录型 TCP 代理**
+（`RecordingProxy`）坐在客户端与 core 之间逐字节记录。观测面与 tcpdump 一致（线上字节），
+且不会因分片漏看。
+
+**未覆盖**：真机/真网络环境下的 tcpdump 复验（需要 libpcap 可用的机器）。本验收证明的是
+「应用层密文不含明文」，与 AC-3 的观测面相同。

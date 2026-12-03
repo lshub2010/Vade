@@ -128,8 +128,9 @@ def _parse_frames_at(body: bytes, start: int) -> bytes:
         if opcode in (0x0, 0x1, 0x2):
             out.extend(payload)
             frames += 1
-        elif opcode >= 0x8:
-            break
+        elif opcode == 0x8:
+            break  # close：后面不会再有数据帧
+        # ping(0x9)/pong(0xA)：跳过，继续读后面的数据帧
     return bytes(out)
 
 
@@ -356,9 +357,12 @@ def test_g5_the_wire_carries_no_plaintext_tool_arguments(live_core):
     # 先证明解码器确实解出了 WS 载荷，否则下面的 0 命中毫无意义。
     # 注意：这里**不能**要求出现 `jsonrpc` —— 载荷是 Noise 密文，明文 JSON
     # 本来就不该可见。能解出 vade 帧头（首字节 = 版本 1）就证明对齐成功。
-    assert len(decoded_c2s) >= 32, (
-        f"decoder produced no client payload "
-        f"({len(decoded_c2s)}B decoded of {len(c2s)}B captured); "
+    # 阈值必须排除「只解出握手帧」的情形：Noise IK 握手本身约 100-120 B，
+    # 光靠它也能凑够 32 B。register 帧实测 500+ B，所以要求 ≥700 B 才说明
+    # 真正的应用载荷（含 canary 的那两帧）被解出来了。
+    assert len(decoded_c2s) >= 700, (
+        f"decoder produced too little client payload "
+        f"({len(decoded_c2s)}B decoded of {len(c2s)}B captured, need >=700); "
         "the 0-hit assertion below would be meaningless"
     )
     assert decoded_c2s[0] == 0x01, (

@@ -121,25 +121,32 @@
 ### G5 验收证据（AC-3）
 
 判据 `docs/requirements.md:144`：工具参数关键字在抓包结果中 0 命中。
-`docs/agents/60-F1-integration.md:84-98` 强调「只证明 TLS 挡住明文是假绿」。
+`docs/agents/60-F1-integration.md:84-98` 强调「只证明传输层挡住明文是假绿」。
 
-本仓传输层是**明文 WebSocket + 应用层 Noise IK**（`ws://`，无 TLS），观测面比 TLS
-方案更干净：socket 字节就是线上字节，canary 不出现只能是 Noise 在生效。
+本仓传输层是**明文 WebSocket + 应用层 Noise IK**（`ws://`，无 TLS）。
 
 `core/tests/e2e/test_g5_wire_capture.py` 三条用例，缺一不可：
 
 | 用例 | 作用 | 实测 |
 |---|---|---|
-| `test_g5_the_wire_carries_no_plaintext_tool_arguments` | 真 core + 真模块握手 + 真 RPC，记录双向全部字节 | 抓到 **1774 字节**，canary 0 命中，`read_file` 0 命中 |
-| `test_g5_negative_control_the_proxy_does_capture_plaintext` | 同一抓包器能抓到明文 HTTP 里的 canary | 命中（证明 0 命中不是「什么都没抓」） |
-| `test_g5_aead_hides_the_canary_even_from_the_decryptor_owner` | Noise seal 后密文不含 canary，且能解回原文 | 通过（证明 AEAD 本身生效） |
+| 主用例 | 真 core + 真模块握手 + 真 RPC，记录双向字节，**解开 WS 掩码**后检查 | 解出 1000+ 字节载荷，首字节是 vade 帧头，canary 0 命中，`read_file` 0 命中 |
+| 阴性对照 | 同一解码器 + 手写明文 WS 帧 | canary **命中**（证明解码器确实能看见载荷） |
+| 阳性对照 | Noise seal 后密文不含 canary，且能解回原文 | 通过（AEAD 本身生效） |
 
-**变异验证**：把 `CryptoSession.seal` 改成「只加帧头、明文发送」→ 主用例**真红**；
-恢复后 3 passed。这证明测试确实在检测加密，而不是恒真。
+**三个曾让验收假绿的因素**（都已排除，值得记住）：
 
-抓包方式说明：容器内 `libpcap0.8t64` 镜像 404 装不上 tcpdump，改用**记录型 TCP 代理**
-（`RecordingProxy`）坐在客户端与 core 之间逐字节记录。观测面与 tcpdump 一致（线上字节），
-且不会因分片漏看。
+1. **WS 掩码**（RFC 6455 §5.3）：客户端帧必须 XOR 掩码，明文永远不以原始形式出现在
+   TCP 里——**即使完全没加密**。第一版直接 grep 原始字节，恒真。
+   修法：`unmask_client_frames` 暴力对齐帧边界后解掩码。
+2. **permessage-deflate**：`websockets` 默认开启压缩，压缩本身就掩盖明文。
+   修法：G5 用 `compression=None` 连接（`FakeModule` 新增可选参数，默认不变）。
+3. **载荷是 Noise 密文，本来就不该有 `jsonrpc`**：第一版断言「解出载荷必须含
+   jsonrpc」，与加密目标自相矛盾。修法：改为断言「解出足够字节 + 首字节是 vade
+   帧头（版本 1）+ 高熵不可读」。
 
-**未覆盖**：真机/真网络环境下的 tcpdump 复验（需要 libpcap 可用的机器）。本验收证明的是
-「应用层密文不含明文」，与 AC-3 的观测面相同。
+**自证强度**：主用例断言解出 ≥32 字节、首字节 `0x01`、无 `jsonrpc`、可打印字符
+占比 <90%。任何一条不满足都会先炸，避免「解码器解出空串 → 0 命中 → 假绿」。
+
+**未覆盖**：真机/真网络环境的 tcpdump 复验（容器内 `libpcap0.8t64` 镜像 404 装不上，
+改用记录型 TCP 代理，观测面一致）。端到端变异（把 seal 改成明文）会让协议直接坏掉、
+以超时而非断言失败收场，因此靠阴性对照 + 载荷熵断言来证明测试有效。

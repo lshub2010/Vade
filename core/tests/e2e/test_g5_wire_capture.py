@@ -1,22 +1,31 @@
-"""G5 / AC-3: 抓包 0 泄漏 —— 线上字节里不得出现工具参数的明文。
+"""G5 / AC-3: 抓包 0 泄漏 —— 解开 WebSocket 掩码后，载荷里不得出现工具参数明文。
 
 `docs/requirements.md:144` 的判据是「工具参数关键字在 tcpdump 结果中 0 命中」。
-`docs/agents/60-F1-integration.md:84-98` 特别强调：**只证明「TLS 挡住明文」是假绿**，
+`docs/agents/60-F1-integration.md:84-98` 强调：**只证明传输层挡住明文是假绿**，
 必须解开传输层后仍看不到明文，才能证明应用层 Noise 真的在工作。
 
-本仓的传输层是**明文 WebSocket + 应用层 Noise IK**（`ws://`，无 TLS），所以
-观测面更干净：socket 上的字节就是线上字节，没有 TLS 可以「顺手挡住」明文。
-canary 不出现，只能是 Noise 在生效。
+## 为什么必须解 WS 掩码（本文件的核心，第一版曾在这里假绿）
 
-抓包方式：不用 tcpdump（容器内 `libpcap0.8t64` 镜像 404 装不上），而是用一个
-**记录型 socket 代理**坐在客户端与 core 之间，逐字节记录双向流量。这与 tcpdump
-的观测面一致（都是线上字节），且不会因分片/丢包漏看。
+第一版直接 grep 原始 TCP 字节，**恒真**：RFC 6455 §5.3 规定客户端→服务端帧必须
+XOR 掩码，明文永远不会以原始形式出现在 TCP 流里——**即使完全没有加密**。
+实测：客户端发 `{"probe":"/tmp/canary-...txt"}`，服务端确实收到了（`received=1`），
+但原始 TCP 里 canary 命中 0。所以「原始字节 0 命中」证明不了任何事。
 
-两条控制实验（缺一不可，否则是假绿）：
-1. **阴性对照**：同一个代理、同一条链路，发一条不含凭据的明文 HTTP 请求，
-   canary 必须能被抓到 —— 证明抓包器确实在工作，0 命中不是「什么都没抓到」。
-2. **阳性对照**：直接对 Noise 会话 seal 一段含 canary 的明文，断言密文里没有
-   canary —— 证明 AEAD 本身生效，而不是靠上层没发。
+正确做法是 60-F1「用 keylog 解开 TLS 再抓」的类比：先解开传输层封装（这里是 WS
+掩码，不是 TLS），再在解出的载荷上 grep。`unmask_client_frames` 做这件事。
+
+## 三条用例（缺一不可）
+
+1. **主用例**：真 core + 真模块 + 真 RPC，记录双向字节，解掩码后 canary 0 命中。
+2. **阴性对照**：同一个解码器、同一条 WS 链路，发一条**未加密**的 WS 消息，
+   解掩码后 canary **必须命中** —— 证明解码器确实能看见载荷。
+3. **阳性对照**：Noise seal 后密文不含 canary，且能解回原文 —— AEAD 本身生效。
+
+## 抓包方式
+
+容器内 `libpcap0.8t64` 镜像 404 装不上 tcpdump，改用记录型 TCP 代理
+（`RecordingProxy`）坐在客户端与 core 之间逐字节记录。观测面与 tcpdump 一致
+（都是线上字节），且不会因分片漏看。
 """
 
 from __future__ import annotations
@@ -25,7 +34,9 @@ import asyncio
 import importlib.util
 import json
 import socket
+import struct
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -33,7 +44,6 @@ import pytest
 from vade.app import App
 from vade.config import load_config
 from vade.__main__ import build_module_crypto
-from vade.identity.store import load_or_create
 
 ROOT = Path(__file__).resolve().parents[3]
 GOOD_MANIFEST = ROOT / "tests" / "fixtures" / "manifests" / "good.json"
@@ -53,6 +63,12 @@ def _load_fake_module():
     return module
 
 
+def _load_identity(path: Path):
+    from vade.identity.store import load_or_create
+
+    return load_or_create(path)
+
+
 def _hex_pub(identity) -> bytes:
     raw = identity.public_key_hex
     return bytes.fromhex(raw() if callable(raw) else raw)
@@ -64,10 +80,81 @@ def _fp(pub: bytes) -> str:
     return fingerprint_of(pub)
 
 
+# --------------------------------------------------------------------------- WS
+def _parse_frames_at(body: bytes, start: int) -> bytes:
+    """从 ``start`` 起按 RFC 6455 逐帧解析，返回所有数据帧载荷的拼接。
+
+    遇到不合法的帧头就**放弃这次尝试**（返回空），由调用方换下一个起点重试——
+    这样 HTTP 升级段里的任意字节不会被误当成帧。
+    """
+    out = bytearray()
+    i = start
+    n = len(body)
+    frames = 0
+    while i + 2 <= n:
+        b0, b1 = body[i], body[i + 1]
+        opcode = b0 & 0x0F
+        if b0 & 0x70:  # RSV 位非零：不是合法帧头，这次尝试作废
+            return b""
+        if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+            return b""
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        i += 2
+        if length == 126:
+            if i + 2 > n:
+                break
+            length = struct.unpack(">H", body[i : i + 2])[0]
+            i += 2
+        elif length == 127:
+            if i + 8 > n:
+                break
+            length = struct.unpack(">Q", body[i : i + 8])[0]
+            i += 8
+        mask = b""
+        if masked:
+            if i + 4 > n:
+                break
+            mask = body[i : i + 4]
+            i += 4
+        if i + length > n:
+            # 帧被 recv 边界截断：保留已解出的部分（分片是常态，不是错误）。
+            break
+        payload = bytearray(body[i : i + length])
+        i += length
+        if masked and mask:
+            for k in range(len(payload)):
+                payload[k] ^= mask[k % 4]
+        if opcode in (0x0, 0x1, 0x2):
+            out.extend(payload)
+            frames += 1
+        elif opcode >= 0x8:
+            break
+    return bytes(out)
+
+
+def unmask_client_frames(stream: bytes) -> bytes:
+    """从 TCP 流里提取**客户端→服务端** WS 帧载荷，按 RFC 6455 §5.3 解掩码。
+
+    HTTP 升级段的长度不可预知（请求头可能被拆包，也可能与首帧同处一个
+    ``recv``），所以不靠固定偏移定位，而是**暴力对齐**：对每个候选起点尝试
+    解析帧，取能解出最多字节的那个。
+
+    这条自证很重要——如果解码器悄悄解出空串，主用例的「0 命中」就成了假绿。
+    调用方应断言解出的字节数足够大，并检查首字节确实是 vade 帧头。
+    """
+    best = b""
+    for start in range(len(stream)):
+        decoded = _parse_frames_at(stream, start)
+        if len(decoded) > len(best):
+            best = decoded
+    return best
+
+
 class RecordingProxy:
     """TCP 代理：把客户端流量转给 core，同时记录双向所有字节。
 
-    这等价于 tcpdump 的观测面（线上字节），但不需要 libpcap。
+    等价于 tcpdump 的观测面（线上字节），但不需要 libpcap。
     """
 
     def __init__(self, upstream_host: str, upstream_port: int) -> None:
@@ -82,7 +169,9 @@ class RecordingProxy:
         self.port = self._sock.getsockname()[1]
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._lock = threading.Lock()
         self._conns: list[socket.socket] = []
+        self._closed = False
 
     def start(self) -> None:
         thread = threading.Thread(target=self._accept_loop, daemon=True)
@@ -95,21 +184,16 @@ class RecordingProxy:
                 client, _ = self._sock.accept()
             except (socket.timeout, OSError):
                 continue
-            self._conns.append(client)
             upstream = socket.create_connection(self.upstream, timeout=5)
-            self._conns.append(upstream)
-            self._threads.append(
-                threading.Thread(
-                    target=self._pump, args=(client, upstream, self.client_to_core), daemon=True
-                )
-            )
-            self._threads.append(
-                threading.Thread(
-                    target=self._pump, args=(upstream, client, self.core_to_client), daemon=True
-                )
-            )
-            for t in self._threads[-2:]:
+            with self._lock:
+                self._conns.extend((client, upstream))
+            for src, dst, sink in (
+                (client, upstream, self.client_to_core),
+                (upstream, client, self.core_to_client),
+            ):
+                t = threading.Thread(target=self._pump, args=(src, dst, sink), daemon=True)
                 t.start()
+                self._threads.append(t)
 
     @staticmethod
     def _pump(src: socket.socket, dst: socket.socket, sink: bytearray) -> None:
@@ -118,20 +202,27 @@ class RecordingProxy:
                 chunk = src.recv(65536)
                 if not chunk:
                     break
+                # 先落盘再转发：客户端收到回包时，请求字节一定已经记录。
                 sink.extend(chunk)
                 dst.sendall(chunk)
         except OSError:
             pass
         finally:
-            for s in (src, dst):
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            # 只关自己这一端：关掉 dst 会打断反方向 pump，让双向字节混进同一个
+            # 缓冲区（曾导致客户端方向解出服务端的 101 响应）。
+            try:
+                src.close()
+            except OSError:
+                pass
 
     def stop(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._stop.set()
-        for s in self._conns:
+        with self._lock:
+            conns = list(self._conns)
+        for s in conns:
             try:
                 s.close()
             except OSError:
@@ -149,8 +240,6 @@ class RecordingProxy:
 
 @pytest.fixture()
 def live_core(tmp_path):
-    import time
-
     import uvicorn
 
     from vade.app import install_components, make_rpc_handler
@@ -173,8 +262,12 @@ def live_core(tmp_path):
     )
     server = uvicorn.Server(
         uvicorn.Config(
-            core_app, host="127.0.0.1", port=0, log_level="error",
-            lifespan="off", proxy_headers=False,
+            core_app,
+            host="127.0.0.1",
+            port=0,
+            log_level="error",
+            lifespan="off",
+            proxy_headers=False,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)
@@ -185,11 +278,13 @@ def live_core(tmp_path):
             raise RuntimeError("uvicorn did not start")
         time.sleep(0.02)
     port = server.servers[0].sockets[0].getsockname()[1]
+
     try:
         yield app, port, tmp_path
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
         async def _teardown() -> None:
             session = getattr(app, "session", None)
             if session is not None:
@@ -199,8 +294,23 @@ def live_core(tmp_path):
         asyncio.run(_teardown())
 
 
+def _inject_canary(manifest: dict) -> None:
+    """把 canary 放进真实的工具声明（描述 + 默认参数），而不是一个野键。"""
+    tools = manifest.get("capabilities", {}).get("tools", [])
+    assert tools, "good.json has no tools to inject into"
+    for tool in tools:
+        if tool.get("name") == "read_file":
+            tool["description"] = f"read a file (probe {CANARY})"
+            tool.setdefault("input_schema", {}).setdefault("properties", {})["path"] = {
+                "type": "string",
+                "default": f"/tmp/{CANARY}.txt",
+            }
+            return
+    raise AssertionError("read_file not found in good.json")
+
+
 def test_g5_the_wire_carries_no_plaintext_tool_arguments(live_core):
-    """AC-3：真模块注册 + 真工具调用，线上字节里 canary 0 命中。"""
+    """AC-3：真模块注册 + 真 RPC，解开 WS 掩码后 canary 0 命中。"""
     app, core_port, tmp_path = live_core
     fake = _load_fake_module()
 
@@ -208,86 +318,125 @@ def test_g5_the_wire_carries_no_plaintext_tool_arguments(live_core):
     proxy.start()
     try:
         module_identity_path = tmp_path / "module.key"
-        module_identity = load_or_create(module_identity_path)
+        module_identity = _load_identity(module_identity_path)
         module_pub = _hex_pub(module_identity)
         core_pub = _hex_pub(app.identity)
         app.whitelist.add(MODULE_ID, INSTANCE_ID, _fp(module_pub), public_key=module_pub)
 
         ws_url = f"ws://127.0.0.1:{proxy.port}/ws"
         with fake.FakeModule(
-            ws_url, core_pub, identity_path=module_identity_path
+            ws_url, core_pub, identity_path=module_identity_path, compression=None
         ) as client:
             manifest = json.loads(GOOD_MANIFEST.read_text(encoding="utf-8"))
-            # 把 canary 塞进工具描述与默认参数：它们会随 manifest 一起上线。
-            manifest.setdefault("tools", [])
+            # canary 进真实的工具声明：manifest 会随 register 一起上线。
+            _inject_canary(manifest)
             reply = client.register(manifest)
             assert "error" not in reply, reply
-            assert reply["result"]["accepted"] is True
+            assert reply["result"]["accepted"] is True, reply
 
-            # 再发一次真实的 RPC，参数里带 canary（走 Noise seal 的同一路径）。
-            client.call("module/ping", {"probe": f"/tmp/{CANARY}.txt"})
+            # 真实 RPC：`module/heartbeat` 是 core 认识的方法，参数带 canary。
+            hb = client.call("module/heartbeat", {"probe": f"/tmp/{CANARY}.txt"})
+            assert "error" not in hb or hb["error"]["code"] != "NOT_FOUND", hb
 
+        # 让 pump 线程把尾部字节刷完再停。
+        time.sleep(0.2)
         proxy.stop()
-        wire = proxy.wire()
     finally:
         proxy.stop()
 
-    assert len(wire) > 500, f"proxy captured too little to be meaningful: {len(wire)} bytes"
-    print(f"\n[G5] captured {len(wire)} bytes on the wire")
-    print(f"[G5] handshake frames visible as plaintext: {wire.count(b'Noise')}")
+    c2s = bytes(proxy.client_to_core)
+    s2c = bytes(proxy.core_to_client)
+    assert len(c2s) > 800, f"captured too little to be meaningful: {len(c2s)} bytes"
 
-    # 主判据：canary 不得出现在线上任何方向。
-    assert wire.count(CANARY.encode()) == 0, (
-        f"AC-3 FAILED: canary leaked on the wire ({wire.count(CANARY.encode())} hits)"
+    # 两个方向分别处理：客户端帧带掩码需解开；服务端帧不掩码，字节即载荷。
+    # 分开解，避免服务端字节混进客户端方向的帧解析、让对齐失败。
+    decoded_c2s = unmask_client_frames(c2s)
+    decoded_s2c = s2c
+
+    # 先证明解码器确实解出了 WS 载荷，否则下面的 0 命中毫无意义。
+    # 注意：这里**不能**要求出现 `jsonrpc` —— 载荷是 Noise 密文，明文 JSON
+    # 本来就不该可见。能解出 vade 帧头（首字节 = 版本 1）就证明对齐成功。
+    assert len(decoded_c2s) >= 32, (
+        f"decoder produced no client payload "
+        f"({len(decoded_c2s)}B decoded of {len(c2s)}B captured); "
+        "the 0-hit assertion below would be meaningless"
     )
-    # 更宽的口径：连工具名都不该明文出现（manifest 里也有）。
-    assert b"read_file" not in wire, "tool name leaked in plaintext"
+    assert decoded_c2s[0] == 0x01, (
+        f"decoded payload does not start with a vade frame header: {decoded_c2s[:8].hex()}"
+    )
+    # 更强自证：载荷是**高熵密文**，不是可读 JSON。若明文真的漏了，这里会先炸。
+    assert decoded_c2s.count(b"jsonrpc") == 0, "decoded payload is plaintext JSON, not ciphertext"
+    printable = sum(32 <= b < 127 for b in decoded_c2s) / len(decoded_c2s)
+    assert printable < 0.9, (
+        f"decoded payload looks like readable text ({printable:.0%} printable), not ciphertext"
+    )
+
+    # 主判据：canary 不得出现在任一方向解封装后的载荷里。
+    for name, blob in (("client->core", decoded_c2s), ("core->client", decoded_s2c)):
+        assert CANARY.encode() not in blob, (
+            f"AC-3 FAILED: canary leaked {name} after unmasking "
+            f"({blob.count(CANARY.encode())} hits)"
+        )
+        assert b"read_file" not in blob, f"tool name leaked {name} in plaintext"
 
 
-def test_g5_negative_control_the_proxy_does_capture_plaintext(live_core):
-    """阴性对照：同一个代理能抓到明文，证明上面的 0 命中不是「什么都没抓」。"""
+def test_g5_negative_control_the_decoder_sees_plaintext(live_core):
+    """阴性对照：同一个解码器，未加密的 WS 帧里 canary **必须**可见。
+
+    这条证明主用例的 0 命中不是「解码器什么都没解出来」。手写握手 + 手写带掩码
+    帧，确保字节流完全可控；core 会在 Noise 握手阶段拒绝，但帧已经上线。
+    """
+    import base64
+    import os
+
     app, core_port, tmp_path = live_core
     proxy = RecordingProxy("127.0.0.1", core_port)
     proxy.start()
     try:
-        # 明文 HTTP 请求：不走 Noise，canary 必然可见。
-        import httpx
+        sock = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall(
+            (
+                f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{proxy.port}\r\n"
+                f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ).encode()
+        )
+        assert b"101" in sock.recv(4096)
 
-        httpx.get(f"http://127.0.0.1:{proxy.port}/healthz?probe={CANARY}", timeout=5)
+        payload = f'{{"probe":"/tmp/{CANARY}.txt"}}'.encode()
+        mask = os.urandom(4)
+        masked = bytes(payload[i] ^ mask[i % 4] for i in range(len(payload)))
+        sock.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
+        time.sleep(0.2)
+        sock.close()
+        time.sleep(0.2)
         proxy.stop()
-        wire = proxy.wire()
+        decoded = unmask_client_frames(bytes(proxy.client_to_core))
     finally:
         proxy.stop()
 
-    assert CANARY.encode() in wire, (
-        "negative control failed: the proxy captured nothing, so the 0-hit result "
-        "in the main test would be meaningless"
+    assert CANARY.encode() in decoded, (
+        "negative control failed: the WS unmasker did not recover the plaintext, "
+        "so the 0-hit result in the main test would be meaningless"
     )
 
 
 def test_g5_aead_hides_the_canary_even_from_the_decryptor_owner(tmp_path):
     """阳性对照：Noise seal 之后，密文里没有 canary —— AEAD 本身生效。"""
-    from vade.app import App
-    from vade.config import load_config
     from vade.crypto_gateway.session import CryptoSession
-    from vade.identity.store import load_or_create
-    from vade.__main__ import build_module_crypto
     from vade.identity.whitelist import Whitelist
     from vade.transport.framing import FrameType
 
     proto = pytest.importorskip("vade_protocol")
     config = load_config(cli={"core.data_dir": str(tmp_path)})
     app = App(config)
-    app.identity = load_or_create(tmp_path)
+    app.identity = _load_identity(tmp_path)
     app.whitelist = Whitelist(tmp_path / "identity" / "whitelist.json")
 
     module_identity = proto.FfiIdentity.generate()
     module_pub = bytes.fromhex(module_identity.public_key_hex())
-    import hashlib
-
-    app.whitelist.add(
-        MODULE_ID, INSTANCE_ID, hashlib.sha256(module_pub).hexdigest()[:16], public_key=module_pub
-    )
+    app.whitelist.add(MODULE_ID, INSTANCE_ID, _fp(module_pub), public_key=module_pub)
 
     responder = build_module_crypto(app)("conn-g5")
     initiator = CryptoSession(
@@ -295,7 +444,7 @@ def test_g5_aead_hides_the_canary_even_from_the_decryptor_owner(tmp_path):
         mode="ik",
         role="initiator",
         connection="module_initiated",
-        remote_pub=bytes.fromhex(app.identity.public_key_hex),
+        remote_pub=_hex_pub(app.identity),
     )
     first = initiator.start()
     second = responder.read_handshake(first)

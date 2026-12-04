@@ -267,11 +267,14 @@ export function useTopology(): TopologyApi {
     function handleEvent(raw: string, lastEventId: string): void {
       const event = parseStreamEvent(raw, lastEventId);
       if (!event) return;
-      // 先入缓冲再应用：落地时按原序重放，顺序与真实到达一致。
-      if (inFlight !== null) inFlight.buffered.push(event);
 
       const outcome = applyStreamEvent(streamRef.current, event);
-      if (outcome.state !== streamRef.current) commit(outcome.state);
+      if (outcome.state !== streamRef.current) {
+        // 只缓冲「真的落地了」的事件：把被去重丢弃的旧帧也塞进缓冲，落地重放时
+        // 会拿它把快照刚取回的新状态盖回旧值。
+        if (inFlight !== null) inFlight.buffered.push(event);
+        commit(outcome.state);
+      }
       if (outcome.refreshId) scheduleRefresh(outcome.refreshId);
       // 环溢出的缺口只能靠整表重拉收口（P0-1）。
       if (outcome.needsSnapshot) void snapshot();

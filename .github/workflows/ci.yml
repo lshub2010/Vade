@@ -40,6 +40,15 @@ jobs:
           PYTHONPATH: core:protocol/core/python
         run: python -m pytest core/tests -q
 
+      # SDK 的 76 条测试以前不在任何 workflow 里，而 sdk/python/tests/
+      # test_manifest.py 是 C-03 manifest 契约唯一的自动化守门人（manifest 过
+      # 冻结 JSON Schema + 过 core 的 validate_manifest）。PYTHONPATH 比上面多
+      # 一段 sdk/python：SDK 测试 import 的是源码树里的 vade_sdk，不是安装包。
+      - name: pytest (SDK)
+        env:
+          PYTHONPATH: core:sdk/python:protocol/core/python
+        run: python -m pytest sdk/python/tests -q
+
       - name: Contract gates
         env:
           PYTHONPATH: core:protocol/core/python
@@ -101,6 +110,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
+          # 保持 22：dist 是这个 Node 版本产的，换大版本可能改变产物、把
+          # `dist matches source` 变成一条莫名其妙的红。22 跑 .ts 需要显式
+          # 开 type stripping（23.6+ 才默认），所以 test script 里带
+          # --experimental-strip-types。
           node-version: "22"
           cache: npm
           cache-dependency-path: admin-ui/package-lock.json
@@ -108,6 +121,12 @@ jobs:
       - name: Install
         working-directory: admin-ui
         run: npm ci
+
+      # 前端测试用 node --test 直接跑 .ts，不经过 tsc/vite。放在 Build 之前：
+      # 测试挂了就没必要再产 dist，也不该走到 dist 比对那一步去误报。
+      - name: Test
+        working-directory: admin-ui
+        run: npm test
 
       - name: Build
         working-directory: admin-ui
@@ -118,6 +137,61 @@ jobs:
           # 构建必须可复现：dist 与源码不同步（含未跟踪文件）就失败。
           git diff --exit-code -- admin-ui/dist
           test -z "$(git status --porcelain -- admin-ui/dist)"
+
+  # 模块仓契约：7 个模块仓跑全量测试，PYTHONPATH 指向**主仓当前源码的 SDK**
+  # 而不是 PyPI 上发布的 vade-sdk —— 主仓对 SDK / manifest 契约的改动，会在
+  # 这批真实模块上立刻显形（这是 76 条 SDK 测试之外的集成面）。
+  #
+  # 只跑 release tag，不跟各仓 main：主仓 CI 不该被外部仓的 HEAD 拖红。抓
+  # 「未发布的坏改动」是模块仓自己 CI 的责任。MODULE_REF 必须与 t3-e2e 的那个
+  # 同步 bump（模块协议与 core 同代），tag 不存在就直接失败，不静默退 main。
+  #
+  # 已知缺口（留给下一批）：模块仓自己的 CI 只装 pytest 不装 SDK，导致 689 条
+  # 里约 125 条（memory 的 evolve/embed 等，靠 pytest.importorskip("vade_sdk")
+  # 保护）长期 skip。这个 job 在主仓侧把它们跑起来了，但模块仓 CI 的 skip 仍在。
+  modules-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODULE_REF: v0.1.0-beta.3
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - repo: vade-module-echo
+          - repo: vade-module-fs
+          - repo: vade-module-shell
+          - repo: vade-module-web
+          - repo: vade-module-model
+          - repo: Vade-module-memory
+          - repo: Vade-module-mcp-bridge
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 不装 sdk/python（不起 hatchling 构建、也不拉 PyPI 的 vade-sdk），
+      # 直接用源码树 + PYTHONPATH：测的就是主仓这一刻的 SDK。
+      - name: Install test deps
+        # jsonschema：memory 仓 tests/test_contracts.py 的 test_c12 直接 `import jsonschema`，
+        # 未在 pyproject 里声明。缺它则该仓 1 条契约测试必红（干净 runner 实测）。
+        run: python -m pip install -U pip pytest pytest-asyncio jsonschema
+
+      - name: Check out ${{ matrix.module.repo }} at ${{ env.MODULE_REF }}
+        run: |
+          git clone --depth 1 --branch "$MODULE_REF" \
+            "https://github.com/lshub2010/${{ matrix.module.repo }}.git" .module-under-test
+
+      - name: pytest (module)
+        working-directory: .module-under-test
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+          # model 的 builtin 对等测试默认找 `../Vade/core`，CI 里没有这个布局；
+          # 指给它，别让「与 core 内置适配器对等」这条静默 skip 掉。
+          VADE_CORE_PATH: ${{ github.workspace }}/core
+        run: python -m pytest tests -q
 
   # Windows 平台专有回归。Linux 上永远绿不了也永远红不了的坑（`fcntl` 顶层
   # import、`os.open` 缺 `O_BINARY` 把 LF 写成 CRLF、`fdopen` 的换行翻译）

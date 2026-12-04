@@ -74,7 +74,17 @@ def new_audit_id(ts: float | None = None) -> str:
 
 
 class AuditWriter:
-    """Queue + background flusher. ``queue > max_queue`` degrades to sync writes."""
+    """Queue + background flusher.
+
+    Two threads, one invariant: **`record()` never does sqlite I/O on the
+    caller's thread**. The caller is usually the event loop, and a full queue
+    used to send the write inline — INSERT + ``commit`` (fsync) inside a
+    request handler, so an unauthenticated flood could freeze the whole admin
+    plane (review P1-A). A full queue now hands the row to the overflow
+    flusher; if *that* bounded queue is full too the row is dropped with a
+    counter and a WARN, because the backlog is already shedding load and a
+    visible number beats a stalled loop.
+    """
 
     def __init__(
         self,
@@ -82,6 +92,7 @@ class AuditWriter:
         *,
         batch_ms: int = 200,
         max_queue: int = 10_000,
+        overflow_max: int = 1_000,
         keep_days: int = 30,
         clock: Callable[[], float] = time.time,
         sync: bool = False,
@@ -93,12 +104,22 @@ class AuditWriter:
         self._clock = clock
         self._sync = sync
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max_queue)
+        #: Where `queue.Full` rows go. Bounded on purpose: this is a hand-off
+        #: buffer for the overflow flusher, not a second unbounded backlog.
+        self._overflow_max = overflow_max
+        self._overflow: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=overflow_max)
         self._db: sqlite3.Connection | None = None
         self._lock = threading.RLock()
         self._tables: set[str] = set()
         self._thread: threading.Thread | None = None
+        self._overflow_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._degraded = False
+        #: Rows that arrived while both queues were full. Monotonic; health
+        #: publishes it so "the audit dropped something" is never silent.
+        self.overflow_dropped = 0
+        #: Rows the overflow flusher persisted (the degraded path's throughput).
+        self.overflow_written = 0
         #: Batches that ended up **not written** after the retry (i.e. parked in
         #: the dead-letter file). Never silent: the flusher survives the error,
         #: logs it, and resets the handle so the next batch can succeed.
@@ -128,10 +149,9 @@ class AuditWriter:
             return audit_id
         if self._degraded:
             # Degraded means "the queue could not take it, so this write went
-            # synchronous". It must end when the backlog does: the old flag was
-            # never cleared, so one `queue.Full` pinned every later write onto
-            # the caller's thread — the event loop — until process restart
-            # (review P1-2).
+            # to the overflow flusher". It must end when the backlog does: the
+            # old flag was never cleared, so one `queue.Full` pinned every later
+            # write onto the caller's thread (review P1-2).
             if self._queue.qsize() <= self._max_queue // 2:
                 self._degraded = False
                 log.info(
@@ -140,24 +160,51 @@ class AuditWriter:
                     extra={"code": None, "msg": "audit_recovered"},
                 )
             else:
-                self._write_many([row])
+                self._hand_off(row)
                 return audit_id
         try:
             self._ensure_worker()
             self._queue.put_nowait(row)
         except queue.Full:
-            # Never drop an audit row: fall back to a synchronous commit and
-            # stay degraded until the queue drains (23 §T3).
+            # Never write here: the caller is the event loop, and `_write_many`
+            # is a sqlite INSERT plus a commit (fsync). Hand the row to the
+            # overflow thread and stay degraded until the queue drains (§T3).
             self._degraded = True
             log.warning(
-                "audit queue full (>%s); writing synchronously", self._max_queue,
+                "audit queue full (>%s); handing the row to the overflow flusher",
+                self._max_queue,
                 extra={"code": None, "msg": "audit_degraded"},
             )
-            self._write_many([row])
+            self._hand_off(row)
         return audit_id
+
+    def _hand_off(self, row: dict[str, Any]) -> None:
+        """Put a `queue.Full` row on the overflow queue — never write inline.
+
+        The overflow queue is bounded, so a sustained flood eventually fills
+        it; that row is then dropped with a counter and a WARN. "Never drop"
+        and "never block the event loop" cannot both hold once both queues are
+        full, and the admin plane answering is worth more than one audit row
+        whose loss is counted (review P1-A).
+        """
+        self._ensure_overflow_worker()
+        try:
+            self._overflow.put_nowait(row)
+        except queue.Full:
+            self.overflow_dropped += 1
+            # Rate-limited at the caller (`admin.rejected` has its own budget),
+            # but still bounded: one line per 1000 drops keeps a flood from
+            # turning the log itself into the disk-filling vector.
+            if self.overflow_dropped == 1 or self.overflow_dropped % 1000 == 0:
+                log.warning(
+                    "audit overflow queue full (>%s); dropped %s rows so far",
+                    self._overflow_max, self.overflow_dropped,
+                    extra={"code": None, "msg": "audit_overflow_dropped"},
+                )
 
     def flush(self) -> None:
         self._drain()
+        self._drain_overflow()
         self._commit()
 
     def close(self) -> None:
@@ -165,7 +212,13 @@ class AuditWriter:
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
+        overflow = self._overflow_thread
+        if overflow is not None and overflow.is_alive():
+            overflow.join(timeout=2.0)
         self._drain()
+        # The overflow thread exits on `_stop` with rows still queued; this is
+        # the last chance to keep them, exactly like `_drain` for the main one.
+        self._drain_overflow()
         with self._lock:
             self._commit_locked()
             db = self._db
@@ -177,6 +230,7 @@ class AuditWriter:
                 except sqlite3.Error:
                     pass
         self._thread = None
+        self._overflow_thread = None
 
     @property
     def degraded(self) -> bool:
@@ -272,6 +326,48 @@ class AuditWriter:
             thread = threading.Thread(target=self._run, name="vade-audit-writer", daemon=True)
             self._thread = thread
             thread.start()
+
+    def _ensure_overflow_worker(self) -> None:
+        """Start the degraded-path flusher (idempotent, own thread).
+
+        Separate from `_ensure_worker` so a stalled main flusher (a test double,
+        or a thread busy on a huge backlog) still cannot push I/O onto the
+        caller: the row is drained by a thread that is not the event loop.
+        """
+        thread = self._overflow_thread
+        if thread is not None and thread.is_alive():
+            return
+        with self._lock:
+            thread = self._overflow_thread
+            if thread is not None and thread.is_alive():
+                return
+            self._stop.clear()
+            thread = threading.Thread(
+                target=self._run_overflow, name="vade-audit-overflow", daemon=True
+            )
+            self._overflow_thread = thread
+            thread.start()
+
+    def _run_overflow(self) -> None:
+        while not self._stop.is_set():
+            try:
+                batch = self._collect(self._overflow)
+            except Exception as exc:  # noqa: BLE001 - same guard as `_run`
+                self.write_failures += 1
+                log.error(
+                    "audit overflow flusher error (total=%s): %s",
+                    self.write_failures, exc,
+                    extra={"code": None, "msg": "audit_write_failed"},
+                )
+                self._reset_db()
+                self._stop.wait(self._batch_ms / 1000.0)
+                continue
+            if not batch:
+                continue
+            before = self.dead_letters
+            self._write_batch(batch, source="overflow")
+            if self.dead_letters == before:
+                self.overflow_written += len(batch)
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -378,16 +474,30 @@ class AuditWriter:
         )
         return written
 
-    def _collect(self) -> list[dict[str, Any]]:
+    def _collect(self, source_queue: "queue.Queue[dict[str, Any]] | None" = None) -> list[dict[str, Any]]:
+        queue_obj = self._queue if source_queue is None else source_queue
         batch: list[dict[str, Any]] = []
         deadline = time.monotonic() + max(self._batch_ms / 1000.0, 0.05)
         while len(batch) < 500:
             timeout = max(0.0, deadline - time.monotonic())
             try:
-                batch.append(self._queue.get(timeout=timeout if not batch else 0.0))
+                batch.append(queue_obj.get(timeout=timeout if not batch else 0.0))
             except queue.Empty:
                 break
         return batch
+
+    def _drain_overflow(self) -> None:
+        """Persist everything the overflow queue still holds (flush/close only).
+
+        Explicit sync points may write on the caller's thread — that is what
+        `flush()` promises. `record()` never does.
+        """
+        while True:
+            try:
+                row = self._overflow.get_nowait()
+            except queue.Empty:
+                return
+            self._write_batch([row], source="overflow-drain")
 
     def _drain(self) -> None:
         while True:

@@ -91,6 +91,20 @@ PREAUTH_PREFIXES = ("/admin/setup", "/admin/bind")
 #: while streaming it.
 MAX_BODY_BYTES = 1024 * 1024
 
+#: POSIX has no `O_BINARY`; OR-ing 0 is a no-op there, and on Windows it stops
+#: the CRT from translating `\n` in the atomic-write path (same precedent as
+#: `devices.py` / `setup_token.py`).
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+#: Unauthenticated `admin.rejected` rows one peer IP may persist per window.
+#: `guard()`/`preauth_gate()` audit *before* authentication, so without a budget
+#: anyone who can reach the port writes an unbounded number of rows — and, once
+#: the audit queue filled, a synchronous sqlite commit per request on the event
+#: loop (review P1-A). 5/minute keeps a real operator's mistakes visible while
+#: making a flood cost a counter increment instead of a disk write.
+REJECTED_AUDIT_LIMIT = 5
+REJECTED_AUDIT_WINDOW_S = 60.0
+
 
 def readonly_exempt(path: str) -> bool:
     """True iff a browser session may issue a non-GET request to `path`."""
@@ -291,6 +305,17 @@ class AdminContext:
     _invites: dict[str, str] = field(default_factory=dict)
     _config_overrides: dict[str, Any] = field(default_factory=dict)
     _layout: dict[str, Any] = field(default_factory=lambda: {"rev": 0, "nodes": []})
+    #: Per-IP window for unauthenticated `admin.rejected` rows (see
+    #: `write_rejected`). Process-local: the budget is about load shedding, not
+    #: about a durable per-attacker ledger.
+    _rejected_window: dict[str, list[float]] = field(default_factory=dict)
+    _rejected_lock: Any = field(default_factory=lambda: __import__("threading").Lock())
+    #: Rows dropped because the per-IP budget was spent / the audit writer's
+    #: queues were full. Published on `/admin/api/health` so the loss is a
+    #: number an operator can see (review P1-A).
+    rejected_suppressed: int = 0
+    #: Rows that did make it into the audit store through `write_rejected`.
+    rejected_persisted: int = 0
     #: The registry listener that turns health flips into `node.upsert`; kept so
     #: the attachment is idempotent when `create_admin_app` runs twice in tests.
     _registry_listener: Any = None
@@ -375,6 +400,7 @@ class AdminContext:
         # persisted refresh rows (review P2-20).
         self.sessions.set_password_version_source(self.setup.password_version)
         self._load_overrides()
+        self._load_layout()
         self.bind_ports()
 
     # --------------------------------------------------------------- overrides
@@ -429,6 +455,110 @@ class AdminContext:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._config_overrides, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
+
+    # ------------------------------------------------------------------- layout
+    @property
+    def layout_path(self) -> Path | None:
+        """`<data_dir>/admin/layout.json`, or None for a context with no data dir.
+
+        Same directory and same atomic-replace discipline as `devices.json` /
+        `sessions.json`. A context without a data dir keeps the layout in
+        memory only — which is what every hand-built test context used to do.
+        """
+        data_dir = getattr(self.config, "data_dir", None)
+        if data_dir is None:
+            return None
+        return Path(data_dir) / "admin" / "layout.json"
+
+    def _load_layout(self) -> None:
+        """Read `admin/layout.json`; absent or broken means an empty layout.
+
+        The layout (node x/y plus the L1 `label` alias) lived only in process
+        memory: every restart dropped it and reset `rev` to 0 while the UI still
+        showed 「布局已保存 · rev N」 (review P1-C). Bad JSON must not stop the
+        core — an empty canvas is annoying, an admin plane that will not boot is
+        not — but it is logged rather than silently discarded.
+        """
+        path = self.layout_path
+        if path is None:
+            return
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            log.warning(
+                "could not read %s (%s); starting with an empty layout", path, exc,
+                extra={"code": None, "msg": "admin_layout_unreadable"},
+            )
+            return
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            log.warning(
+                "%s is not valid JSON (%s); starting with an empty layout", path, exc,
+                extra={"code": None, "msg": "admin_layout_corrupt"},
+            )
+            return
+        nodes = data.get("nodes") if isinstance(data, dict) else None
+        if not isinstance(nodes, list):
+            log.warning(
+                "%s has no `nodes` list; starting with an empty layout", path,
+                extra={"code": None, "msg": "admin_layout_corrupt"},
+            )
+            return
+        try:
+            rev = int(data.get("rev", 0))
+        except (TypeError, ValueError):
+            rev = 0
+        self._layout = {
+            "rev": max(rev, 0),
+            "nodes": [node for node in nodes if isinstance(node, dict)],
+        }
+
+    def set_layout(self, layout: dict[str, Any]) -> dict[str, Any]:
+        """Replace the layout and persist it *before* the response is built.
+
+        `rev` is part of the document, so it keeps climbing across restarts —
+        a client that saw rev 7 before the restart must not be handed 7 again
+        for a different canvas.
+        """
+        self._layout = layout
+        self._persist_layout()
+        return layout
+
+    def _persist_layout(self) -> bool:
+        """Atomic write of `layout.json` (0600). False = memory-only.
+
+        tmp + `os.replace` so a crash mid-write cannot leave a half file that
+        the next start rejects; `os.open(..., 0o600)` + `O_BINARY` is the same
+        shape `devices.py` uses, so a POSIX umask and a Windows CRT line-ending
+        translation both stay out of the way.
+        """
+        path = self.layout_path
+        if path is None:
+            return False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(self._layout, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except OSError as exc:
+            # A read-only data dir must not 500 a layout patch: the in-memory
+            # layout still serves the session, and the log says why the
+            # 「已保存」 claim does not survive a restart.
+            log.error(
+                "could not persist the admin layout to %s: %s", path, exc,
+                extra={"code": None, "msg": "admin_layout_persist_failed"},
+            )
+            return False
+        return True
 
     # ------------------------------------------------------- live config values
     def live_value(self, key: str, default: Any = None) -> Any:
@@ -511,6 +641,59 @@ class AdminContext:
                 extra={"code": None, "msg": "audit_unavailable"},
             )
             return None
+
+    def write_rejected(self, request: Request, *, reason: str, code: str = "ORIGIN_MISMATCH",
+                       **event: Any) -> str | None:
+        """Audit an unauthenticated rejection, at most `REJECTED_AUDIT_LIMIT`/IP/min.
+
+        Every gate below runs *before* authentication, so this is the one audit
+        kind an anonymous caller can trigger. Unbounded, it was a free disk
+        filler and — once the writer's queue filled — a synchronous sqlite
+        commit on the event loop for every forged request (review P1-A). The
+        peer IP comes from `_client(request)` (the socket, never a header), so
+        the budget cannot be dodged with a forged `X-Forwarded-For`.
+
+        A suppressed rejection still *happened*; the endpoint still answers 403.
+        What changes is that it costs a counter, not a disk write.
+        """
+        ip = _client(request) or "unknown"
+        now = time.monotonic()
+        suppressed = False
+        with self._rejected_lock:
+            window = [
+                stamp for stamp in self._rejected_window.get(ip, ())
+                if now - stamp < REJECTED_AUDIT_WINDOW_S
+            ]
+            if len(window) >= REJECTED_AUDIT_LIMIT:
+                suppressed = True
+                if len(window) == REJECTED_AUDIT_LIMIT:
+                    # One WARN per IP per window: enough to notice, bounded
+                    # enough that the log is not the new flood target.
+                    log.warning(
+                        "suppressing admin.rejected audits for %s (>%s in %.0fs)",
+                        ip, REJECTED_AUDIT_LIMIT, REJECTED_AUDIT_WINDOW_S,
+                        extra={"code": None, "msg": "admin_rejected_suppressed"},
+                    )
+            else:
+                window.append(now)
+            self._rejected_window[ip] = window
+            if len(self._rejected_window) > 512:
+                # A flood from many peers must not turn the budget table into
+                # the memory leak; expired windows carry no information.
+                self._rejected_window = {
+                    key: stamps for key, stamps in self._rejected_window.items()
+                    if stamps and now - stamps[-1] < REJECTED_AUDIT_WINDOW_S
+                }
+        if suppressed:
+            self.rejected_suppressed += 1
+            return None
+        self.rejected_persisted += 1
+        extra = {"reason": reason, **event}
+        return self.write_audit(
+            kind="admin.rejected", status="denied", code=code,
+            actor=extra.pop("actor", None), method=extra.pop("method", None),
+            extra=extra,
+        )
 
     def _count_usage_tokens(self, day: str) -> int:
         """EVOLVE tokens spent on `day`; one aggregate SELECT over one table.
@@ -671,6 +854,13 @@ def _audit_health(ctx: "AdminContext") -> dict[str, Any]:
         "write_retries": int(getattr(writer, "write_retries", 0) or 0),
         "dead_letters": int(getattr(writer, "dead_letters", 0) or 0),
         "total_failures": request_failures + writer_failures,
+        # The degraded path's own numbers: `overflow_dropped` is a row the
+        # queue could not hold even after the hand-off — it is gone, counted,
+        # and must be visible next to the rest (review P1-A).
+        "overflow_dropped": int(getattr(writer, "overflow_dropped", 0) or 0),
+        "overflow_written": int(getattr(writer, "overflow_written", 0) or 0),
+        "rejected_suppressed": int(ctx.rejected_suppressed),
+        "rejected_persisted": int(ctx.rejected_persisted),
         "deadletter_path": str(deadletter) if deadletter is not None else None,
     }
 
@@ -697,16 +887,28 @@ class RateLimiter:
         return time.time() < self.ctx._locked_until
 
     def password_failure(self, ip: str | None) -> None:
+        """Count a wrong password; lock after 20 in 5 minutes.
+
+        The audit write happens *outside* `_rate_lock`. It used to sit inside,
+        and the degraded audit path is a synchronous sqlite commit — so one
+        burst of failures held the lock every `check_ip()` needs, and every
+        login / bind / step-up stalled behind a disk write (review P1-B).
+        `_global_failures` is appended under the lock; only the decision leaves
+        it.
+        """
+        locked_now = False
         with self.ctx._rate_lock:
             now = time.time()
             self.ctx._global_failures = [t for t in self.ctx._global_failures if now - t < 300]
             self.ctx._global_failures.append(now)
             if len(self.ctx._global_failures) >= 20:
                 self.ctx._locked_until = now + 900
-                self.ctx.write_audit(
-                    kind="admin_lockout", status="locked", code="ADMIN_LOCKED",
-                    actor=None, extra={"reason": "20 failures in 5 minutes"},
-                )
+                locked_now = True
+        if locked_now:
+            self.ctx.write_audit(
+                kind="admin_lockout", status="locked", code="ADMIN_LOCKED",
+                actor=None, extra={"reason": "20 failures in 5 minutes"},
+            )
 
     def check_ip(self, ip: str | None) -> None:
         if self.locked():
@@ -730,19 +932,18 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         ctx.sessions.sweep_if_due()
         host = request.headers.get("host")
         if host not in ctx.config.allowed_hosts:
-            ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                            extra={"reason": "host not allowed", "host": host, "path": request.url.path})
+            ctx.write_rejected(request, reason="host not allowed", host=host,
+                               path=request.url.path)
             raise VadeError("ORIGIN_MISMATCH", "Host is not the configured admin host")
         origin = request.headers.get("origin")
         if origin and not origin_allowed(origin, ctx.config.admin_host):
-            ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                            extra={"reason": "origin mismatch", "origin": origin, "path": request.url.path})
+            ctx.write_rejected(request, reason="origin mismatch", origin=origin,
+                               path=request.url.path)
             raise VadeError("ORIGIN_MISMATCH", "Origin does not match the admin plane")
         fetch_site = request.headers.get("sec-fetch-site")
         if not origin:
             if fetch_site and fetch_site not in {"same-origin", "none"}:
-                ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                                extra={"reason": "cross-site fetch", "path": request.url.path})
+                ctx.write_rejected(request, reason="cross-site fetch", path=request.url.path)
                 raise VadeError("ORIGIN_MISMATCH", "cross-site requests are refused")
             if not fetch_site and not request.headers.get("authorization"):
                 # No Origin, no Sec-Fetch-Site and no bearer: a cookie-driven
@@ -803,19 +1004,18 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         """
         host = request.headers.get("host")
         if host not in ctx.config.allowed_hosts:
-            ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                            extra={"reason": "host not allowed", "host": host, "path": request.url.path})
+            ctx.write_rejected(request, reason="host not allowed", host=host,
+                               path=request.url.path)
             raise VadeError("ORIGIN_MISMATCH", "Host is not the configured admin host")
         origin = request.headers.get("origin")
         if origin and not origin_allowed(origin, ctx.config.admin_host):
-            ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                            extra={"reason": "origin mismatch", "origin": origin, "path": request.url.path})
+            ctx.write_rejected(request, reason="origin mismatch", origin=origin,
+                               path=request.url.path)
             raise VadeError("ORIGIN_MISMATCH", "Origin does not match the admin plane")
         fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if fetch_site and fetch_site not in {"same-origin", "none"}:
-            ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                            extra={"reason": "cross-site fetch", "path": request.url.path,
-                                   "sec_fetch_site": fetch_site})
+            ctx.write_rejected(request, reason="cross-site fetch", path=request.url.path,
+                               sec_fetch_site=fetch_site)
             raise VadeError("ORIGIN_MISMATCH", "cross-site requests are refused")
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -825,13 +1025,11 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             # nothing to smuggle; a body must be JSON, which a `no-cors`
             # cross-site fetch cannot declare without a preflight.
             if content_type != "application/json" and has_body:
-                ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                                extra={"reason": "content-type", "path": request.url.path,
-                                       "content_type": content_type})
+                ctx.write_rejected(request, reason="content-type", path=request.url.path,
+                                   content_type=content_type)
                 raise VadeError("ORIGIN_MISMATCH", "Content-Type must be application/json")
         if require_origin and not origin and not _loopback(request):
-            ctx.write_audit(kind="admin.rejected", status="denied", code="ORIGIN_MISMATCH",
-                            extra={"reason": "missing origin", "path": request.url.path})
+            ctx.write_rejected(request, reason="missing origin", path=request.url.path)
             raise VadeError("ORIGIN_MISMATCH", "Origin header is required for setup")
 
     async def step_up(request: Request, password: str, session: Any, *, action: str) -> None:
@@ -1341,11 +1539,11 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
                              if isinstance(n, dict) and n.get("id") == record.node_id), None)
             entry = dict(existing) if existing else {"id": record.node_id}
             entry["label"] = changes["label"]
-            ctx._layout = {
+            ctx.set_layout({
                 "rev": int(ctx._layout.get("rev", 0)) + 1,
                 "nodes": [n for n in ctx._layout.get("nodes", [])
                           if isinstance(n, dict) and n.get("id") != record.node_id] + [entry],
-            }
+            })
         event = ctx.write_audit(
             kind="node.updated", status="ok", code=None, actor=actor_of(session),
             module_id=record.module_id, instance_id=record.instance_id,
@@ -1598,7 +1796,7 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
                 "label": (str(node["label"])[:64] if node.get("label") else None),
                 "group_id": node.get("group_id"),
             })
-        ctx._layout = {"rev": int(ctx._layout.get("rev", 0)) + 1, "nodes": clean}
+        ctx.set_layout({"rev": int(ctx._layout.get("rev", 0)) + 1, "nodes": clean})
         # L1 layout changes (including labels) are deliberately NOT audited:
         # aliasing a node would otherwise flood the audit table (31 §T4).
         return JSONResponse(ctx._layout)
@@ -1613,7 +1811,7 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             nodes.append({"id": view["id"], "x": round(600 + 260 * __import__("math").cos(angle), 2),
                           "y": round(360 + 260 * __import__("math").sin(angle), 2),
                           "label": view["label"], "group_id": None})
-        ctx._layout = {"rev": int(ctx._layout.get("rev", 0)) + 1, "nodes": nodes}
+        ctx.set_layout({"rev": int(ctx._layout.get("rev", 0)) + 1, "nodes": nodes})
         return JSONResponse(ctx._layout)
 
     # ------------------------------------------------------------------ health

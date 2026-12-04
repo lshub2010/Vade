@@ -25,9 +25,8 @@ import { ApiError, api, describeError } from '../../app/api';
 import type { NodeListResponse, NodeView } from '../../app/types';
 import {
   applySnapshot,
-  applyStreamEvent,
   emptyStreamState,
-  parseStreamEvent,
+  ingestStreamEvent,
   whitelistNode,
   type EdgeOverlay,
   type ParsedEvent,
@@ -265,11 +264,15 @@ export function useTopology(): TopologyApi {
     }
 
     function handleEvent(raw: string, lastEventId: string): void {
-      const event = parseStreamEvent(raw, lastEventId);
-      if (!event) return;
+      // 解析、归并、「是否落地」都在纯模块里（`ingestStreamEvent`）。这里只剩副作用。
+      //
+      // 不要在接线层再比一次 seq：resync 帧故意不带 `id:` 行，浏览器沿用的
+      // lastEventId 与已应用水位相等，前置去重会把它静默丢掉（P0-1）。
+      const ingested = ingestStreamEvent(streamRef.current, raw, lastEventId);
+      if (!ingested) return;
+      const { event, outcome, landed } = ingested;
 
-      const outcome = applyStreamEvent(streamRef.current, event);
-      if (outcome.state !== streamRef.current) {
+      if (landed) {
         // 只缓冲「真的落地了」的事件：把被去重丢弃的旧帧也塞进缓冲，落地重放时
         // 会拿它把快照刚取回的新状态盖回旧值。
         if (inFlight !== null) inFlight.buffered.push(event);

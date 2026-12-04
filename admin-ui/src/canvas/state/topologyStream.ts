@@ -244,6 +244,38 @@ export function applyStreamEvent(state: StreamState, event: ParsedEvent): ApplyR
 }
 
 /**
+ * 一条原始 SSE 帧 → 解析 + 归并 + 「是否真的落地」判定。
+ *
+ * 存在的理由只有一个：让接线层（`useTopology.handleEvent`）无判断可做。
+ * 之前 `handleEvent` 自己先比一次 seq 再调 `applyStreamEvent`，会把 P0-1 重新引回来
+ * ——resync 帧没有 `id:` 行，`lastEventId` 沿用上一条，seq 与 `appliedSeq` 相等，
+ * 前置去重静默丢帧，环溢出的空洞永久固化。归并顺序（resync 先于去重）必须只有
+ * 一处实现，所以「解析 + 归并」也一起收进来，接线层只剩下发副作用。
+ *
+ * `landed` 是「这条帧改了状态」：`applyStreamEvent` 对丢弃的帧原样返回同一个 state
+ * 引用。调用方据此决定 commit 与否——resync 必须 landed，否则水位永远不会归 0。
+ */
+export interface IngestResult {
+  /** 解析出来的事件（调用方要拿它进快照在途缓冲，重放用）。 */
+  event: ParsedEvent;
+  outcome: ApplyResult;
+  /** 状态引用变了 = 这条帧真的落地了；false = 被去重丢弃或空操作。 */
+  landed: boolean;
+}
+
+export function ingestStreamEvent(
+  current: StreamState,
+  raw: string,
+  lastEventId: string,
+): IngestResult | null {
+  const event = parseStreamEvent(raw, lastEventId);
+  if (!event) return null;
+  const outcome = applyStreamEvent(current, event);
+  // 引用比较：丢弃路径返回的是入参 state 本身，所以这一个判断就够。
+  return { event, outcome, landed: outcome.state !== current };
+}
+
+/**
  * 快照落地。`buffered` 是快照在途期间已经应用过的增量事件。
  *
  * P1-E：快照请求与增量是同一条连接上的两条路，快照返回的是「发出请求那一刻」的

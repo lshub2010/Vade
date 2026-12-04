@@ -169,6 +169,16 @@ function bumped(
 export function applyStreamEvent(state: StreamState, event: ParsedEvent): ApplyResult {
   const unchanged: ApplyResult = { state, needsSnapshot: false, refreshId: null };
 
+  // P0-1：resync 必须先于 seq 去重判定。`stream.py` 对 resync 帧故意不发 `id:` 行，
+  // 浏览器于是沿用上一条帧的 lastEventId → 这条帧的 seq 与 appliedSeq 相等。
+  // 若先做去重，它会当成「重连重放」被丢弃，环溢出留下的空洞就永久固化：
+  // node.remove 丢了 = 幽灵节点，而且不会有任何报错。
+  if (event.type === 'resync') {
+    // 环溢出：服务端不重放历史，只说明「你的 cursor 已经追不上了」。
+    // 丢掉水位并整表重拉，否则 node.remove 会永久丢失（幽灵节点）。
+    return { state: { ...state, appliedSeq: 0 }, needsSnapshot: true, refreshId: null };
+  }
+
   let base = state;
   if (event.seq !== null) {
     if (event.seq <= base.appliedSeq) return unchanged; // 重连重放：丢弃
@@ -178,12 +188,6 @@ export function applyStreamEvent(state: StreamState, event: ParsedEvent): ApplyR
   const data = event.data;
   const rawId = asString(data.id) ?? asString(data.node_id);
   const id = rawId ? rawId.replace(/^edge[:/]/, '') : '';
-
-  if (event.type === 'resync') {
-    // 环溢出：服务端不重放历史，只说明「你的 cursor 已经追不上了」。
-    // 丢掉水位并整表重拉，否则 node.remove 会永久丢失（幽灵节点）。
-    return { state: { ...base, appliedSeq: 0 }, needsSnapshot: true, refreshId: null };
-  }
 
   if (event.type === 'node.remove') {
     if (!id) return { state: base, needsSnapshot: false, refreshId: null };
@@ -251,9 +255,20 @@ export function applyStreamEvent(state: StreamState, event: ParsedEvent): ApplyR
 export function applySnapshot(
   state: StreamState,
   snapshotById: Record<string, NodeView>,
-  _buffered: readonly ParsedEvent[],
+  buffered: readonly ParsedEvent[] = [],
 ): StreamState {
+  let next: StreamState = {
+    byId: { ...snapshotById },
+    edgeStates: {},
+    appliedSeq: 0,
+    revision: state.revision + 1,
+  };
+  for (const event of buffered) {
+    // resync 只是「你必须重拉」这句话本身，重放没有意义（它的 seq 还是被继承来的）。
+    if (event.type === 'resync') continue;
+    next = applyStreamEvent(next, event).state;
+  }
   // 水位回 0：这份快照是服务端当前全量，之后的帧（含服务端重启后重新计数的 seq）
   // 一律照收。去重只服务于「同一条连接上的重复投递」。
-  return { byId: { ...snapshotById }, edgeStates: {}, appliedSeq: 0, revision: state.revision + 1 };
+  return { ...next, appliedSeq: 0 };
 }

@@ -175,7 +175,9 @@ jobs:
       # 不装 sdk/python（不起 hatchling 构建、也不拉 PyPI 的 vade-sdk），
       # 直接用源码树 + PYTHONPATH：测的就是主仓这一刻的 SDK。
       - name: Install test deps
-        run: python -m pip install -U pip pytest pytest-asyncio
+        # jsonschema：memory 仓 tests/test_contracts.py 的 test_c12 直接 `import jsonschema`，
+        # 未在 pyproject 里声明。缺它则该仓 1 条契约测试必红（干净 runner 实测）。
+        run: python -m pip install -U pip pytest pytest-asyncio jsonschema
 
       - name: Check out ${{ matrix.module.repo }} at ${{ env.MODULE_REF }}
         run: |

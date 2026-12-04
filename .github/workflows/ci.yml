@@ -11,6 +11,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 模块仓的发布 tag，全 workflow 唯一定义点。
+# 之前 t3-e2e 与 modules-contract 各写一份字面量，靠人记「同步 bump」——漏一处就
+# 是「一半 job 测旧 tag、一半测新 tag」的静默错位。提到这里后两处自动同源。
+# 发版时随 7 个模块仓的 tag 一起改这一行；tag 不存在 job 就直接失败，不静默退 main。
+env:
+  MODULE_REF: v0.1.0-beta.3
+
 jobs:
   core:
     runs-on: ubuntu-latest
@@ -41,8 +48,11 @@ jobs:
         run: python -m pytest core/tests -q
 
       # SDK 的 76 条测试以前不在任何 workflow 里，而 sdk/python/tests/
-      # test_manifest.py 是 C-03 manifest 契约唯一的自动化守门人（manifest 过
-      # 冻结 JSON Schema + 过 core 的 validate_manifest）。PYTHONPATH 比上面多
+      # test_manifest.py 是 C-03 manifest 契约 SDK 侧唯一的自动化守门人（manifest
+      # 过冻结 JSON Schema + 过 core 的 validate_manifest）。注意是「SDK 侧」：
+      # tools/check_contracts.py 也校验 schema 文件自身的结构，只是不拿实例去
+      # validate，所以别把这里读成整个 C-03 只有这一道门。
+      # PYTHONPATH 比上面多
       # 一段 sdk/python：SDK 测试 import 的是源码树里的 vade_sdk，不是安装包。
       #
       # 其中 4 条契约测试用 pytest.importorskip 保护（2 条 jsonschema 第三方
@@ -102,13 +112,12 @@ jobs:
   # tool_calls → core 逐个执行 → 结果回传 → 回合完成」。以前只能手动跑，
   # sdk/python/tests/t3_model_tools_e2e.py 文件名不以 test_ 开头，pytest 不收。
   #
-  # MODULE_REF 固定到发布 tag：模块协议必须与 core 同代。发版时随 7 个模块仓
-  # 的 tag 一起 bump；tag 不存在就失败（顺序错了要立刻知道，不要静默退 main）。
+  # MODULE_REF 是 workflow 级 env（见文件顶部），固定到发布 tag：模块协议必须与
+  # core 同代。这里不再单独声明，bump 只改顶部那一行；tag 不存在就失败（顺序错了
+  # 要立刻知道，不要静默退 main）。
   t3-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      MODULE_REF: v0.1.0-beta.3
     steps:
       - uses: actions/checkout@v4
 
@@ -184,8 +193,8 @@ jobs:
   # 这批真实模块上立刻显形（这是 76 条 SDK 测试之外的集成面）。
   #
   # 只跑 release tag，不跟各仓 main：主仓 CI 不该被外部仓的 HEAD 拖红。抓
-  # 「未发布的坏改动」是模块仓自己 CI 的责任。MODULE_REF 必须与 t3-e2e 的那个
-  # 同步 bump（模块协议与 core 同代），tag 不存在就直接失败，不静默退 main。
+  # 「未发布的坏改动」是模块仓自己 CI 的责任。MODULE_REF 取 workflow 级 env
+  # （顶部唯一定义点，与 t3-e2e 同一个值），tag 不存在就直接失败，不静默退 main。
   #
   # 已知缺口（留给下一批）：模块仓自己的 CI 只装 pytest 不装 SDK，导致 689 条
   # 里约 125 条（memory 的 evolve/embed 等，靠 pytest.importorskip("vade_sdk")
@@ -193,8 +202,6 @@ jobs:
   modules-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      MODULE_REF: v0.1.0-beta.3
     strategy:
       fail-fast: false
       matrix:
@@ -218,7 +225,14 @@ jobs:
       - name: Install test deps
         # jsonschema：memory 仓 tests/test_contracts.py 的 test_c12 直接 `import jsonschema`，
         # 未在 pyproject 里声明。缺它则该仓 1 条契约测试必红（干净 runner 实测）。
-        run: python -m pip install -U pip pytest pytest-asyncio jsonschema
+        #
+        # 版本钉死，与 requirements-dev.txt 同步（改那边记得改这边）：模块仓测试
+        # 不该被上游新版本拖红。此前这里是 `-U pip pytest pytest-asyncio jsonschema`
+        # 不带版本，pytest 10 一发布这 7 个 matrix job 会同时红，而红的原因不在主仓
+        # 代码里；同一批测试在两个 job 里跑不同 pytest 版本也是行为分歧的来源。
+        # 不用 `-r requirements-dev.txt`：它会 `-r requirements.txt` 把 uvicorn /
+        # starlette 等运行时依赖带进来，这个 job 只测模块仓，不该跟主仓运行时依赖耦合。
+        run: python -m pip install -U pip pytest==9.2.0 pytest-asyncio==1.4.1.post1 jsonschema==4.26.0
 
       - name: Check out ${{ matrix.module.repo }} at ${{ env.MODULE_REF }}
         run: |

@@ -170,3 +170,95 @@ b90808c fix(admin-ui): resync 判定提到 seq 去重之前，并补前端测试
 4. **`revision` 是新增的内部字段**，不进 `TopologyApi`，外部不可见；快照落地会 +1，语义是
    「落地次数」而非「seq 水位」。
 5. 未跑 Gradle / cargo / pytest（不在本批范围）。
+
+---
+
+## 返工：接线级覆盖
+
+### 问题
+
+上一轮的 6 条用例只打纯函数 `applyStreamEvent`。审查实测：把 `handleEvent` 恢复成
+「先自己比一次 seq，再调归并」的旧写法，6 条**全绿**——P0-1 可以完整复原而测试毫无反应。
+缺的不是逻辑覆盖，是**接线覆盖**：归并顺序错了，和归并之前又被人插了一刀去重，是两种缺陷。
+
+### 改法
+
+| 文件 | 改动 |
+|---|---|
+| `admin-ui/src/canvas/state/topologyStream.ts` | **新增** `ingestStreamEvent(current, raw, lastEventId)`：解析 → 归并 → 返回 `{ event, outcome, landed }`（解析失败返回 `null`）。`landed` 由 `outcome.state !== current` 引用比较得出 |
+| `admin-ui/src/canvas/state/useTopology.ts` | `handleEvent` 只剩副作用：`landed` 决定是否 `buffered.push` + `commit`；`refreshId` → `scheduleRefresh`；`needsSnapshot` → `snapshot()`。**函数体内不再出现任何 seq 比较**，也不再 import `parseStreamEvent`/`applyStreamEvent` |
+| `admin-ui/test/topology-wiring.test.ts` | **新增** 4 条：3 条打 `ingestStreamEvent`（喂真实 SSE 帧文本，含「没有 `id:` 行时沿用上一条 lastEventId」的浏览器语义）+ 1 条扫 `useTopology.ts` 源码 |
+
+`handleEvent` 现在全文：
+
+```ts
+const ingested = ingestStreamEvent(streamRef.current, raw, lastEventId);
+if (!ingested) return;
+const { event, outcome, landed } = ingested;
+if (landed) {
+  if (inFlight !== null) inFlight.buffered.push(event);
+  commit(outcome.state);
+}
+if (outcome.refreshId) scheduleRefresh(outcome.refreshId);
+if (outcome.needsSnapshot) void snapshot();
+```
+
+### 校验
+
+```
+cd admin-ui && npm run typecheck     # 通过
+cd admin-ui && node --test test/     # tests 10 / pass 10 / fail 0（原 6 + 新 4）
+npm run build                        # 通过（vite 1.37s），dist 已重建并提交
+```
+
+### 三条变异（真实输出，跑完逐字节还原，`sha256sum -c` 全 OK）
+
+**变异 A：`applyStreamEvent` 里把 resync 判定挪到 seq 去重之后** → 3 红
+
+```
+✖ P0-1 resync 无 id 行、lastEventId 沿用上一条 seq 时，仍必须触发整表重拉
+✖ resync 之后紧接的 node.remove 不会被去重误丢
+✖ 接线 P0-1：resync 帧沿用上一条 lastEventId 时，必须 landed 且水位归 0、要求重拉
+ℹ tests 10  ℹ pass 7  ℹ fail 3
+  AssertionError: resync 不能被 seq 去重吃掉，必须置 needsSnapshot
+  false !== true                  (topology-stream.test.ts:51)
+  AssertionError: 9 !== 0         (topology-stream.test.ts:73)
+  AssertionError: resync 必须 landed，否则接线层不 commit，空洞固化
+  false !== true                  (topology-wiring.test.ts:94)
+```
+
+**变异 B：`handleEvent` 里加回前置 seq 去重** → 1 红（**只有源码守卫能抓**）
+
+```
+✖ 源码守卫：handleEvent 内不得出现任何 seq 比较（否则归并顺序可被接线层推翻）
+ℹ tests 10  ℹ pass 9  ℹ fail 1
+  AssertionError: handleEvent 里出现了 seq 比较：归并顺序必须只由 applyStreamEvent 决定
+  actual:   'const peek = parseStreamEvent(raw, lastEventId); ... if (peek.seq <= streamRef.current.appliedSeq) return; ...'
+  expected: /\.seq\s*(<=|<|>=|>|===|==|!==|!=)/
+```
+
+这条变异**功能测试抓不到**，因为 `handleEvent` 是 `useEffect` 内的闭包，直接调用它需要
+`EventSource`/`fetch`/`window`（那层要 jsdom，违反本批「零依赖」前提）。所以守卫扫源码：
+截取 `function handleEvent` 到下一个 `function ` 之间，去掉注释后断言不含
+`event.seq`、`.seq <=`、`appliedSeq`，并正向断言它确实调了 `ingestStreamEvent(` 且用 `landed` 决定 commit。
+「有人在接线层把去重加回来」这个真实发生过的回归，从此必然变红。
+
+**变异 C：`ingestStreamEvent` 把 `landed` 恒返 `false`** → 3 红
+
+```
+✖ 接线 P0-1：resync 帧沿用上一条 lastEventId 时，必须 landed 且水位归 0、要求重拉
+✖ 接线 P0-1：resync 的 seq 大于水位时同样必须落地（不是「只有撞车才特殊」）
+✖ 接线：普通帧的 seq 去重仍生效——重复/更旧的帧 landed 为 false
+ℹ tests 10  ℹ pass 7  ℹ fail 3
+  AssertionError: 水位推进 = 落地            false !== true   (topology-wiring.test.ts:85)
+  AssertionError: false !== true                               (topology-wiring.test.ts:109)
+  AssertionError: false !== true                               (topology-wiring.test.ts:121)
+```
+
+还原复核：`sha256sum -c` → `topologyStream.ts: OK`、`useTopology.ts: OK`；
+`git status --short` 为空（`node_modules` 软链构建后已删）。
+
+### 仍然没覆盖的
+
+`EventSource` 重连/退避/轮询降级、`inFlight` 缓冲的真实时序、并发快照的 `snapshotTicket`
+仍属 hook 层，要覆盖得引 jsdom 或假 EventSource。本批只把「归并 + 接线判定」这一步钉死。

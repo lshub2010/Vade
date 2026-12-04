@@ -1,0 +1,172 @@
+# b1-adminui-resync 批次结果
+
+基线 `dev_gingshan@b029760`，分支 `tmp/b1-adminui-resync`。范围：只动 `admin-ui/`。
+
+## 缺陷与修法
+
+### P0-1 resync 帧被 seq 去重吃掉（死代码）
+
+`stream.py:format()` 对 resync 帧**故意不发** `id:` 行（`core/vade/admin/stream.py:92,110`），
+浏览器的 `MessageEvent.lastEventId` 于是沿用上一条帧的值。`parseStreamEvent` 的 `seq` 正是从
+`lastEventId` 解析来的，所以 resync 帧到达时 `event.seq === appliedSeq`：
+
+```
+:312  if (event.seq <= appliedSeq) return;   // ← 先命中这里
+:321  if (event.type === 'resync') { appliedSeq = 0; snapshot(); }  // ← 永不执行
+```
+
+慢消费者落后超过缓存环容量后，服务端只发 resync 不回放历史；这条帧被丢弃 = 空洞永久固化，
+`node.remove` 丢失即幽灵节点，且没有任何报错。
+
+**修法**：`applyStreamEvent` 把 `resync` 判定提到 seq 去重**之前**，仍然 `appliedSeq = 0` 且
+`needsSnapshot = true`（hook 侧继续 `void snapshot()` 整表重拉）。
+
+### P1-E 快照覆盖已应用的增量
+
+`snapshot()` 原文结尾无条件 `setById(map); appliedSeq = 0`。快照请求在途期间到达并应用的
+`node.remove` / `node.upsert` 会被旧全量盖回去（已删节点复活、新节点消失）。`touch()` 对
+已在线节点不发事件（`core/tests/admin/test_node_contracts.py:322-325` 钉住），复活会一直挂到
+下一次状态翻转。
+
+**修法（选「重放在途增量」，不选「丢弃重拉」）**：`snapshot()` 记下发出请求时的
+`streamRef.current.revision`（下称 `issuedRevision`），并把期间**真正落地**的事件按原序收进
+`buffered`；落地时若 `revision` 已变，则 `applySnapshot(state, snapshotMap, buffered)` =
+以快照为底 + 重放缓冲。理由：重放是幂等的（同一 seq 不会重复应用，事件本身 last-write-wins），
+比「丢弃结果再重拉」少一次往返，也不会自激（重拉又撞上增量再重拉）。
+
+两个配套细节：
+
+- 只缓冲「真的落地了」的事件（`outcome.state !== streamRef.current`）。把被去重丢弃的旧帧也
+  塞进缓冲，会在重放时把快照刚取回的新状态盖回旧值。
+- 加 `snapshotTicket`：被更新快照取代的过期结果直接丢弃，不再整表 replace（并发快照
+  —— 重连快照 + `onopen` 快照 —— 否则会把状态倒回去）。
+
+## 前端测试基础设施（零新增依赖）
+
+- `admin-ui/package.json` 加 `"test": "node --test test/"`，其它 script 未动。
+- 新增 `admin-ui/test/topology-stream.test.ts`，`node:test` + `node:assert/strict`，靠 Node 原生
+  type stripping 直接 import `.ts`，不装 jsdom、不渲染 React。
+- 为可测把归并逻辑抽成纯模块 `admin-ui/src/canvas/state/topologyStream.ts`
+  （`applyStreamEvent` / `applySnapshot` / `parseStreamEvent` / `whitelistNode` /
+  `emptyStreamState` / 类型）。`useTopology` 只是连接、退避与副作用触发；状态真源收敛成一个
+  `streamRef` + `commit()`。具名导出，测试直接 `import`。
+- `test/` 不在 `tsconfig.json` 的 `include` 里，所以 `src` 仍然碰不到 node 内置模块
+  （`types: []` 不破）。
+
+覆盖点：resync（无 id 行 + lastEventId 沿用上一条）必须触发重拉且水位归 0 / 正常去重仍生效
+（重复与更小 seq 丢弃、更大接收）/ resync 之后紧接的 `node.remove` 不被误丢 / P1-E 在途
+`node.remove` 不被复活 / P1-E 在途新增节点不被抹掉 / 无在途增量时仍是整表替换。
+
+## RED（修复前，真实输出）
+
+先做了一次纯搬运（`b16238f`，行为与基线一致：resync 判定仍在去重之后，`applySnapshot`
+仍是无条件 replace），再跑测试拿 RED：
+
+```
+✖ P0-1 resync 无 id 行、lastEventId 沿用上一条 seq 时，仍必须触发整表重拉 (33.111307ms)
+✔ 正常帧的 seq 去重仍然生效：重复与更小的 seq 丢弃，更大的接收 (5.664077ms)
+✖ resync 之后紧接的 node.remove 不会被去重误丢 (12.056077ms)
+✖ P1-E 快照在途期间应用了 node.remove，落地时不得复活该节点 (16.888307ms)
+✖ P1-E 快照在途期间新增的节点，落地时不得被旧全量抹掉 (4.355923ms)
+✔ 没有在途增量时快照仍是整表替换（服务端已删的节点要消失） (9.448ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 2
+ℹ fail 4
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1228.939307
+
+✖ failing tests:
+
+test at test/topology-stream.test.ts:43:1
+✖ P0-1 resync 无 id 行、lastEventId 沿用上一条 seq 时，仍必须触发整表重拉 (33.111307ms)
+  AssertionError [ERR_ASSERTION]: resync 不能被 seq 去重吃掉，必须置 needsSnapshot
+
+  false !== true
+
+      at TestContext.<anonymous> (file:///root/HermesWorkspace/Vade-wt/b1-adminui-resync/admin-ui/test/topology-stream.test.ts:50:10)
+
+test at test/topology-stream.test.ts:69:1
+✖ resync 之后紧接的 node.remove 不会被去重误丢 (12.056077ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  9 !== 0
+
+      at TestContext.<anonymous> (file:///root/HermesWorkspace/Vade-wt/b1-adminui-resync/admin-ui/test/topology-stream.test.ts:72:10)
+
+test at test/topology-stream.test.ts:80:1
+✖ P1-E 快照在途期间应用了 node.remove，落地时不得复活该节点 (16.888307ms)
+  AssertionError [ERR_ASSERTION]: 旧快照不能把已删节点复活
+      at TestContext.<anonymous> (file:///root/HermesWorkspace/Vade-wt/b1-adminui-resync/admin-ui/test/topology-stream.test.ts:93:10)
+
+test at test/topology-stream.test.ts:97:1
+✖ P1-E 快照在途期间新增的节点，落地时不得被旧全量抹掉 (4.355923ms)
+  AssertionError [ERR_ASSERTION]: 在途新增的节点不能被旧快照抹掉
+      at TestContext.<anonymous> (file:///root/HermesWorkspace/Vade-wt/b1-adminui-resync/admin-ui/test/topology-stream.test.ts:105:10)
+```
+
+关键一条：resync 那条断言拿到的是 `false !== true`（`needsSnapshot` 没置），
+紧随其后的 `9 !== 0` 证明水位也没归零 —— 正是「去重先 return、resync 分支不可达」。
+
+## GREEN（修复后，真实输出）
+
+```
+✔ P0-1 resync 无 id 行、lastEventId 沿用上一条 seq 时，仍必须触发整表重拉 (10.626539ms)
+✔ 正常帧的 seq 去重仍然生效：重复与更小的 seq 丢弃，更大的接收 (1.798154ms)
+✔ resync 之后紧接的 node.remove 不会被去重误丢 (2.402692ms)
+✔ P1-E 快照在途期间应用了 node.remove，落地时不得复活该节点 (2.154385ms)
+✔ P1-E 快照在途期间新增的节点，落地时不得被旧全量抹掉 (1.55977ms)
+✔ 没有在途增量时快照仍是整表替换（服务端已删的节点要消失） (12.955693ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1160.549846
+```
+
+## 收尾验证
+
+| 项 | 结果 |
+|---|---|
+| `cd admin-ui && npm run typecheck` | 通过（`tsc --noEmit`，`noUnusedLocals/noUnusedParameters/strict`，`types: []`） |
+| `node --test test/` | 6 pass / 0 fail |
+| `npm run build` | 通过（`tsc --noEmit && vite build`，1.13s） |
+| dist 与源码同步 | 已重建并提交；**再构建一次** `git status --porcelain -- admin-ui/dist` 为空（可复现） |
+| `admin-ui/node_modules` 软链 | 用完即删，`git status` 干净，未提交 |
+| 产物自证 | `grep -l resync admin-ui/dist/assets/*.js` → `canvas-CH0nl637.js` |
+
+## 改动文件清单
+
+| 文件 | 改动 |
+|---|---|
+| `admin-ui/src/canvas/state/topologyStream.ts` | **新增**：归并纯逻辑（白名单/parse/applyStreamEvent/applySnapshot/类型） |
+| `admin-ui/src/canvas/state/useTopology.ts` | 改为调用纯模块；`streamRef` + `commit` 单一真源；snapshot 记 `issuedRevision` + `buffered` + `snapshotTicket`；`handleEvent` 只用 `applyStreamEvent` 的结果 |
+| `admin-ui/test/topology-stream.test.ts` | **新增**：6 条回归 |
+| `admin-ui/package.json` | 只加 `"test": "node --test test/"` |
+| `admin-ui/dist/**` | 重建（`index.html` + 两个 JS chunk 换 hash；CSS 未变） |
+
+提交（未 push）：
+
+```
+b16238f refactor(admin-ui): 抽出可测的流归并纯逻辑 topologyStream
+b90808c fix(admin-ui): resync 判定提到 seq 去重之前，并补前端测试基础设施
+78224ff chore(admin-ui): 重建 dist（resync 修复同步进产物）
+```
+
+## 未做的事 / 风险
+
+1. **CI 没接 `npm test`**。`ci.yml` 的 admin-ui job 用 Node **22**，而 22.x 需要
+   `--experimental-strip-types` 才能跑 `.ts`（23.6+ 默认开启）。要接 CI 得把该 job 的
+   `node-version` 提到 24/26，或把 script 写成 `node --experimental-strip-types --test test/`。
+   本批没有改 CI（避免和其它批次抢同一个 workflow 文件）。
+2. **没有 DOM/组件级测试**：`EventSource`/`fetch`/`setTimeout` 的重连、退避、轮询降级仍未覆盖，
+   只覆盖了归并逻辑。要覆盖那层就得引 jsdom 或假 EventSource，超出「零依赖」的前提。
+3. **两个并发快照**用 `snapshotTicket` 做了「新的赢、旧的结果丢弃」，但没有单测（属于 hook 层）。
+4. **`revision` 是新增的内部字段**，不进 `TopologyApi`，外部不可见；快照落地会 +1，语义是
+   「落地次数」而非「seq 水位」。
+5. 未跑 Gradle / cargo / pytest（不在本批范围）。

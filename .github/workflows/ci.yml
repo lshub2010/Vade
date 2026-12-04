@@ -44,10 +44,51 @@ jobs:
       # test_manifest.py 是 C-03 manifest 契约唯一的自动化守门人（manifest 过
       # 冻结 JSON Schema + 过 core 的 validate_manifest）。PYTHONPATH 比上面多
       # 一段 sdk/python：SDK 测试 import 的是源码树里的 vade_sdk，不是安装包。
+      #
+      # 其中 4 条契约测试用 pytest.importorskip 保护（2 条 jsonschema 第三方
+      # 交叉校验、2 条 core 的 validate_manifest），test_pairing 的 2 条在
+      # protocol/v1/kat.json 缺失时 pytest.skip——但该文件已随仓库提交
+      # （`git ls-files protocol/v1/kat.json` 返回 100644，clean checkout 里必然
+      # 存在），所以这条 skip 在 CI 里没有合法触发条件，出现即为异常。
+      # 缺依赖时它们静默跳过，
+      # 而 pytest 退出码仍是 0——CI 曾因此得到 74 passed / 2 skipped 的「假绿」，
+      # manifest 契约一次都没被真正校验（jsonschema 此前未在任何 requirements
+      # 里声明，本机侥幸装过所以本地 76 passed）。所以这里把 skip 当失败：
+      # 单次运行 + 解析 JUnit XML，不重复跑测试。
       - name: pytest (SDK)
         env:
           PYTHONPATH: core:sdk/python:protocol/core/python
-        run: python -m pytest sdk/python/tests -q
+        run: |
+          set -o pipefail
+          python -m pytest sdk/python/tests -q -rs --junitxml=/tmp/sdk-junit.xml | tee /tmp/sdk-pytest.log
+          # 必须紧接着管道读 PIPESTATUS：任何后续命令都会重置它。pipefail 下
+          # `$?` 也等于 pytest 的退出码，PIPESTATUS[0] 更明确地指向 pytest。
+          rc=${PIPESTATUS[0]}
+          echo "pytest exit=$rc"
+          # 不依赖 GHA 的 `bash -e`：把那一次运行的结果显式变成脚本自己的退出码。
+          # 否则 `bash script.sh`、或以后有人改 `shell:`，pytest 2 failed 而脚本
+          # 返回 0，失败被吞掉（本地实测 exit=0）。
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+
+          # 下面是契约的额外门禁。protocol/v1/kat.json 已随仓库提交
+          # （`git ls-files protocol/v1/kat.json` 可验），test_pairing 的 2 条
+          # 依赖它，clean checkout 里也一定存在；任何人看到 skip 都是异常，
+          # 不是「合法缺失」。
+          if grep -q '<skipped' /tmp/sdk-junit.xml; then
+            echo "::error::SDK 测试出现 skip，契约交叉校验可能未执行（缺 jsonschema 或 protocol/v1/kat.json）"
+            grep '^SKIPPED' /tmp/sdk-pytest.log || true
+            exit 1
+          fi
+
+          # 不只是「没 skip」：两条 C-03 契约测试必须真的被收集并执行过，防止
+          # 以后有人在 CI 里加 -k/--deselect 把守门人裁掉，或改名后无人发现。
+          for name in test_manifest_passes_the_frozen_json_schema \
+                      test_manifest_passes_core_validate_manifest; do
+            if ! grep -q "name=\"$name\"" /tmp/sdk-junit.xml; then
+              echo "::error::契约测试 $name 没有执行（被 deselect 或改名），C-03 失去守门人"
+              exit 1
+            fi
+          done
 
       - name: Contract gates
         env:
@@ -191,7 +232,24 @@ jobs:
           # model 的 builtin 对等测试默认找 `../Vade/core`，CI 里没有这个布局；
           # 指给它，别让「与 core 内置适配器对等」这条静默 skip 掉。
           VADE_CORE_PATH: ${{ github.workspace }}/core
-        run: python -m pytest tests -q
+        run: |
+          set -o pipefail
+          python -m pytest tests -q -rs --junitxml=/tmp/module-junit.xml | tee /tmp/module-pytest.log
+          # 同 SDK job：显式传播 pytest 退出码，不依赖 shell -e（PIPESTATUS 必须
+          # 紧贴管道读取，echo 等命令会重置它）。
+          rc=${PIPESTATUS[0]}
+          echo "pytest exit=$rc"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+
+          # 这个 job 的意义就是让模块仓里靠 importorskip("vade_sdk") 保护的适配器
+          # 契约测试真的跑起来（约 125 条）。SDK 一旦 import 不了（例如新增了未
+          # 声明的依赖），这些文件整份静默 skip、pytest 仍返回 0，job 绿着而契约
+          # 一条没验——与 SDK job 的 74/2 是同一类假绿。skip 一律算失败。
+          if grep -q '<skipped' /tmp/module-junit.xml; then
+            echo "::error::${{ matrix.module.repo }} 出现 skip：契约测试可能因缺依赖被静默跳过"
+            grep '^SKIPPED' /tmp/module-pytest.log || true
+            exit 1
+          fi
 
   # Windows 平台专有回归。Linux 上永远绿不了也永远红不了的坑（`fcntl` 顶层
   # import、`os.open` 缺 `O_BINARY` 把 LF 写成 CRLF、`fdopen` 的换行翻译）

@@ -3,3 +3,5 @@
 pytest==9.2.0
 pytest-asyncio==1.4.1.post1
 httpx==0.28.1
+# SDK 契约测试用第三方验证器做独立交叉校验（core 运行时用自研 _jsonschema.py，不依赖它）
+jsonschema==4.26.0

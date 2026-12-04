@@ -24,7 +24,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import sys
+import threading
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,9 @@ from vade.transport.framing import FrameType, decode_handshake, encode_handshake
 
 DEFAULT_IDENTITY = ROOT / "core" / "tests" / ".fake-module.key"
 DEFAULT_TIMEOUT = 5.0
+
+#: Wakes a `call()` waiter when the reader dies before the reply arrives.
+_CLOSED = object()
 
 
 class FakeModule:
@@ -79,7 +85,21 @@ class FakeModule:
             remote_pub=core_pub,
         )
         self._next_id = 0
+        self._handlers: dict[str, Callable[[Any], Any]] = {}
+        self._pending: dict[int, queue.Queue[Any]] = {}
+        self._pending_lock = threading.Lock()
+        #: Seal+send must stay atomic: the replay window is strict
+        #: lexicographic, so two threads sealing concurrently could put frame
+        #: N+1 on the wire before frame N and the core would reject the pair.
+        self._tx_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._reader_error: BaseException | None = None
         self._handshake()
+        #: `websockets.sync` allows exactly one reader, so this thread is it.
+        self._reader = threading.Thread(
+            target=self._read_loop, name="fake-module-reader", daemon=True
+        )
+        self._reader.start()
 
     # ------------------------------------------------------------------ handshake
     def _handshake(self) -> None:
@@ -95,6 +115,91 @@ class FakeModule:
                 self._ws.send(encode_handshake(reply))
         self.session.establish()
 
+    # ------------------------------------------------------------------ reader
+    def serve_requests(self, handlers: Mapping[str, Callable[[Any], Any]]) -> None:
+        """Answer core->module requests (e.g. `tools/call`) on the reader thread.
+
+        A handler receives the request's `params` and returns the JSON-RPC
+        `result` object — exactly the shape a module SDK's `on_rpc` returns.
+        Notifications (no `id`) are dispatched but never answered.
+        """
+        self._handlers.update(handlers)
+
+    def _read_loop(self) -> None:
+        """The only `recv()` caller: route responses by id, dispatch requests."""
+        try:
+            while not self._stop.is_set():
+                try:
+                    wire = self._ws.recv(timeout=0.1)
+                except TimeoutError:
+                    continue
+                except Exception as exc:  # ConnectionClosed and friends
+                    self._reader_error = exc
+                    return
+                if not isinstance(wire, (bytes, bytearray)):
+                    continue  # a text frame is never part of the v1 data plane
+                try:
+                    header, plaintext = self.session.open(bytes(wire))
+                    if header.type is FrameType.CLOSE:
+                        return
+                    if header.type is FrameType.HEARTBEAT:
+                        continue
+                    message = json.loads(plaintext.decode("utf-8"))
+                except Exception as exc:  # bad frame: the session is unusable
+                    self._reader_error = exc
+                    return
+                if message.get("method") is None:
+                    self._deliver_response(message)
+                else:
+                    self._handle_request(message)
+        finally:
+            self._fail_pending()
+
+    def _deliver_response(self, message: dict[str, Any]) -> None:
+        request_id = message.get("id")
+        if not isinstance(request_id, int):
+            return
+        with self._pending_lock:
+            waiter = self._pending.get(request_id)
+        if waiter is not None:
+            waiter.put(message)
+
+    def _handle_request(self, message: dict[str, Any]) -> None:
+        method = str(message.get("method"))
+        request_id = message.get("id")
+        handler = self._handlers.get(method)
+        if handler is None:
+            result: Any = None
+            error: dict[str, Any] | None = {
+                "code": "NOT_FOUND",
+                "message": f"fake module has no handler for {method!r}",
+            }
+        else:
+            try:
+                result, error = handler(message.get("params")), None
+            except Exception as exc:  # a handler bug must not wedge the fixture
+                result, error = None, {"code": "INTERNAL", "message": str(exc)}
+        if request_id is None:
+            return  # notification: no envelope, nothing to answer
+        reply: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+        if error is not None:
+            reply["error"] = error
+        else:
+            reply["result"] = result
+        self._send(reply)
+
+    def _fail_pending(self) -> None:
+        with self._pending_lock:
+            waiters = list(self._pending.values())
+            self._pending.clear()
+        for waiter in waiters:
+            waiter.put(_CLOSED)
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        with self._tx_lock:
+            self._ws.send(self.session.seal(FrameType.RPC, data))
+
     # ------------------------------------------------------------------ rpc
     def call(self, method: str, params: Any = None) -> dict[str, Any]:
         self._next_id += 1
@@ -102,25 +207,38 @@ class FakeModule:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             payload["params"] = params
-        self._ws.send(self.session.seal(FrameType.RPC, json.dumps(payload).encode("utf-8")))
-        while True:
-            wire = self._ws.recv(timeout=self.timeout)
-            header, plaintext = self.session.open(bytes(wire))
-            if header.type is FrameType.HEARTBEAT:
-                continue
-            message = json.loads(plaintext.decode("utf-8"))
-            if message.get("id") == request_id:
-                return message
+        waiter: queue.Queue[Any] = queue.Queue(maxsize=1)
+        with self._pending_lock:
+            self._pending[request_id] = waiter
+        try:
+            self._send(payload)
+            try:
+                message = waiter.get(timeout=self.timeout)
+            except queue.Empty:
+                raise TimeoutError(
+                    f"timed out after {self.timeout}s waiting for the reply to "
+                    f"{method!r} (id={request_id}); reader_error={self._reader_error!r}"
+                ) from None
+        finally:
+            with self._pending_lock:
+                self._pending.pop(request_id, None)
+        if message is _CLOSED:
+            raise VadeError("UNAVAILABLE", f"connection closed while waiting for {method!r}")
+        return message
 
     def register(self, manifest: dict[str, Any]) -> dict[str, Any]:
         return self.call("module/register", manifest)
 
     # ------------------------------------------------------------------ io
     def close(self) -> None:
+        self._stop.set()
         try:
             self._ws.close()
         except Exception:  # pragma: no cover - best effort on teardown
             pass
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            reader.join(timeout=2)
 
     def __enter__(self) -> "FakeModule":
         return self

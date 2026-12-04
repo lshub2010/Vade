@@ -197,3 +197,82 @@ GATE_EXIT=1
 - `core` job：`pip install -r requirements-dev.txt` 多装 `jsonschema==4.26.0`；`pytest (SDK)` 多写一份 JUnit XML 到 `/tmp`，正常路径行为不变（76 passed 仍是 76 passed）。
 - `t3-e2e` / `windows` job：同样从 `requirements-dev.txt` 拿到 `jsonschema`，无副作用。
 - `modules-contract` job：`pytest (module)` 多写 JUnit XML；0 skip 时行为不变。
+
+## 6. 返工（第一轮复验后）
+
+### 问题 1：脚本没有显式退出码，全靠 GHA 的 `bash -e`
+
+原脚本只有 `set -o pipefail` + `pytest | tee`。pipefail 让**管道**返回 pytest 的码，但脚本自身最后一条命令是 `grep`/`for`，退出码由它们决定——不带 `-e` 时 pytest 全红脚本仍返回 0。
+
+修法（两个 job 相同，紧跟管道读取，因为任何后续命令都会重置 `PIPESTATUS`）：
+
+```bash
+set -o pipefail
+python -m pytest ... | tee /tmp/...-pytest.log
+rc=${PIPESTATUS[0]}
+echo "pytest exit=$rc"
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+```
+
+对照实测（同一注入失败、同一份 junit，**故意不带 `-e`**）：
+
+```
+$ bash -c "$(cat /tmp/sdk-run-old.sh)"; echo EXIT=$?    # 修复前
+1 failed, 75 passed in 1.46s
+OLD SCRIPT EXIT=0          ← 失败被吞
+
+$ bash -c "$(cat /tmp/sdk-run.sh)"; echo EXIT=$?        # 修复后
+pytest exit=1
+SCRIPT EXIT=1              ← 正确传播
+```
+
+modules-contract 同款验证（用等价的最小 `tests/` 目录，避免真 clone 模块仓）：
+
+```
+全绿：  pytest exit=0 / SCRIPT EXIT=0
+一个失败：pytest exit=1 / SCRIPT EXIT=1
+```
+
+### 问题 2：`test_pairing` 的 skip 门禁会不会误红
+
+结论：**不会误红，门禁保留**。三条证据：
+
+```
+$ git ls-files -s protocol/v1/kat.json
+100644 3a9c95b14d5e9055eac2fac6db9870de4447d5ca 0	protocol/v1/kat.json
+$ git log --oneline -1 -- protocol/v1/kat.json
+3518627 feat(c1): Rust 协议核心与 C-01/C-02/C-15 契约冻结
+```
+
+即 kat.json 是随首个协议提交入库的普通文件（15263 字节），不是构建产物，干净 checkout 里必然存在。`test_pairing.py` 的 `REPO = Path(__file__).resolve().parents[3]` 正好落在仓根，路径不依赖 cwd。
+
+当前 CI 的 SDK 步骤实跑 `-rs` 输出里 SKIPPED 行数为 0（`76 passed`），两条 test_pairing 确实会执行。因此「出现 skip 即为缺依赖/缺夹具」的推断成立，门禁不误红。
+
+### 三条验证的真实输出
+
+A. 正常路径 —— `76 passed`，`SCRIPT EXIT=0`（含 skip 门禁与两条契约测试存在性检查，全部放行）：
+
+```
+76 passed, 1 warning in 1.39s
+pytest exit=0
+FINAL A SCRIPT EXIT=0
+```
+
+B. 失败路径（不带 `-e`）—— 见上，`SCRIPT EXIT=1`。
+
+C. skip 分支 —— 从脚本抽出 `grep '<skipped'` 往后的门禁段，分别喂「含 `<skipped` 的 junit」与「真实 0-skip junit」：
+
+```
+GATE(skip)  EXIT=1
+::error::SDK 测试出现 skip，契约交叉校验可能未执行（缺 jsonschema 或 protocol/v1/kat.json）
+SKIPPED [1] sdk/python/tests/test_pairing.py:24: protocol/v1/kat.json is not present
+GATE(clean) EXIT=0
+```
+
+D. `git ls-files protocol/v1/kat.json` 输出见上（100644, 3a9c95b…）。
+
+### 本轮改动
+
+- `.github/workflows/ci.yml`：`pytest (SDK)` 与 `pytest (module)` 各加 4 行显式退出码传播；SDK 顶部注释补上「kat.json 已入库，skip 无合法触发条件」。
+- 未改 `requirements-dev.txt`（第一轮已正确），未改任何测试文件。
+- PyYAML 解析通过（`jobs: ['core','t3-e2e','admin-ui','modules-contract','windows']`）；actionlint 本机未装。

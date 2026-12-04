@@ -46,8 +46,11 @@ jobs:
       # 一段 sdk/python：SDK 测试 import 的是源码树里的 vade_sdk，不是安装包。
       #
       # 其中 4 条契约测试用 pytest.importorskip 保护（2 条 jsonschema 第三方
-      # 交叉校验、2 条 core 的 validate_manifest），test_pairing 的 2 条也会在
-      # protocol/v1/kat.json 缺失时 pytest.skip。缺依赖/缺夹具时它们静默跳过，
+      # 交叉校验、2 条 core 的 validate_manifest），test_pairing 的 2 条在
+      # protocol/v1/kat.json 缺失时 pytest.skip——但该文件已随仓库提交
+      # （`git ls-files protocol/v1/kat.json` 返回 100644，clean checkout 里必然
+      # 存在），所以这条 skip 在 CI 里没有合法触发条件，出现即为异常。
+      # 缺依赖时它们静默跳过，
       # 而 pytest 退出码仍是 0——CI 曾因此得到 74 passed / 2 skipped 的「假绿」，
       # manifest 契约一次都没被真正校验（jsonschema 此前未在任何 requirements
       # 里声明，本机侥幸装过所以本地 76 passed）。所以这里把 skip 当失败：
@@ -58,9 +61,19 @@ jobs:
         run: |
           set -o pipefail
           python -m pytest sdk/python/tests -q -rs --junitxml=/tmp/sdk-junit.xml | tee /tmp/sdk-pytest.log
+          # 必须紧接着管道读 PIPESTATUS：任何后续命令都会重置它。pipefail 下
+          # `$?` 也等于 pytest 的退出码，PIPESTATUS[0] 更明确地指向 pytest。
+          rc=${PIPESTATUS[0]}
+          echo "pytest exit=$rc"
+          # 不依赖 GHA 的 `bash -e`：把那一次运行的结果显式变成脚本自己的退出码。
+          # 否则 `bash script.sh`、或以后有人改 `shell:`，pytest 2 failed 而脚本
+          # 返回 0，失败被吞掉（本地实测 exit=0）。
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
 
-          # pytest 自己的退出码由 pipefail 传上来（tee 不会吞掉）；下面两条是
-          # 契约的额外门禁。
+          # 下面是契约的额外门禁。protocol/v1/kat.json 已随仓库提交
+          # （`git ls-files protocol/v1/kat.json` 可验），test_pairing 的 2 条
+          # 依赖它，clean checkout 里也一定存在；任何人看到 skip 都是异常，
+          # 不是「合法缺失」。
           if grep -q '<skipped' /tmp/sdk-junit.xml; then
             echo "::error::SDK 测试出现 skip，契约交叉校验可能未执行（缺 jsonschema 或 protocol/v1/kat.json）"
             grep '^SKIPPED' /tmp/sdk-pytest.log || true
@@ -222,6 +235,11 @@ jobs:
         run: |
           set -o pipefail
           python -m pytest tests -q -rs --junitxml=/tmp/module-junit.xml | tee /tmp/module-pytest.log
+          # 同 SDK job：显式传播 pytest 退出码，不依赖 shell -e（PIPESTATUS 必须
+          # 紧贴管道读取，echo 等命令会重置它）。
+          rc=${PIPESTATUS[0]}
+          echo "pytest exit=$rc"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
 
           # 这个 job 的意义就是让模块仓里靠 importorskip("vade_sdk") 保护的适配器
           # 契约测试真的跑起来（约 125 条）。SDK 一旦 import 不了（例如新增了未

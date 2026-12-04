@@ -4,6 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vade-sdk"
+# 发版时 release.yml 的 sdk job 按 tag 把这个字面量改写成 `0.1.0+<bNN>`
+# （PEP 440 本地版本段，仍落在 7 个模块依赖的 `vade-sdk==0.1.*` 内），
+# 同时改写 `vade_sdk.__version__`。别改这一行的格式——那边用
+# `sed 's/^version = "0.1.0"/.../'` 定位，失配时只在 grep 守卫处报错。
 version = "0.1.0"
 description = "Vade module SDK — connect, register tools, serve tool calls (C-07 frozen surface)"
 readme = "README.md"

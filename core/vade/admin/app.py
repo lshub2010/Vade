@@ -309,6 +309,10 @@ class AdminContext:
     #: `write_rejected`). Process-local: the budget is about load shedding, not
     #: about a durable per-attacker ledger.
     _rejected_window: dict[str, list[float]] = field(default_factory=dict)
+    #: IPs already warned about in the current window. Without it the WARN
+    #: fired for *every* suppressed row — a minute-long flood produced one log
+    #: line per request, i.e. the log became the disk-filling vector instead.
+    _rejected_warned: set[str] = field(default_factory=set)
     _rejected_lock: Any = field(default_factory=lambda: __import__("threading").Lock())
     #: Rows dropped because the per-IP budget was spent / the audit writer's
     #: queues were full. Published on `/admin/api/health` so the loss is a
@@ -659,6 +663,7 @@ class AdminContext:
         ip = _client(request) or "unknown"
         now = time.monotonic()
         suppressed = False
+        warn = False
         with self._rejected_lock:
             window = [
                 stamp for stamp in self._rejected_window.get(ip, ())
@@ -666,16 +671,14 @@ class AdminContext:
             ]
             if len(window) >= REJECTED_AUDIT_LIMIT:
                 suppressed = True
-                if len(window) == REJECTED_AUDIT_LIMIT:
+                if ip not in self._rejected_warned:
                     # One WARN per IP per window: enough to notice, bounded
                     # enough that the log is not the new flood target.
-                    log.warning(
-                        "suppressing admin.rejected audits for %s (>%s in %.0fs)",
-                        ip, REJECTED_AUDIT_LIMIT, REJECTED_AUDIT_WINDOW_S,
-                        extra={"code": None, "msg": "admin_rejected_suppressed"},
-                    )
+                    self._rejected_warned.add(ip)
+                    warn = True
             else:
                 window.append(now)
+                self._rejected_warned.discard(ip)
             self._rejected_window[ip] = window
             if len(self._rejected_window) > 512:
                 # A flood from many peers must not turn the budget table into
@@ -684,6 +687,13 @@ class AdminContext:
                     key: stamps for key, stamps in self._rejected_window.items()
                     if stamps and now - stamps[-1] < REJECTED_AUDIT_WINDOW_S
                 }
+                self._rejected_warned &= set(self._rejected_window)
+        if warn:
+            log.warning(
+                "suppressing admin.rejected audits for %s (>%s in %.0fs)",
+                ip, REJECTED_AUDIT_LIMIT, REJECTED_AUDIT_WINDOW_S,
+                extra={"code": None, "msg": "admin_rejected_suppressed"},
+            )
         if suppressed:
             self.rejected_suppressed += 1
             return None
@@ -838,12 +848,19 @@ def _audit_health(ctx: "AdminContext") -> dict[str, Any]:
       healthy core under a racing `prune()`);
     * `dead_letters` — rows parked in `deadletter_path` (they are recoverable,
       so they are not the same incident as a lost batch);
+    * `overflow_dropped` / `overflow_written` — the degraded path's own numbers;
+    * `rejected_suppressed` / `rejected_persisted` — the unauthenticated
+      `admin.rejected` budget (review P1-A);
     * `total_failures` — `request_failures + writer_failures`, for one alert.
     """
     writer = ctx.audit
     request_failures = int(ctx.audit_failures)
+    rejections = {
+        "rejected_suppressed": int(ctx.rejected_suppressed),
+        "rejected_persisted": int(ctx.rejected_persisted),
+    }
     if writer is None:
-        return {"installed": False, "request_failures": request_failures}
+        return {"installed": False, "request_failures": request_failures, **rejections}
     writer_failures = int(getattr(writer, "write_failures", 0) or 0)
     deadletter = getattr(writer, "deadletter_path", None)
     return {
@@ -859,8 +876,7 @@ def _audit_health(ctx: "AdminContext") -> dict[str, Any]:
         # and must be visible next to the rest (review P1-A).
         "overflow_dropped": int(getattr(writer, "overflow_dropped", 0) or 0),
         "overflow_written": int(getattr(writer, "overflow_written", 0) or 0),
-        "rejected_suppressed": int(ctx.rejected_suppressed),
-        "rejected_persisted": int(ctx.rejected_persisted),
+        **rejections,
         "deadletter_path": str(deadletter) if deadletter is not None else None,
     }
 

@@ -364,9 +364,9 @@ class AuditWriter:
                 continue
             if not batch:
                 continue
-            before = self.dead_letters
+            before = (self.dead_letters, self.write_failures)
             self._write_batch(batch, source="overflow")
-            if self.dead_letters == before:
+            if (self.dead_letters, self.write_failures) == before:
                 self.overflow_written += len(batch)
 
     def _run(self) -> None:

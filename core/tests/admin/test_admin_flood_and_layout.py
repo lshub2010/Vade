@@ -116,11 +116,21 @@ def _p95_gap(gaps: list[float]) -> float:
 
 # ------------------------------------------------------- P1-A unauth flood
 def test_a_rejected_flood_is_budgeted_per_ip_and_leaves_the_loop_alone(tmp_path):
-    """50 bad-Origin requests from one peer: 5 rows, 45 counted, no stall."""
+    """50 bad-Origin requests from one peer: 5 rows, 45 counted, one WARN."""
     ctx = make_context(tmp_path)
     app = create_admin_app(ctx)
     flood = 50
     statuses: list[int] = []
+
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture(level=logging.DEBUG)
+    logger = logging.getLogger("vade.admin")
+    logger.addHandler(handler)
 
     async def scenario():
         client = client_for(app, ip="203.0.113.7")
@@ -138,6 +148,7 @@ def test_a_rejected_flood_is_budgeted_per_ip_and_leaves_the_loop_alone(tmp_path)
     try:
         gaps = asyncio.run(scenario())
     finally:
+        logger.removeHandler(handler)
         ctx.audit.close()
 
     assert statuses == [403] * flood, statuses[:10]
@@ -151,6 +162,10 @@ def test_a_rejected_flood_is_budgeted_per_ip_and_leaves_the_loop_alone(tmp_path)
     )
     assert ctx.rejected_persisted == REJECTED_AUDIT_LIMIT, ctx.rejected_persisted
     assert all(row["code"] == "ORIGIN_MISMATCH" for row in rows), rows
+    # The warning must not become the flood: one line per IP per window, or the
+    # log file is the next thing an anonymous caller can fill.
+    warnings = [r.getMessage() for r in records if "suppressing admin.rejected" in r.getMessage()]
+    assert len(warnings) == 1, warnings
     assert _p95_gap(gaps) < MAX_GAP_S, f"the flood stalled the event loop: gaps={gaps}"
 
 
@@ -399,8 +414,24 @@ def test_a_layout_whose_nodes_is_not_a_list_starts_empty(tmp_path):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"rev": 4, "nodes": "nope"}), encoding="utf-8")
 
-    ctx = make_context(tmp_path)
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture(level=logging.DEBUG)
+    logger = logging.getLogger("vade.admin")
+    logger.addHandler(handler)
+    try:
+        ctx = make_context(tmp_path)
+    finally:
+        logger.removeHandler(handler)
+
     try:
         assert ctx._layout == {"rev": 0, "nodes": []}, ctx._layout
     finally:
         ctx.audit.close()
+
+    warnings = [r.getMessage() for r in records if r.levelno >= logging.WARNING]
+    assert any("no `nodes` list" in message for message in warnings), warnings

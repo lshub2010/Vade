@@ -317,11 +317,28 @@ jobs:
           cd dist
           find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
           ls -lh
+      - name: Decide prerelease flag
+        id: pre
+        run: |
+          # prerelease 标记跟着 tag 形状走，不写死：
+          #   v0.2.0-beta.1 / v0.2.0-rc.1（含 `-`）→ 预发布
+          #   v0.2.0 / v1.0.0（不含 `-`）        → 正式版，出现在仓库首页 Latest release
+          tag="${RELEASE_TAG}"
+          if [[ "$tag" == *-* ]]; then
+            pre=true
+          else
+            pre=false
+          fi
+          echo "tag=$tag prerelease=$pre"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Vade ${{ env.RELEASE_TAG }}
-          prerelease: true
+          # 字符串 "true"/"false"：GitHub Actions 的 input 一律是字符串，
+          # action 内部转布尔。不要写成 `== 'true'` 的表达式，那会把表达式
+          # 当字面量传下去。
+          prerelease: ${{ steps.pre.outputs.prerelease }}
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: false
           fail_on_unmatched_files: true

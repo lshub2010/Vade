@@ -10,12 +10,18 @@ name: Release
 on:
   push:
     tags:
-      - "v0.1.0-beta"
-      - "v0.1.0-beta.*"
+      # 通用规则，不写死任何版本：发 0.2.0 / 1.0.0 都不用再改这个文件。
+      # GitHub 的 tag 通配符里 `*` 跨 `.` 但不跨 `/`，所以这两条各管一半：
+      #   v*.*.*    正式版：v0.2.0、v1.0.0
+      #   v*.*.*-*  预发布：v0.2.0-beta.1、v0.2.0-rc.1
+      # 两条都要，少一条就有一类 tag 静默不触发。
+      # 不要收窄成 `v*`：那会连 `v1`、`vault` 这种 tag 一起触发。
+      - "v*.*.*"
+      - "v*.*.*-*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "existing tag, e.g. v0.1.0-beta.1"
+        description: "existing tag, e.g. v0.2.0 or v0.2.0-beta.1"
         required: true
         type: string
 
@@ -275,6 +281,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+      - name: Resolve release notes
+        id: notes
+        run: |
+          # body_path 跟着 tag 走，不写死版本：新版本要建 docs/release/<tag>.md
+          # （如 v0.2.0 -> docs/release/v0.2.0.md）。
+          # 早期是去掉 v 前缀的命名（docs/release/0.1.0-beta.md），保留回退，
+          # 免得重跑老 tag 的 release 时找不到文件。
+          primary="docs/release/${RELEASE_TAG}.md"
+          legacy="docs/release/${RELEASE_TAG#v}.md"
+          if [ -f "$primary" ]; then
+            echo "body_path=$primary" >> "$GITHUB_OUTPUT"
+            echo "release notes: $primary"
+          elif [ -f "$legacy" ]; then
+            echo "body_path=$legacy" >> "$GITHUB_OUTPUT"
+            echo "release notes: $legacy (legacy name, no v prefix)"
+          else
+            # 宁可这里红：没有笔记就发出去的 release 页面是空的，没人会回头补。
+            echo "缺 release 笔记：需要 $primary（或旧命名 $legacy）。发版前先建 docs/release/${RELEASE_TAG}.md" >&2
+            exit 1
+          fi
       - name: Flatten and checksum
         run: |
           # Module artifacts each call their manifest `manifest.json`; prefix it
@@ -296,7 +322,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Vade ${{ env.RELEASE_TAG }}
           prerelease: true
-          body_path: docs/release/${{ env.RELEASE_TAG }}.md
+          body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: false
           fail_on_unmatched_files: true
           files: dist/*

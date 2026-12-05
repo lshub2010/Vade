@@ -333,7 +333,8 @@
         "errors": [
           "INVALID_ARGUMENT",
           "PERMISSION_DENIED"
-        ]
+        ],
+        "notes": "NOT IMPLEMENTED. Declared for forward compatibility only: core's dispatcher has no branch for this method (it falls through to NOT_FOUND), the Python SDK does not expose it, and no module emits it. Modules must use `events/subscribe` + `skill/proposal` instead. Kept rather than removed so the direction's method set does not change under a patch-level contract version; delete only alongside a major bump."
       },
       "events/subscribe": {
         "params": {

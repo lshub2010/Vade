@@ -16,7 +16,7 @@ concurrency:
 # 是「一半 job 测旧 tag、一半测新 tag」的静默错位。提到这里后两处自动同源。
 # 发版时随 7 个模块仓的 tag 一起改这一行；tag 不存在 job 就直接失败，不静默退 main。
 env:
-  MODULE_REF: v0.1.0-beta.3
+  MODULE_REF: v0.2.0-beta.1
 
 jobs:
   core:

@@ -16,10 +16,15 @@ XOR 掩码，明文永远不会以原始形式出现在 TCP 流里——**即使
 
 ## 三条用例（缺一不可）
 
-1. **主用例**：真 core + 真模块 + 真 RPC，记录双向字节，解掩码后 canary 0 命中。
+1. **主用例**：真 core + 真模块 + 真 `tools/call` 往返（`app.router.call` 在
+   core 的事件循环上发出，模块侧真回答并收到含 canary 的参数），记录双向
+   字节，解掩码后 canary 0 命中。只发 `module/heartbeat` 是不够的——那证明
+   不了承载工具参数的那条路径。
 2. **阴性对照**：同一个解码器、同一条 WS 链路，发一条**未加密**的 WS 消息，
    解掩码后 canary **必须命中** —— 证明解码器确实能看见载荷。
 3. **阳性对照**：Noise seal 后密文不含 canary，且能解回原文 —— AEAD 本身生效。
+   主用例内部另有一层阳性对照：模块 handler 真的收到了 `tools/call` 的参数，
+   证明帧确实上了线并被对端解开。
 
 ## 抓包方式
 
@@ -52,6 +57,8 @@ INSTANCE_ID = "fs-01"
 
 #: 一个只可能来自测试的独特字符串。工具参数里会带它。
 CANARY = "canary-7f3a-G5"
+#: 假模块对 `tools/call` 的回答内容。它也必须只以密文形式上线。
+RESULT_TEXT = "g5-result-only-in-the-clear-on-the-module-side"
 
 
 def _load_fake_module():
@@ -261,7 +268,23 @@ def live_core(tmp_path):
         make_crypto=build_module_crypto(app),
         on_rpc=make_rpc_handler(app),
     )
-    server = uvicorn.Server(
+
+    loop_box: dict[str, asyncio.AbstractEventLoop] = {}
+
+    class _LoopCapturingServer(uvicorn.Server):
+        """Record the loop `server.run()` builds in its worker thread.
+
+        `uvicorn.Server.run()` calls `asyncio.run()`, which creates a brand-new
+        loop. `router.call` must be scheduled on that exact loop: the
+        connection's pending-request future would otherwise be created on a
+        different loop from the one reading the socket.
+        """
+
+        async def serve(self, sockets=None):  # type: ignore[override]
+            loop_box["loop"] = asyncio.get_running_loop()
+            return await super().serve(sockets=sockets)
+
+    server = _LoopCapturingServer(
         uvicorn.Config(
             core_app,
             host="127.0.0.1",
@@ -281,7 +304,7 @@ def live_core(tmp_path):
     port = server.servers[0].sockets[0].getsockname()[1]
 
     try:
-        yield app, port, tmp_path
+        yield app, port, tmp_path, loop_box
     finally:
         server.should_exit = True
         thread.join(timeout=10)
@@ -311,12 +334,24 @@ def _inject_canary(manifest: dict) -> None:
 
 
 def test_g5_the_wire_carries_no_plaintext_tool_arguments(live_core):
-    """AC-3：真模块注册 + 真 RPC，解开 WS 掩码后 canary 0 命中。"""
-    app, core_port, tmp_path = live_core
+    """AC-3：真模块注册 + 真 router 驱动的 ``tools/call``，解开 WS 掩码后 canary 0 命中。
+
+    第一版只发了 ``module/heartbeat``，从未走过 ``tools/call`` —— 而工具参数
+    才是这条验收要保护的东西。现在由 ``app.router.call`` 在 core 的真实事件
+    循环上发出一次 ``tools/call``，模块侧真回答，帧走同一条被记录的 socket。
+    """
+    app, core_port, tmp_path, loop_box = live_core
     fake = _load_fake_module()
 
     proxy = RecordingProxy("127.0.0.1", core_port)
     proxy.start()
+    tool_calls: list[dict] = []
+
+    def answer_tools_call(params: dict) -> dict:
+        # 模块侧收到的就是解密后的参数：canary 在这里必须可见，否则不是真往返。
+        tool_calls.append(dict(params))
+        return {"ok": True, "result": {"content": RESULT_TEXT}}
+
     try:
         module_identity_path = tmp_path / "module.key"
         module_identity = _load_identity(module_identity_path)
@@ -328,6 +363,7 @@ def test_g5_the_wire_carries_no_plaintext_tool_arguments(live_core):
         with fake.FakeModule(
             ws_url, core_pub, identity_path=module_identity_path, compression=None
         ) as client:
+            client.serve_requests({"tools/call": answer_tools_call})
             manifest = json.loads(GOOD_MANIFEST.read_text(encoding="utf-8"))
             # canary 进真实的工具声明：manifest 会随 register 一起上线。
             _inject_canary(manifest)
@@ -339,11 +375,35 @@ def test_g5_the_wire_carries_no_plaintext_tool_arguments(live_core):
             hb = client.call("module/heartbeat", {"probe": f"/tmp/{CANARY}.txt"})
             assert "error" not in hb or hb["error"]["code"] != "NOT_FOUND", hb
 
+            # AC-3 真正要保护的那条路径：router -> ConnectionCaller ->
+            # `tools/call`，参数里带文件路径 canary。`app.router.call` 是 async，
+            # 而 uvicorn 跑在自己的线程循环上，必须调度到那个 loop。
+            future = asyncio.run_coroutine_threadsafe(
+                app.router.call(
+                    f"{MODULE_ID}/read_file",  # tool_id 形状：`<module_id>/<tool>`
+                    {"path": f"/tmp/{CANARY}.txt"},
+                    session_id="g5-session",
+                ),
+                loop_box["loop"],
+            )
+            result = future.result(timeout=20)
+
         # 让 pump 线程把尾部字节刷完再停。
         time.sleep(0.2)
         proxy.stop()
     finally:
         proxy.stop()
+
+    # 阳性对照 1：`tools/call` 真的发生了，且模块在解密后看到了参数里的 canary。
+    # 模块能回答就说明请求帧确实过了线；这不是「字节数变多了」这种间接推断。
+    assert result.ok is True, f"tools/call did not succeed: {result}"
+    assert result.tool_id == f"{MODULE_ID}/read_file", result.tool_id
+    assert result.result == {"content": RESULT_TEXT}, result.result
+    assert len(tool_calls) == 1, f"module saw {len(tool_calls)} tools/call(s): {tool_calls}"
+    call_params = tool_calls[0]
+    assert call_params["tool"] == "read_file", call_params
+    assert call_params["args"]["path"] == f"/tmp/{CANARY}.txt", call_params
+    assert call_params["ctx"] == {"session_id": "g5-session"}, call_params
 
     c2s = bytes(proxy.client_to_core)
     s2c = bytes(proxy.core_to_client)
@@ -382,6 +442,10 @@ def test_g5_the_wire_carries_no_plaintext_tool_arguments(live_core):
             f"({blob.count(CANARY.encode())} hits)"
         )
         assert b"read_file" not in blob, f"tool name leaked {name} in plaintext"
+        # 方法名本身也不能可见：tools/call 的存在就泄漏了「正在调工具」。
+        assert b"tools/call" not in blob, f"method name 'tools/call' leaked {name} in plaintext"
+        # 模块的回答内容同样只在密文里：它含工具结果，不是公开元数据。
+        assert RESULT_TEXT.encode() not in blob, f"tool result leaked {name} in plaintext"
 
 
 def test_g5_negative_control_the_decoder_sees_plaintext(live_core):
@@ -393,7 +457,7 @@ def test_g5_negative_control_the_decoder_sees_plaintext(live_core):
     import base64
     import os
 
-    app, core_port, tmp_path = live_core
+    app, core_port, tmp_path, _loop_box = live_core
     proxy = RecordingProxy("127.0.0.1", core_port)
     proxy.start()
     try:

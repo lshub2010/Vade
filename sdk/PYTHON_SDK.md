@@ -201,7 +201,7 @@ Core, not the module, decides `OVERLOADED`.
 | Argument validation / typed errors | ✅ | ✅ |
 | Manifest generation | ✅ (`--print-manifest`) | ✅ (same function) |
 | Approval (`turn.approval_required`) | ❌ — nothing to approve against | ✅ (core policy) |
-| Event broadcast (`module/event`, `events/deliver`) | ❌ | ✅ |
+| Event broadcast (`module/event`, `events/deliver`) | ❌ — `module/event` is declared but unimplemented (core has no handler; see `schema/rpc.json` notes) | ✅ (`events/subscribe` only) |
 | Heartbeat, drain, `tools/cancel`, reconnect | ❌ | ✅ |
 | `replace_tools` against a live table | local swap only | `capabilities.update`, core decides |
 

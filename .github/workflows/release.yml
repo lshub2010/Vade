@@ -10,12 +10,18 @@ name: Release
 on:
   push:
     tags:
-      - "v0.1.0-beta"
-      - "v0.1.0-beta.*"
+      # 通用规则，不写死任何版本：发 0.2.0 / 1.0.0 都不用再改这个文件。
+      # GitHub 的 tag 通配符里 `*` 跨 `.` 但不跨 `/`，所以这两条各管一半：
+      #   v*.*.*    正式版：v0.2.0、v1.0.0
+      #   v*.*.*-*  预发布：v0.2.0-beta.1、v0.2.0-rc.1
+      # 两条都要，少一条就有一类 tag 静默不触发。
+      # 不要收窄成 `v*`：那会连 `v1`、`vault` 这种 tag 一起触发。
+      - "v*.*.*"
+      - "v*.*.*-*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "existing tag, e.g. v0.1.0-beta.1"
+        description: "existing tag, e.g. v0.2.0 or v0.2.0-beta.1"
         required: true
         type: string
 
@@ -89,10 +95,110 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  # 7 个模块 wheel 的 pyproject 都写死 `vade-sdk==0.1.*`，而这份 release
+  # 以前从不构建 vade-sdk，PyPI 上也没有同名包（/pypi/vade-sdk/json 是 404）。
+  # 后果不是理论风险：下载 release 里的 echo_module-1.0.0-py3-none-any.whl
+  # 在干净环境里装不上——
+  #   ERROR: Could not find a version that satisfies the requirement vade-sdk==0.1.*
+  # 所以 sdk 必须排在 modules 之前，并随同一个 release 发出去。
+  sdk:
+    name: sdk / wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tooling
+        run: python -m pip install -U pip build packaging
+      - name: Derive a PEP 440 version from the release tag
+        id: ver
+        env:
+          # 模块仓钉的区间；sdk 版本掉出这个区间就没人能装。
+          MODULE_PIN: "==0.1.*"
+        run: |
+          # tag `v0.1.0-beta.3` 不是合法 PEP 440，不能直接当版本号。
+          # 用「基础版本 + 本地版本段」表达预发布：0.1.0 -> 0.1.0+b03。
+          # 为什么不是 `0.1.0b3`（hatch-vcs 从 tag 推导的自然结果）：模块依赖
+          # 是 `vade-sdk==0.1.*`，而 pip 对 pre-release 默认不认这个匹配——
+          # 实测 pip 24.0 报 "No matching distribution found for vade-sdk==0.1.*
+          # (from versions: 0.1.0b3)"，只有加 --pre 才能装（uv 反而能装，
+          # 两个安装器行为不一致）。本地版本段 `+bNN` 在 pip 和 uv 下都能解析，
+          # 且每个 beta 拿到不同文件名，升级路径清楚。
+          # 补零到两位是因为本地版本段按字符串比较：+b12 会排在 +b3 之前。
+          tag="${RELEASE_TAG#v}"
+          base="${tag%%-*}"
+          suffix=""
+          case "$tag" in
+            *-beta)   suffix="b00" ;;
+            *-beta.*)
+              n="${tag##*-beta.}"
+              # 只认纯数字：`-beta.3.1` 这种形状该由人来决定版本号，别猜一个出来。
+              [[ "$n" =~ ^[0-9]+$ ]] || {
+                echo "无法从 tag '$RELEASE_TAG' 推导 sdk 版本：beta 编号必须是纯数字" >&2
+                exit 1
+              }
+              suffix="$(printf 'b%02d' "$n")"
+              ;;
+          esac
+          version="$base"
+          [ -n "$suffix" ] && version="${base}+${suffix}"
+          python -c "
+          import sys
+          from packaging.specifiers import SpecifierSet
+          from packaging.version import Version
+          ver = sys.argv[1]
+          Version(ver)  # 不是合法 PEP 440 就在这里炸，别发一个装不上的 wheel
+          if not SpecifierSet(sys.argv[2]).contains(ver):
+              sys.exit(f'{ver} 不在模块依赖的 {sys.argv[2]} 区间内，先升级模块仓的 pin')
+          " "$version" "$MODULE_PIN"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sdk version: $version"
+      - name: Stamp the derived version into the package
+        env:
+          SDK_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          # 版本号只有一处真相：CI 从 tag 推导，同时写进 pyproject 与
+          # `vade_sdk.__version__`，否则 wheel 会自报一个和文件名不符的版本。
+          sed -i "s/^version = \"0\.1\.0\"/version = \"${SDK_VERSION}\"/" sdk/python/pyproject.toml
+          sed -i "s/^__version__ = \"0\.1\.0\"/__version__ = \"${SDK_VERSION}\"/" sdk/python/vade_sdk/__init__.py
+          # sed 没命中说明源码里的字面量被改过；宁可这里红，也不要发一个
+          # 版本号没跟着 tag 走的 wheel。
+          grep -qx "version = \"${SDK_VERSION}\"" sdk/python/pyproject.toml
+          grep -qx "__version__ = \"${SDK_VERSION}\"" sdk/python/vade_sdk/__init__.py
+      - name: Build sdk wheel
+        run: |
+          cd sdk/python
+          python -m build --outdir ../../dist
+          ls -lh ../../dist
+      - name: Verify the wheel installs and imports on a bare Python
+        env:
+          SDK_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          test -f "dist/vade_sdk-${SDK_VERSION}-py3-none-any.whl"
+          python -m venv /tmp/verify
+          # --no-index：sdk 声明零硬依赖，必须能在不联网的裸 Python 上装起来。
+          /tmp/verify/bin/pip install --no-index "dist/vade_sdk-${SDK_VERSION}-py3-none-any.whl"
+          /tmp/verify/bin/python -c "
+          import vade_sdk
+          print('sdk import ok', vade_sdk.__version__)
+          assert vade_sdk.__version__ == '${SDK_VERSION}', vade_sdk.__version__
+          "
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk
+          path: dist/*
+          if-no-files-found: error
+
   modules:
     name: module / ${{ matrix.module }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # needs: 让模块构建拿到 sdk 的 artifact，并在发版前就证明依赖可解析。
+    needs: sdk
     strategy:
       fail-fast: false
       matrix:
@@ -101,15 +207,43 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk
+          path: sdk-dist
       - name: Build wheel from the matching module tag
         run: |
           git clone --depth 1 --branch "$RELEASE_TAG" \
             "https://github.com/lshub2010/vade-module-${{ matrix.module }}.git" src
           python -m pip install -U pip build
+          # 把这版 sdk 装进构建解释器：模块 pyproject 要求 vade-sdk==0.1.*，
+          # 依赖解析不了就没法构建（也复现用户看到的那条报错）。
+          python -m pip install --no-index --find-links sdk-dist vade-sdk
           cd src
           python -m build --outdir ../dist
           cp manifest.json ../dist/
           ls -lh ../dist
+      - name: Verify the module wheel resolves against the released sdk
+        run: |
+          # 这一步才是「发布产物可安装」的真证据：干净 venv、只用本地产物、
+          # 不访问任何 index，等价于用户下载 release 后装模块 wheel 的过程。
+          python -m venv /tmp/module-verify
+          /tmp/module-verify/bin/pip install --no-index \
+            --find-links dist --find-links sdk-dist \
+            "${{ matrix.module }}-module"
+          # 顶层包名不都是 <name>_module（mcp-bridge 装的是 mcp_bridge），
+          # 从 dist-info 的 top_level.txt 读，别硬编码。
+          /tmp/module-verify/bin/python -c '
+          import importlib, importlib.metadata as md, sys
+          name = sys.argv[1]
+          dist = md.distribution(name)
+          tops = (dist.read_text("top_level.txt") or "").split()
+          for t in tops:
+              importlib.import_module(t)
+          print("import ok:", name, dist.version, "| top-level:", tops)
+          print("vade-sdk resolved to", md.version("vade-sdk"))
+          ' "${{ matrix.module }}-module"
+          /tmp/module-verify/bin/pip check
       - uses: actions/upload-artifact@v4
         with:
           name: module-${{ matrix.module }}
@@ -138,7 +272,7 @@ jobs:
 
   publish:
     name: publish release
-    needs: [core, modules, client]
+    needs: [core, sdk, modules, client]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,6 +281,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+      - name: Resolve release notes
+        id: notes
+        run: |
+          # body_path 跟着 tag 走，不写死版本：新版本要建 docs/release/<tag>.md
+          # （如 v0.2.0 -> docs/release/v0.2.0.md）。
+          # 早期是去掉 v 前缀的命名（docs/release/0.1.0-beta.md），保留回退，
+          # 免得重跑老 tag 的 release 时找不到文件。
+          primary="docs/release/${RELEASE_TAG}.md"
+          legacy="docs/release/${RELEASE_TAG#v}.md"
+          if [ -f "$primary" ]; then
+            echo "body_path=$primary" >> "$GITHUB_OUTPUT"
+            echo "release notes: $primary"
+          elif [ -f "$legacy" ]; then
+            echo "body_path=$legacy" >> "$GITHUB_OUTPUT"
+            echo "release notes: $legacy (legacy name, no v prefix)"
+          else
+            # 宁可这里红：没有笔记就发出去的 release 页面是空的，没人会回头补。
+            echo "缺 release 笔记：需要 $primary（或旧命名 $legacy）。发版前先建 docs/release/${RELEASE_TAG}.md" >&2
+            exit 1
+          fi
       - name: Flatten and checksum
         run: |
           # Module artifacts each call their manifest `manifest.json`; prefix it
@@ -163,12 +317,29 @@ jobs:
           cd dist
           find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
           ls -lh
+      - name: Decide prerelease flag
+        id: pre
+        run: |
+          # prerelease 标记跟着 tag 形状走，不写死：
+          #   v0.2.0-beta.1 / v0.2.0-rc.1（含 `-`）→ 预发布
+          #   v0.2.0 / v1.0.0（不含 `-`）        → 正式版，出现在仓库首页 Latest release
+          tag="${RELEASE_TAG}"
+          if [[ "$tag" == *-* ]]; then
+            pre=true
+          else
+            pre=false
+          fi
+          echo "tag=$tag prerelease=$pre"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Vade ${{ env.RELEASE_TAG }}
-          prerelease: true
-          body_path: docs/release/${{ env.RELEASE_TAG }}.md
+          # 字符串 "true"/"false"：GitHub Actions 的 input 一律是字符串，
+          # action 内部转布尔。不要写成 `== 'true'` 的表达式，那会把表达式
+          # 当字面量传下去。
+          prerelease: ${{ steps.pre.outputs.prerelease }}
+          body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: false
           fail_on_unmatched_files: true
           files: dist/*

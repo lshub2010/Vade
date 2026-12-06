@@ -255,6 +255,14 @@ class AdminConfig:
             refresh_ttl_s=int(app.config.get("admin.refresh_ttl_s", 30 * 86_400)),
             version=str(app.config.get("core.version", "1.0.0")),
             e2e_enabled=bool(app.config.get("e2e.enabled", False)),
+            # 远端策略。两个键此前**从未被读过**：`allow_remote_readonly` 恒为
+            # dataclass 默认值 True，`remote_writes_require_device` 更是全仓零
+            # 读取点。产品决策「允许手机连管理面」落地后，这两条就是远端边界
+            # 本身，配置写了不生效比没这个配置更危险 —— 它让人以为防线在那儿。
+            allow_remote_readonly=bool(app.config.get("admin.allow_remote_readonly", True)),
+            remote_writes_require_device=bool(
+                app.config.get("admin.remote_writes_require_device", True)
+            ),
         )
 
 

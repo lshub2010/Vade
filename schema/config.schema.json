@@ -12,8 +12,21 @@
     "status": "frozen",
     "frozen_at": "2026-11-13",
     "owner": "C2",
-    "consumers": ["C3", "C3b", "C5a", "M4a", "M4b", "F1"],
-    "merge_order": ["cli", "env", "overrides", "toml", "defaults"],
+    "consumers": [
+      "C3",
+      "C3b",
+      "C5a",
+      "M4a",
+      "M4b",
+      "F1"
+    ],
+    "merge_order": [
+      "cli",
+      "env",
+      "overrides",
+      "toml",
+      "defaults"
+    ],
     "merge_order_note": "Later entries are overridden by earlier ones: CLI > env > data/config.overrides.json > core.toml > defaults.",
     "env_prefix": "VADE_",
     "env_nesting": "__",
@@ -22,11 +35,16 @@
     "overrides_note": "Written by the admin page only. Never written back into core.toml: upgrades would clobber it, diffs and audit would lie. C2 only reads and validates it.",
     "secrets_rule": "Secret-bearing keys accept an ENV VAR NAME only (e.g. api_key_env = \"OPENAI_API_KEY\"), never a literal. A literal `sk-...` in core.toml aborts startup.",
     "unknown_key_rule": "Any key not present in this schema -> UNKNOWN_CONFIG_KEY and abort startup (typos must not fall back to defaults).",
-    "apply_values": ["hot", "restart"],
+    "apply_values": [
+      "hot",
+      "restart"
+    ],
     "config_changed": {
       "audit_event": "config.changed",
       "payload": {
-        "keys": ["string (dotted path)"],
+        "keys": [
+          "string (dotted path)"
+        ],
         "apply": "hot|restart",
         "actor": "string (admin user id or 'cli')",
         "source": "overrides|cli|env",
@@ -39,7 +57,9 @@
       {
         "contract": "C-18",
         "version": "1.2.0",
-        "fields": ["modules"],
+        "fields": [
+          "modules"
+        ],
         "doc": "docs/rfc/RFC-0018-module-config.md",
         "why": "RFC-0018 registered the wire (`module/config` in C-05, `capabilities.config` in C-03) but stopped at the config SOURCE: with no `[modules]` table, `App.module_config()` could only answer `{}`, `push_module_config` returned before its first send, and the channel was dead in a real deployment (acceptance A9 unreachable). This block is that source. Append-only: no existing section, key, default or apply mode is renamed or retyped; a `core.toml` with no `[modules]` table loads byte-for-byte as before (`default: {}`) and every pre-RFC-0018 module keeps its own environment. Only the table NAME is dynamic — `patternProperties` keyed by C-03's module_id — so a typo'd module id is refused at startup instead of becoming a setting no module reads."
       }
@@ -50,44 +70,266 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "listen": {"type": "string", "default": "127.0.0.1:8443", "x-vade": {"apply": "restart", "owner": "C2", "pattern": "^[^:]+:[0-9]{1,5}$"}},
-        "admin_host": {"type": "string", "default": "127.0.0.1:8444", "x-vade": {"apply": "restart", "owner": "C5a"}},
-        "data_dir": {"type": "string", "default": "./data", "x-vade": {"apply": "restart", "owner": "C2"}},
-        "log_level": {"type": "string", "enum": ["debug", "info", "warning", "error"], "default": "info", "x-vade": {"apply": "hot", "owner": "C2"}},
-        "heartbeat_interval_s": {"type": "number", "minimum": 1, "maximum": 120, "default": 10, "x-vade": {"apply": "restart", "owner": "C2"}},
-        "handshake_timeout_s": {"type": "number", "minimum": 1, "maximum": 60, "default": 5, "x-vade": {"apply": "restart", "owner": "C2"}},
-        "send_queue_frames": {"type": "integer", "minimum": 8, "maximum": 4096, "default": 256, "x-vade": {"apply": "restart", "owner": "C2"}},
-        "rekey_after_s": {"type": "integer", "minimum": 60, "default": 86400, "x-vade": {"apply": "restart", "owner": "C2"}},
-        "rekey_after_bytes": {"type": "integer", "minimum": 1048576, "default": 1073741824, "x-vade": {"apply": "restart", "owner": "C2"}},
-        "rekey_after_frames": {"type": "integer", "minimum": 1024, "default": 1048576, "x-vade": {"apply": "restart", "owner": "C2"}}
+        "listen": {
+          "type": "string",
+          "default": "127.0.0.1:8443",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "pattern": "^[^:]+:[0-9]{1,5}$"
+          }
+        },
+        "admin_host": {
+          "type": "string",
+          "default": "127.0.0.1:8444",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          }
+        },
+        "data_dir": {
+          "type": "string",
+          "default": "./data",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        },
+        "log_level": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "warning",
+            "error"
+          ],
+          "default": "info",
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2"
+          }
+        },
+        "heartbeat_interval_s": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 120,
+          "default": 10,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        },
+        "handshake_timeout_s": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 5,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        },
+        "send_queue_frames": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 4096,
+          "default": 256,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        },
+        "rekey_after_s": {
+          "type": "integer",
+          "minimum": 60,
+          "default": 86400,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        },
+        "rekey_after_bytes": {
+          "type": "integer",
+          "minimum": 1048576,
+          "default": 1073741824,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        },
+        "rekey_after_frames": {
+          "type": "integer",
+          "minimum": 1024,
+          "default": 1048576,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        }
+      }
+    },
+    "admin": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "管理面（/admin）策略。core 与 admin 共用进程、各自监听一个端口；这里只管管理面。",
+      "properties": {
+        "allowed_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Host 头允许表。远端访问时**必须**把实际的 host:port 加进来，否则每个请求都是 403 ORIGIN_MISMATCH。空数组（默认）= 只允许 core.admin_host 与 127.0.0.1/localhost 回环。",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          },
+          "default": []
+        },
+        "access_ttl_s": {
+          "type": "integer",
+          "minimum": 60,
+          "default": 900,
+          "description": "access token 有效期（秒）。",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          }
+        },
+        "refresh_ttl_s": {
+          "type": "integer",
+          "minimum": 60,
+          "default": 2592000,
+          "description": "refresh token 有效期（秒），默认 30 天。",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          }
+        },
+        "allow_remote_readonly": {
+          "type": "boolean",
+          "default": true,
+          "description": "允许非 loopback 来源用密码登录（拿到的是只读 browser 会话）。false = 远端密码登录直接 401。写权限不由此项控制：browser 恒只读，写必须走设备绑定的 Bearer。",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          }
+        },
+        "remote_writes_require_device": {
+          "type": "boolean",
+          "default": true,
+          "description": "保留项：声明「远端写必须设备绑定」。当前写权限由会话模式决定（browser 恒只读），此项暂无独立分支；置 false 不会让 browser 变可写。",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          }
+        }
       }
     },
     "tls": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "cert": {"type": ["string", "null"], "default": null, "x-vade": {"apply": "restart", "owner": "C2", "note": "null = auto-generated self-signed; loopback only."}},
-        "key": {"type": ["string", "null"], "default": null, "x-vade": {"apply": "restart", "owner": "C2"}},
-        "spki_pin": {"type": ["string", "null"], "default": null, "x-vade": {"apply": "restart", "owner": "C2", "pattern": "^[0-9a-f]{16,64}$"}},
-        "san": {"type": "array", "items": {"type": "string"}, "default": [], "x-vade": {"apply": "restart", "owner": "C2"}}
+        "cert": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "null = auto-generated self-signed; loopback only."
+          }
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        },
+        "spki_pin": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "pattern": "^[0-9a-f]{16,64}$"
+          }
+        },
+        "san": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2"
+          }
+        }
       }
     },
     "policy": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "approval_timeout_s": {"type": "integer", "minimum": 5, "maximum": 3600, "default": 60, "x-vade": {"apply": "hot", "owner": "C5a"}},
-        "max_steps": {"type": "integer", "minimum": 1, "maximum": 500, "default": 40, "x-vade": {"apply": "hot", "owner": "C3"}},
-        "max_tool_result_tokens": {"type": "integer", "minimum": 128, "maximum": 200000, "default": 4000, "x-vade": {"apply": "hot", "owner": "C3"}},
+        "approval_timeout_s": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600,
+          "default": 60,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a"
+          }
+        },
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 40,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        },
+        "max_tool_result_tokens": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 200000,
+          "default": 4000,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        },
         "tool_risk": {
           "type": "object",
           "description": "Risk adjudication table keyed by module_id then tool name. Anything absent is `high`. Values may only raise the manifest-declared risk; shell / fs.write / fs.delete / *forget* have a hard-coded floor of `high` that this table cannot lower.",
           "default": {},
           "additionalProperties": {
             "type": "object",
-            "additionalProperties": {"type": "string", "enum": ["low", "medium", "high"]}
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            }
           },
-          "x-vade": {"apply": "hot", "owner": "C5a"}
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a"
+          }
         }
       }
     },
@@ -98,7 +340,10 @@
       "properties": {
         "injection": {
           "type": "string",
-          "enum": ["legacy", "layered"],
+          "enum": [
+            "legacy",
+            "layered"
+          ],
           "default": "legacy",
           "x-vade": {
             "apply": "restart",
@@ -115,7 +360,9 @@
       "properties": {
         "hot": {
           "type": "array",
-          "items": {"type": "string"},
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "x-vade": {
             "apply": "restart",
@@ -140,8 +387,24 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "retention_days": {"type": "integer", "minimum": 1, "maximum": 3650, "default": 30, "x-vade": {"apply": "restart", "owner": "C5a"}},
-        "path": {"type": "string", "default": "data/audit.sqlite3", "x-vade": {"apply": "restart", "owner": "C5a"}}
+        "retention_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650,
+          "default": 30,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          }
+        },
+        "path": {
+          "type": "string",
+          "default": "data/audit.sqlite3",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C5a"
+          }
+        }
       }
     },
     "server": {
@@ -150,15 +413,31 @@
       "properties": {
         "ui_origins": {
           "type": "array",
-          "items": {"type": "string", "pattern": "^https?://[^/]+$"},
+          "items": {
+            "type": "string",
+            "pattern": "^https?://[^/]+$"
+          },
           "default": [],
-          "x-vade": {"apply": "restart", "owner": "C2", "note": "Exact-match CORS allowlist for /ui/session. `*` is forbidden. Empty = emit no CORS headers. Each origin's host must be in listen_hosts or startup is refused."}
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "Exact-match CORS allowlist for /ui/session. `*` is forbidden. Empty = emit no CORS headers. Each origin's host must be in listen_hosts or startup is refused."
+          }
         },
         "listen_hosts": {
           "type": "array",
-          "items": {"type": "string"},
-          "default": ["127.0.0.1", "localhost"],
-          "x-vade": {"apply": "restart", "owner": "C2", "note": "Accepted Host header names on the data plane. One listener, several DNS names — do not start two listeners for these."}
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "127.0.0.1",
+            "localhost"
+          ],
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "Accepted Host header names on the data plane. One listener, several DNS names — do not start two listeners for these."
+          }
         }
       }
     },
@@ -167,35 +446,198 @@
       "additionalProperties": false,
       "description": "RFC-0004 attachment upload channel (`/ui/blob*`). Additive to C-18 1.0.0; the root stays additionalProperties:false, so a typo here is UNKNOWN_CONFIG_KEY at startup rather than a silent default.",
       "properties": {
-        "enabled": {"type": "boolean", "default": true, "x-vade": {"apply": "restart", "owner": "C2", "note": "false => /ui/blob* is 404 (the route does not exist) and ui/submit refuses image/file parts."}},
-        "max_bytes": {"type": "integer", "minimum": 1024, "default": 104857600, "x-vade": {"apply": "restart", "owner": "C2", "note": "Hard per-file ceiling (100 MiB). 413 data.field=size."}},
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "false => /ui/blob* is 404 (the route does not exist) and ui/submit refuses image/file parts."
+          }
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "default": 104857600,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "Hard per-file ceiling (100 MiB). 413 data.field=size."
+          }
+        },
         "image": {
           "type": "object",
           "additionalProperties": false,
-          "default": {"max_bytes": 5242880, "max_edge": 2048, "max_pixels": 4194304},
+          "default": {
+            "max_bytes": 5242880,
+            "max_edge": 2048,
+            "max_pixels": 4194304
+          },
           "properties": {
-            "max_bytes": {"type": "integer", "minimum": 1024, "default": 5242880, "x-vade": {"apply": "restart", "owner": "C2", "note": "D96: 5 MiB after client compression, not the original pick."}},
-            "max_edge": {"type": "integer", "minimum": 16, "maximum": 8192, "default": 2048, "x-vade": {"apply": "restart", "owner": "C2"}},
-            "max_pixels": {"type": "integer", "minimum": 1024, "default": 4194304, "x-vade": {"apply": "restart", "owner": "C2", "note": "Decode-bomb ceiling: width*height from the header, checked before any decode."}}
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "default": 5242880,
+              "x-vade": {
+                "apply": "restart",
+                "owner": "C2",
+                "note": "D96: 5 MiB after client compression, not the original pick."
+              }
+            },
+            "max_edge": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 8192,
+              "default": 2048,
+              "x-vade": {
+                "apply": "restart",
+                "owner": "C2"
+              }
+            },
+            "max_pixels": {
+              "type": "integer",
+              "minimum": 1024,
+              "default": 4194304,
+              "x-vade": {
+                "apply": "restart",
+                "owner": "C2",
+                "note": "Decode-bomb ceiling: width*height from the header, checked before any decode."
+              }
+            }
           }
         },
-        "part_size": {"type": "integer", "minimum": 65536, "default": 10485760, "x-vade": {"apply": "restart", "owner": "C2", "note": "Part ceiling; the client may propose less, the server clamps to [5 MiB, this]. Body max is part_size + 1 KiB."}},
-        "part_max_concurrent": {"type": "integer", "minimum": 1, "maximum": 16, "default": 3, "x-vade": {"apply": "hot", "owner": "C2", "note": "FR-8.39: three parallel parts. Over the limit is 429 OVERLOADED, not a conflict."}},
-        "max_per_turn": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10, "x-vade": {"apply": "hot", "owner": "C3", "note": "ui/submit part count (FR-8.41); 20 is the schema hard cap."}},
-        "text_max_chars": {"type": "integer", "minimum": 1, "default": 32000, "x-vade": {"apply": "hot", "owner": "C3", "note": "FR-8.45 per-turn text ceiling."}},
-        "ttl_hours": {"type": "number", "minimum": 0, "default": 1, "x-vade": {"apply": "restart", "owner": "C2", "note": "Unpinned blob TTL. Pinned blobs never expire (§4.7)."}},
-        "upload_idle_ttl_min": {"type": "number", "minimum": 1, "default": 15, "x-vade": {"apply": "hot", "owner": "C2", "note": "An open upload with no new part for this long is 404 and its temp file is collected."}},
-        "quota_bytes": {"type": "integer", "minimum": 1048576, "default": 2147483648, "x-vade": {"apply": "hot", "owner": "C2", "note": "Per device, committed + open uploads. The temp area is a quarter of it. 413 data.reason=quota|tmp_quota."}},
-        "gc_interval_s": {"type": "number", "minimum": 10, "default": 60, "x-vade": {"apply": "hot", "owner": "C2", "note": "Sweeper period; the GC lease is twice this."}},
-        "thumb_px": {"type": "integer", "minimum": 64, "maximum": 1024, "default": 320, "x-vade": {"apply": "hot", "owner": "C2", "note": "`?v=thumb` long edge; derived lazily and never part of dedupe."}},
-        "read_scope": {"type": "string", "enum": ["core", "device"], "default": "core", "x-vade": {"apply": "hot", "owner": "C2", "note": "core = any authenticated principal may read (multi-device history); device = uploader only, cross-device is 403 PERMISSION_DENIED."}},
+        "part_size": {
+          "type": "integer",
+          "minimum": 65536,
+          "default": 10485760,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "Part ceiling; the client may propose less, the server clamps to [5 MiB, this]. Body max is part_size + 1 KiB."
+          }
+        },
+        "part_max_concurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 3,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2",
+            "note": "FR-8.39: three parallel parts. Over the limit is 429 OVERLOADED, not a conflict."
+          }
+        },
+        "max_per_turn": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 10,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "ui/submit part count (FR-8.41); 20 is the schema hard cap."
+          }
+        },
+        "text_max_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 32000,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "FR-8.45 per-turn text ceiling."
+          }
+        },
+        "ttl_hours": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "Unpinned blob TTL. Pinned blobs never expire (§4.7)."
+          }
+        },
+        "upload_idle_ttl_min": {
+          "type": "number",
+          "minimum": 1,
+          "default": 15,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2",
+            "note": "An open upload with no new part for this long is 404 and its temp file is collected."
+          }
+        },
+        "quota_bytes": {
+          "type": "integer",
+          "minimum": 1048576,
+          "default": 2147483648,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2",
+            "note": "Per device, committed + open uploads. The temp area is a quarter of it. 413 data.reason=quota|tmp_quota."
+          }
+        },
+        "gc_interval_s": {
+          "type": "number",
+          "minimum": 10,
+          "default": 60,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2",
+            "note": "Sweeper period; the GC lease is twice this."
+          }
+        },
+        "thumb_px": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024,
+          "default": 320,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2",
+            "note": "`?v=thumb` long edge; derived lazily and never part of dedupe."
+          }
+        },
+        "read_scope": {
+          "type": "string",
+          "enum": [
+            "core",
+            "device"
+          ],
+          "default": "core",
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C2",
+            "note": "core = any authenticated principal may read (multi-device history); device = uploader only, cross-device is 403 PERMISSION_DENIED."
+          }
+        },
         "scan": {
           "type": "object",
           "additionalProperties": false,
-          "default": {"enabled": false, "command": ""},
+          "default": {
+            "enabled": false,
+            "command": ""
+          },
           "properties": {
-            "enabled": {"type": "boolean", "default": false, "x-vade": {"apply": "restart", "owner": "C2", "note": "complete returns status=scanning; HEAD carries scan=pending|clean|infected. Off by default: single-user self-hosting."}},
-            "command": {"type": "string", "default": "", "x-vade": {"apply": "restart", "owner": "C2", "note": "Executable plus args; the blob path is appended. Exit 0 = clean, 1 = infected (file removed)."}}
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "x-vade": {
+                "apply": "restart",
+                "owner": "C2",
+                "note": "complete returns status=scanning; HEAD carries scan=pending|clean|infected. Off by default: single-user self-hosting."
+              }
+            },
+            "command": {
+              "type": "string",
+              "default": "",
+              "x-vade": {
+                "apply": "restart",
+                "owner": "C2",
+                "note": "Executable plus args; the blob path is appended. Exit 0 = clean, 1 = infected (file removed)."
+              }
+            }
           }
         }
       }
@@ -205,19 +647,147 @@
       "additionalProperties": false,
       "description": "RFC-0007 §9.4 — subagents and background jobs ([tasks]). Additive to C-18 1.0.0, following the [attach] precedent; the root stays additionalProperties:false, so a typo here is UNKNOWN_CONFIG_KEY at startup rather than a silent default. `max_depth` MUST be >= `ui_fold_depth + 1` (otherwise FR-8.57's four-level fold cannot be constructed) and `cancel_grace_ms` MAY NOT exceed 3000 (§6.3's measured ceiling) — both are refused at startup.",
       "properties": {
-        "max_concurrent": {"type": "integer", "minimum": 1, "maximum": 64, "default": 8, "x-vade": {"apply": "hot", "owner": "C3", "note": "Per-session ceiling for subagents + jobs combined. The 9th live task is OVERLOADED with data.retry_after."}},
-        "max_depth": {"type": "integer", "minimum": 1, "maximum": 16, "default": 4, "x-vade": {"apply": "restart", "owner": "C3", "note": "Nesting ceiling; must be >= ui_fold_depth + 1. Deeper spawns are INVALID_ARGUMENT data.field=depth."}},
-        "ui_fold_depth": {"type": "integer", "minimum": 0, "maximum": 16, "default": 3, "x-vade": {"apply": "hot", "owner": "C3", "note": "Client fold threshold, served by core so all three clients fold at the same level."}},
-        "history_limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "x-vade": {"apply": "hot", "owner": "C3", "note": "FR-8.62 'most recent N' default for task/list."}},
-        "snapshot_finished": {"type": "integer", "minimum": 0, "maximum": 200, "default": 20, "x-vade": {"apply": "hot", "owner": "C3", "note": "How many terminal tasks ride in ui/attach's snapshot.tasks; the rest are paged with task/list (tasks_truncated=true)."}},
-        "log_lines": {"type": "integer", "minimum": 1, "maximum": 200, "default": 200, "x-vade": {"apply": "hot", "owner": "C3", "note": "Per-call row ceiling for task/log_tail (hard cap 200)."}},
-        "log_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536, "default": 65536, "x-vade": {"apply": "hot", "owner": "C3", "note": "Per-call byte ceiling for task/log_tail (hard cap 65536)."}},
-        "log_ring_lines": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 2000, "x-vade": {"apply": "restart", "owner": "C3", "note": "In-memory ring per task; evicted rows make the next cursor answer lost=true. v1 keeps no on-disk log (Q3)."}},
-        "log_line_chars": {"type": "integer", "minimum": 64, "maximum": 65536, "default": 4096, "x-vade": {"apply": "hot", "owner": "C3", "note": "A longer line is stored truncated and reported as truncated='line'."}},
-        "progress_hz": {"type": "number", "minimum": 0.5, "maximum": 20, "default": 2, "x-vade": {"apply": "hot", "owner": "C3", "note": "FR-8.59: <=2 progress events per second per task, coalesced inside the window (last value wins)."}},
-        "event_burst": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 20, "x-vade": {"apply": "hot", "owner": "C3", "note": "Per-session task-event tap per second. Only task.progress may be dropped when it is hit; state events are never dropped."}},
-        "cancel_grace_ms": {"type": "integer", "minimum": 0, "maximum": 3000, "default": 2000, "x-vade": {"apply": "hot", "owner": "C3", "note": "Cooperative cancel grace before the forced terminal state (forced=true). Values above 3000 are refused at startup: '正在取消…' must not be a permanent UI state."}},
-        "subagent_message": {"type": "boolean", "default": false, "x-vade": {"apply": "restart", "owner": "C3", "note": "v1 is closed: subagent/message answers UNSUPPORTED (§6.4)."}}
+        "max_concurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 8,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Per-session ceiling for subagents + jobs combined. The 9th live task is OVERLOADED with data.retry_after."
+          }
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 4,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "note": "Nesting ceiling; must be >= ui_fold_depth + 1. Deeper spawns are INVALID_ARGUMENT data.field=depth."
+          }
+        },
+        "ui_fold_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16,
+          "default": 3,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Client fold threshold, served by core so all three clients fold at the same level."
+          }
+        },
+        "history_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "FR-8.62 'most recent N' default for task/list."
+          }
+        },
+        "snapshot_finished": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200,
+          "default": 20,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "How many terminal tasks ride in ui/attach's snapshot.tasks; the rest are paged with task/list (tasks_truncated=true)."
+          }
+        },
+        "log_lines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 200,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Per-call row ceiling for task/log_tail (hard cap 200)."
+          }
+        },
+        "log_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65536,
+          "default": 65536,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Per-call byte ceiling for task/log_tail (hard cap 65536)."
+          }
+        },
+        "log_ring_lines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000,
+          "default": 2000,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "note": "In-memory ring per task; evicted rows make the next cursor answer lost=true. v1 keeps no on-disk log (Q3)."
+          }
+        },
+        "log_line_chars": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 65536,
+          "default": 4096,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "A longer line is stored truncated and reported as truncated='line'."
+          }
+        },
+        "progress_hz": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 20,
+          "default": 2,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "FR-8.59: <=2 progress events per second per task, coalesced inside the window (last value wins)."
+          }
+        },
+        "event_burst": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 20,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Per-session task-event tap per second. Only task.progress may be dropped when it is hit; state events are never dropped."
+          }
+        },
+        "cancel_grace_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3000,
+          "default": 2000,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Cooperative cancel grace before the forced terminal state (forced=true). Values above 3000 are refused at startup: '正在取消…' must not be a permanent UI state."
+          }
+        },
+        "subagent_message": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "note": "v1 is closed: subagent/message answers UNSUPPORTED (§6.4)."
+          }
+        }
       }
     },
     "ui": {
@@ -275,67 +845,380 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "allow_all": {"type": "boolean", "default": false, "x-vade": {"apply": "restart", "owner": "C2", "note": "Allows the AllowAll policy (skips approvals). Production must refuse to start without policy/audit components regardless of this flag."}},
-        "allow_missing_components": {"type": "boolean", "default": false, "x-vade": {"apply": "restart", "owner": "C2", "note": "Inverse of strict component discovery: false => missing session/policy/audit aborts startup (fail-closed)."}}
+        "allow_all": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "Allows the AllowAll policy (skips approvals). Production must refuse to start without policy/audit components regardless of this flag."
+          }
+        },
+        "allow_missing_components": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C2",
+            "note": "Inverse of strict component discovery: false => missing session/policy/audit aborts startup (fail-closed)."
+          }
+        }
       }
     },
     "memory": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "global_capacity": {"type": "integer", "minimum": 1, "default": 5000, "x-vade": {"apply": "restart", "owner": "M4a"}},
-        "session_capacity": {"type": "integer", "minimum": 1, "default": 200, "x-vade": {"apply": "hot", "owner": "M4a"}},
-        "session_inject_char_limit": {"type": "integer", "minimum": 0, "default": 4200, "x-vade": {"apply": "hot", "owner": "M4a", "note": "Injection-side budget."}},
-        "recall_k_max": {"type": "integer", "minimum": 1, "default": 20, "x-vade": {"apply": "hot", "owner": "M4a"}},
-        "recall_token_limit": {"type": "integer", "minimum": 64, "default": 800, "x-vade": {"apply": "hot", "owner": "M4a"}},
-        "ttl_days": {"type": "integer", "minimum": 0, "default": 7, "x-vade": {"apply": "restart", "owner": "M4a"}},
-        "embedding_model": {"type": "string", "default": "", "x-vade": {"apply": "restart", "owner": "M4a"}},
-        "embedding_dim": {"type": "integer", "minimum": 1, "default": 1536, "x-vade": {"apply": "restart", "owner": "M4a", "note": "Mismatch with the stored index aborts startup."}}
+        "global_capacity": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5000,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "M4a"
+          }
+        },
+        "session_capacity": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 200,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4a"
+          }
+        },
+        "session_inject_char_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 4200,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4a",
+            "note": "Injection-side budget."
+          }
+        },
+        "recall_k_max": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 20,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4a"
+          }
+        },
+        "recall_token_limit": {
+          "type": "integer",
+          "minimum": 64,
+          "default": 800,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4a"
+          }
+        },
+        "ttl_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 7,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "M4a"
+          }
+        },
+        "embedding_model": {
+          "type": "string",
+          "default": "",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "M4a"
+          }
+        },
+        "embedding_dim": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1536,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "M4a",
+            "note": "Mismatch with the stored index aborts startup."
+          }
+        }
       }
     },
     "evolve": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": {"type": "boolean", "default": false, "x-vade": {"apply": "hot", "owner": "M4b", "confirm_required": true}},
-        "allow_transcript": {"type": "boolean", "default": false, "x-vade": {"apply": "hot", "owner": "M4b"}},
-        "allowlist": {"type": "array", "items": {"type": "string"}, "default": [], "x-vade": {"apply": "restart", "owner": "M4b", "note": "module_id + public key fingerprint. `role=evolve` is only honoured for entries here."}},
-        "nudge_interval": {"type": "integer", "minimum": 1, "default": 10, "x-vade": {"apply": "hot", "owner": "M4b", "confirm_required": true}},
-        "flush_min_turns": {"type": "integer", "minimum": 1, "default": 6, "x-vade": {"apply": "hot", "owner": "M4b"}},
-        "session_char_limit": {"type": "integer", "minimum": 0, "default": 4200, "x-vade": {"apply": "hot", "owner": "M4b", "note": "Write-side budget; exceeding it yields MEMORY_FULL."}},
-        "summary_token_ratio": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.05, "x-vade": {"apply": "hot", "owner": "M4b"}},
-        "lesson_confidence_floor": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.6, "x-vade": {"apply": "hot", "owner": "M4b"}},
-        "failure_learning": {"type": "boolean", "default": true, "x-vade": {"apply": "hot", "owner": "M4b"}},
-        "daily_token_budget": {"type": "integer", "minimum": 0, "default": 200000, "x-vade": {"apply": "hot", "owner": "M4b", "confirm_required": true, "note": "0 = unlimited (not recommended)."}},
-        "daily_budget_skills": {"type": "integer", "minimum": 0, "default": 5, "x-vade": {"apply": "hot", "owner": "M4b"}},
-        "session_budget_skills": {"type": "integer", "minimum": 0, "default": 1, "x-vade": {"apply": "hot", "owner": "M4b"}},
-        "redact": {"type": "array", "items": {"type": "string"}, "default": ["tool_args", "file_content"], "x-vade": {"apply": "restart", "owner": "M4b", "note": "Changing this changes the event shape."}},
-        "model": {"type": "string", "default": "cheap", "x-vade": {"apply": "hot", "owner": "M4b"}}
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b",
+            "confirm_required": true
+          }
+        },
+        "allow_transcript": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        },
+        "allowlist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "x-vade": {
+            "apply": "restart",
+            "owner": "M4b",
+            "note": "module_id + public key fingerprint. `role=evolve` is only honoured for entries here."
+          }
+        },
+        "nudge_interval": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b",
+            "confirm_required": true
+          }
+        },
+        "flush_min_turns": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 6,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        },
+        "session_char_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 4200,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b",
+            "note": "Write-side budget; exceeding it yields MEMORY_FULL."
+          }
+        },
+        "summary_token_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.05,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        },
+        "lesson_confidence_floor": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.6,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        },
+        "failure_learning": {
+          "type": "boolean",
+          "default": true,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        },
+        "daily_token_budget": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 200000,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b",
+            "confirm_required": true,
+            "note": "0 = unlimited (not recommended)."
+          }
+        },
+        "daily_budget_skills": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 5,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        },
+        "session_budget_skills": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        },
+        "redact": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "tool_args",
+            "file_content"
+          ],
+          "x-vade": {
+            "apply": "restart",
+            "owner": "M4b",
+            "note": "Changing this changes the event shape."
+          }
+        },
+        "model": {
+          "type": "string",
+          "default": "cheap",
+          "x-vade": {
+            "apply": "hot",
+            "owner": "M4b"
+          }
+        }
       }
     },
     "compaction": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": {"type": "boolean", "default": true, "x-vade": {"apply": "hot", "owner": "C3"}},
-        "threshold": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "x-vade": {"apply": "hot", "owner": "C3"}},
-        "target_ratio": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.2, "x-vade": {"apply": "hot", "owner": "C3"}},
-        "protect_last_n": {"type": "integer", "minimum": 0, "default": 20, "x-vade": {"apply": "hot", "owner": "C3"}},
-        "protect_first_n": {"type": "integer", "minimum": 0, "default": 3, "x-vade": {"apply": "restart", "owner": "C3"}},
-        "tail_mode": {"type": "string", "enum": ["lean", "full"], "default": "lean", "x-vade": {"apply": "restart", "owner": "C3"}},
-        "proactive_prune_tokens": {"type": "integer", "minimum": 0, "default": 0, "x-vade": {"apply": "hot", "owner": "C3", "note": "0 = off."}},
-        "model": {"type": "string", "default": "cheap", "x-vade": {"apply": "hot", "owner": "C3"}}
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        },
+        "target_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.2,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        },
+        "protect_last_n": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 20,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        },
+        "protect_first_n": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3"
+          }
+        },
+        "tail_mode": {
+          "type": "string",
+          "enum": [
+            "lean",
+            "full"
+          ],
+          "default": "lean",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3"
+          }
+        },
+        "proactive_prune_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "0 = off."
+          }
+        },
+        "model": {
+          "type": "string",
+          "default": "cheap",
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        }
       }
     },
     "skills": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "active_limit": {"type": "integer", "minimum": 1, "default": 64, "x-vade": {"apply": "restart", "owner": "C3b"}},
-        "body_max_chars": {"type": "integer", "minimum": 256, "default": 8192, "x-vade": {"apply": "restart", "owner": "C3b"}},
-        "l0_token_budget": {"type": "integer", "minimum": 128, "default": 3000, "x-vade": {"apply": "hot", "owner": "C3b"}},
-        "pending_ttl_days": {"type": "integer", "minimum": 1, "default": 7, "x-vade": {"apply": "restart", "owner": "C3b"}},
-        "auto_approve": {"type": "boolean", "default": false, "x-vade": {"apply": "hot", "owner": "C3b", "note": "core-only setting; modules must not be able to set it."}}
+        "active_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3b"
+          }
+        },
+        "body_max_chars": {
+          "type": "integer",
+          "minimum": 256,
+          "default": 8192,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3b"
+          }
+        },
+        "l0_token_budget": {
+          "type": "integer",
+          "minimum": 128,
+          "default": 3000,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3b"
+          }
+        },
+        "pending_ttl_days": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 7,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3b"
+          }
+        },
+        "auto_approve": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3b",
+            "note": "core-only setting; modules must not be able to set it."
+          }
+        }
       }
     },
     "ask_user": {
@@ -343,12 +1226,64 @@
       "additionalProperties": false,
       "description": "RFC-0008 §8.1/§9.5. Every key is `hot`: it only affects requests made after the change, so no restart and no turn is retroactively re-judged.",
       "properties": {
-        "default_timeout_s": {"type": "integer", "minimum": 5, "maximum": 600, "default": 120, "x-vade": {"apply": "hot", "owner": "C5a"}},
-        "max_timeout_s": {"type": "integer", "minimum": 5, "maximum": 3600, "default": 600, "x-vade": {"apply": "hot", "owner": "C5a"}},
-        "max_free_text_chars": {"type": "integer", "minimum": 1, "maximum": 8000, "default": 8000, "x-vade": {"apply": "hot", "owner": "C5a"}},
-        "max_multi_select": {"type": "integer", "minimum": 1, "maximum": 20, "default": 20, "x-vade": {"apply": "hot", "owner": "C5a"}},
-        "allow_subagents": {"type": "boolean", "default": false, "x-vade": {"apply": "hot", "owner": "C5a", "note": "默认关：一个被派出去的后台代理来审问用户本身就可疑；打开后弹层必须显示来源。"}},
-        "audit_value": {"type": "boolean", "default": false, "x-vade": {"apply": "hot", "owner": "C5a", "note": "保留键（Q5）：v1 即使为 true 也只把 sha256(value) 与长度写进审计，原值永不落库。"}}
+        "default_timeout_s": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 600,
+          "default": 120,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a"
+          }
+        },
+        "max_timeout_s": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600,
+          "default": 600,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a"
+          }
+        },
+        "max_free_text_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8000,
+          "default": 8000,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a"
+          }
+        },
+        "max_multi_select": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 20,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a"
+          }
+        },
+        "allow_subagents": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a",
+            "note": "默认关：一个被派出去的后台代理来审问用户本身就可疑；打开后弹层必须显示来源。"
+          }
+        },
+        "audit_value": {
+          "type": "boolean",
+          "default": false,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C5a",
+            "note": "保留键（Q5）：v1 即使为 true 也只把 sha256(value) 与长度写进审计，原值永不落库。"
+          }
+        }
       }
     },
     "llm": {
@@ -356,14 +1291,76 @@
       "additionalProperties": false,
       "description": "Core-side LLM routing only ([fs]/[bridge] stay in module configs). Secrets are env var NAMES.",
       "properties": {
-        "provider": {"type": "string", "default": "openai_compatible", "x-vade": {"apply": "restart", "owner": "C3"}},
-        "base_url": {"type": "string", "default": "", "x-vade": {"apply": "restart", "owner": "C3"}},
-        "model": {"type": "string", "default": "", "x-vade": {"apply": "hot", "owner": "C3"}},
-        "api_key_env": {"type": "string", "default": "", "x-vade": {"apply": "restart", "owner": "C3", "secret": "env-name-only"}},
-        "model_module": {"type": "string", "default": "", "x-vade": {"apply": "restart", "owner": "C3", "note": "RFC-0005 §7.5. Empty = any `chat` module may serve; non-empty = only that module_id (closes the PROGRESS technical debt where C3 read the key but C-18 rejected it)."}},
-        "fallback_to_builtin": {"type": "boolean", "default": true, "x-vade": {"apply": "restart", "owner": "C3", "note": "RFC-0005 §7.5. Module target offline -> fall back to the builtin provider. An explicit session choice ignores it: the user asked for B, never silently answer with A."}},
-        "default_model": {"type": "string", "default": "", "x-vade": {"apply": "hot", "owner": "C3", "note": "RFC-0005 §7.5. Global default as a full `<provider>/<model>` id; empty = manifest priority decides. Resolved per turn, so pointing at a not-yet-registered module is not a startup error."}},
-        "capabilities": {"type": "object", "default": {}, "additionalProperties": true, "x-vade": {"apply": "restart", "owner": "C3", "note": "RFC-0005 §4.3: builtin model capabilities. Accepted keys: display_name, input_modalities[text|image|audio|file], max_image_bytes, max_image_px (long edge), max_images_per_turn, context_window, supports_tools. Every key is optional; an omitted key is UNKNOWN (null), never false. Validated field-by-field at read time by `vade.llm.capabilities` (bad value -> null, not a startup failure)."}}
+        "provider": {
+          "type": "string",
+          "default": "openai_compatible",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3"
+          }
+        },
+        "base_url": {
+          "type": "string",
+          "default": "",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3"
+          }
+        },
+        "model": {
+          "type": "string",
+          "default": "",
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3"
+          }
+        },
+        "api_key_env": {
+          "type": "string",
+          "default": "",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "secret": "env-name-only"
+          }
+        },
+        "model_module": {
+          "type": "string",
+          "default": "",
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "note": "RFC-0005 §7.5. Empty = any `chat` module may serve; non-empty = only that module_id (closes the PROGRESS technical debt where C3 read the key but C-18 rejected it)."
+          }
+        },
+        "fallback_to_builtin": {
+          "type": "boolean",
+          "default": true,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "note": "RFC-0005 §7.5. Module target offline -> fall back to the builtin provider. An explicit session choice ignores it: the user asked for B, never silently answer with A."
+          }
+        },
+        "default_model": {
+          "type": "string",
+          "default": "",
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "RFC-0005 §7.5. Global default as a full `<provider>/<model>` id; empty = manifest priority decides. Resolved per turn, so pointing at a not-yet-registered module is not a startup error."
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": true,
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "note": "RFC-0005 §4.3: builtin model capabilities. Accepted keys: display_name, input_modalities[text|image|audio|file], max_image_bytes, max_image_px (long edge), max_images_per_turn, context_window, supports_tools. Every key is optional; an omitted key is UNKNOWN (null), never false. Validated field-by-field at read time by `vade.llm.capabilities` (bad value -> null, not a startup failure)."
+          }
+        }
       }
     },
     "usage": {
@@ -371,12 +1368,68 @@
       "additionalProperties": false,
       "description": "RFC-0005 §6.4 usage budgets. Deliberately separate from [evolve].daily_token_budget: that one only gates the self-evolution trigger and reads purpose=\"evolve\" rows; these gate chat turns and read purpose=\"chat\" (+ aux when include_aux). Both share the audit trail but never each other's filter.",
       "properties": {
-        "enabled": {"type": "boolean", "default": true, "x-vade": {"apply": "hot", "owner": "C3", "note": "false = keep accounting, stop emitting usage.budget and stop refusing turns."}},
-        "session_tokens": {"type": "integer", "minimum": 0, "default": 0, "x-vade": {"apply": "hot", "owner": "C3", "note": "Per-session total token budget; 0 = off."}},
-        "daily_tokens": {"type": "integer", "minimum": 0, "default": 0, "x-vade": {"apply": "hot", "owner": "C3", "note": "Core-wide tokens per UTC day; 0 = off."}},
-        "warn_ratio": {"type": "number", "minimum": 0.1, "maximum": 1, "default": 0.8, "x-vade": {"apply": "hot", "owner": "C3", "note": "used >= limit * warn_ratio enters `warn`; used >= limit is `exceeded`."}},
-        "include_aux": {"type": "boolean", "default": true, "x-vade": {"apply": "hot", "owner": "C3", "note": "Count non-chat calls (compaction/memory/evolve) against the budget; false = chat only."}},
-        "enforce": {"type": "string", "enum": ["block", "warn"], "default": "block", "x-vade": {"apply": "hot", "owner": "C3", "note": "block = FR-8.49: an exceeded budget refuses `ui/submit` with BUDGET_EXCEEDED. It degrades to a warning (usage.budget.degraded=true) when the ledger is untrustworthy (source=none), so an unreliable number cannot swallow a message."}}
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "false = keep accounting, stop emitting usage.budget and stop refusing turns."
+          }
+        },
+        "session_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Per-session total token budget; 0 = off."
+          }
+        },
+        "daily_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Core-wide tokens per UTC day; 0 = off."
+          }
+        },
+        "warn_ratio": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 1,
+          "default": 0.8,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "used >= limit * warn_ratio enters `warn`; used >= limit is `exceeded`."
+          }
+        },
+        "include_aux": {
+          "type": "boolean",
+          "default": true,
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "Count non-chat calls (compaction/memory/evolve) against the budget; false = chat only."
+          }
+        },
+        "enforce": {
+          "type": "string",
+          "enum": [
+            "block",
+            "warn"
+          ],
+          "default": "block",
+          "x-vade": {
+            "apply": "hot",
+            "owner": "C3",
+            "note": "block = FR-8.49: an exceeded budget refuses `ui/submit` with BUDGET_EXCEEDED. It degrades to a warning (usage.budget.degraded=true) when the ledger is untrustworthy (source=none), so an unreliable number cannot swallow a message."
+          }
+        }
       }
     },
     "modules": {
@@ -389,7 +1442,12 @@
           "type": "object",
           "description": "Configured values for one module_id. Flat scalars only: RFC-0018 §3.2 caps a module's declaration to string/integer/number/boolean, so a nested table could never be delivered and is refused by the type check instead of being silently dropped.",
           "additionalProperties": {
-            "type": ["string", "integer", "number", "boolean"],
+            "type": [
+              "string",
+              "integer",
+              "number",
+              "boolean"
+            ],
             "x-vade": {
               "apply": "hot",
               "owner": "C2",

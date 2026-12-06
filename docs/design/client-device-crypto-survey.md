@@ -179,9 +179,73 @@ implementation("dev.whyoleg.cryptography:cryptography-provider-optimal:0.6.0")
 
 官方要求 Kotlin 2.3.0+，项目 2.4.20 满足。
 
-## 9. 调研的局限（诚实说明）
+## 10. ed25519 路线否决（2026-12-06 追加调研）
+
+用户选了 ed25519（理由是 EdDSA 无延展性，可整块删掉 §4 的 low-S 逻辑）。调研后发现**这条路在 Android 上不成立**，必须改回 P-256。
+
+### 证据链
+
+**1. `cryptography-kotlin` 官方算法表脚注**（Digital Signatures 页）：
+
+> EdDSA · JDK ✅**³** · WebCrypto ✅⁴ · Apple ❌ · CryptoKit ✅⁵ · OpenSSL3 ✅
+>
+> ³ **Requires JDK 15+; use BouncyCastle on older JDK or Android**
+
+注意「**or Android**」——即使在 JDK 21 上，**Android 仍被单独点名为需要 BouncyCastle**。
+
+**2. Conscrypt 官方 CAPABILITIES.md**（`android.googlesource.com/platform/external/conscrypt`）：
+
+`KeyPairGenerator` 支持列表只有 `EC` 和 `RSA`，**没有 EdDSA / Ed25519**。
+`Signature` 有 EdDSA，但生成不了密钥。
+
+**3. Google IssueTracker #399856239**（2025-03，最终 **Won't Fix (Infeasible)**）：
+
+> **Ed25519 signatures are not yet supported by Conscrypt in the Android platform**, so I am unsure how the test quoted in comment #1 has ever passed.
+
+**4. Android 官方 API 文档**：`Signature.Ed25519` = **API 33+**；但 `KeyPairGenerator.Ed25519` **只由 `AndroidKeyStore` 提供**，而 Keystore 只产出它自己保管的密钥（不可导出 raw bytes）。
+
+**5. 真实项目实测**（API 35）：
+
+> Android has no ordinary Ed25519 provider. `KeyPairGenerator.Ed25519` and `KeyFactory.Ed25519` come from `AndroidKeyStore` and from nowhere else — and Keystore only makes keys it keeps.
+> **It compiled, passed 81 tests on a laptop, and threw "Not initialized" on the first launch on a phone.**
+
+### 为什么这直接否决了 ed25519
+
+core 要求客户端**交出 raw 32 字节 ed25519 公钥**（`bind.py:360`：
+
+```python
+if name == "ed25519" and len(raw) != 32:
+    raise VadeError("BIND_KEY_UNSUPPORTED", "ed25519 public key must be 32 raw bytes")
+```
+
+而 AndroidKeyStore 的密钥**不可导出**——拿不到那 32 字节。走 BC 可以导出，但要额外引 `bcprov-jdk18on:1.83`（约 8 MB），并且：
+
+- `cryptography-provider-optimal` 在 Android 走 JDK provider，**不会自动带 BC**
+- 要用 BC 得给 Android 源集单独配 provider（`CryptographyProvider.JDK(BouncyCastleProvider())`），**破坏「三端一份代码」**
+
+### 最危险的地方：CI 抓不到
+
+客户端 CI 的 `android` job **只编译不运行**。上面那个真实项目的原话是「笔记本上 81 个测试全绿，真机首次启动抛 Not initialized」——这正是本仓 CI 的结构性盲区。
+
+### 结论
+
+| 方案 | Android 可行性 | 额外依赖 | 判定 |
+|---|---|---|---|
+| ed25519（原生 provider） | ❌ 密钥生成不可用 | — | **否决** |
+| ed25519 + BouncyCastle | ✅（需 BC 导出 raw） | +8MB，Android 单独配 provider | 可行但代价大 |
+| **P-256（ECDSA）** | ✅ JCA 原生支持（API 11+） | 0 | **采用** |
+
+**回到 P-256**，并按 §4 做 low-S 归一化。low-S 那 4 行代码的成本，远低于为 Android 单独引 BouncyCastle 并维护两套 provider 配置。
+
+### 这次调研的价值
+
+如果直接按 ed25519 写实现：桌面 CI 会全绿，Android 编译也会绿，**只有在真机上第一次绑定时才会失败**，而且错误是 `Not initialized` 这种完全指不出方向的信息。
+
+这正是「先做调研再做实现」的意义——一条 web 搜索省掉了一次真机调试轮回。
+
+## 11. 调研的局限（诚实说明）
 
 - ~~没有实际编译验证~~ → **已补**，见 §8。
 - **没有读 `cryptography-kotlin` 的源码**：WebCrypto provider 的具体行为（X25519 的 `deriveBits` 输出长度、AES-GCM 的 nonce 处理、ECDSA `SignatureFormat.RAW` 的实际字节序）来自官方文档与 DeepWiki，未逐行核对。写 `AdminBindCrypto` 时要逐条用 core 的 KAT 验证。
-- **ed25519 路线未深究**：core 同时支持 p256 与 ed25519。选 ed25519 可以**完全避开 low-S 问题**（EdDSA 无延展性），但需要确认库的 EdDSA 在三个 provider 上都能出 raw 32 字节签名。**这条值得在写实现时一并试**——如果 ed25519 可行，§4 的 low-S 归一化整块都可以删掉。
+- **ed25519 已定论**：见 §10，Android 不可行，改回 P-256。
 - **Wasm 的 secure context 约束未验证**：`crypto.subtle` 只在 `https` 或 `localhost` 可用。客户端 Wasm 版必须跑在这两者之上，否则绑定链直接不可用。这一条要在 Wasm 侧真跑一次才能确认。

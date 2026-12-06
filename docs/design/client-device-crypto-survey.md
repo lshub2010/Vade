@@ -179,6 +179,13 @@ implementation("dev.whyoleg.cryptography:cryptography-provider-optimal:0.6.0")
 
 官方要求 Kotlin 2.3.0+，项目 2.4.20 满足。
 
+## 9. 调研的局限（诚实说明）
+
+- ~~没有实际编译验证~~ → **已补**，见 §8。
+- **没有读 `cryptography-kotlin` 的源码**：WebCrypto provider 的具体行为（X25519 的 `deriveBits` 输出长度、AES-GCM 的 nonce 处理、ECDSA `SignatureFormat.RAW` 的实际字节序）来自官方文档与 DeepWiki，未逐行核对。写 `AdminBindCrypto` 时要逐条用 core 的 KAT 验证。
+- **ed25519 已定论**：见 §10，Android 不可行，改回 P-256。
+- **Wasm 的 secure context 约束未验证**：`crypto.subtle` 只在 `https` 或 `localhost` 可用。客户端 Wasm 版必须跑在这两者之上，否则绑定链直接不可用。这一条要在 Wasm 侧真跑一次才能确认。
+
 ## 10. ed25519 路线否决（2026-12-06 追加调研）
 
 用户选了 ed25519（理由是 EdDSA 无延展性，可整块删掉 §4 的 low-S 逻辑）。调研后发现**这条路在 Android 上不成立**，必须改回 P-256。
@@ -243,9 +250,55 @@ if name == "ed25519" and len(raw) != 32:
 
 这正是「先做调研再做实现」的意义——一条 web 搜索省掉了一次真机调试轮回。
 
-## 11. 调研的局限（诚实说明）
+## 11. BouncyCastle 运行时可行性（2026-12-06 实证）
 
-- ~~没有实际编译验证~~ → **已补**，见 §8。
-- **没有读 `cryptography-kotlin` 的源码**：WebCrypto provider 的具体行为（X25519 的 `deriveBits` 输出长度、AES-GCM 的 nonce 处理、ECDSA `SignatureFormat.RAW` 的实际字节序）来自官方文档与 DeepWiki，未逐行核对。写 `AdminBindCrypto` 时要逐条用 core 的 KAT 验证。
-- **ed25519 已定论**：见 §10，Android 不可行，改回 P-256。
-- **Wasm 的 secure context 约束未验证**：`crypto.subtle` 只在 `https` 或 `localhost` 可用。客户端 Wasm 版必须跑在这两者之上，否则绑定链直接不可用。这一条要在 Wasm 侧真跑一次才能确认。
+用户选「引入 BouncyCastle（+8MB），让 minSdk 24 全版本可用」。以下是**实际下载 jar 检查**的结果，不是推测。
+
+### 11.1 provider 是怎么被找到的
+
+`cryptography-provider-jdk-bc-jvm:0.6.0`（3714 字节）里确实有：
+
+```
+META-INF/services/dev.whyoleg.cryptography.providers.jdk.DefaultJdkSecurityProvider
+  → dev.whyoleg.cryptography.providers.jdk.bc.BcDefaultJdkSecurityProvider
+```
+
+**这是 ServiceLoader 机制**：`provider-jdk` 用 `ServiceLoader.load(DefaultJdkSecurityProvider::class.java)` 发现实现。只要这个文件在 classpath 上，JCA provider 就被换成 BC。
+
+**代价**：这也意味着它会被 **R8/minify 裁掉**（常规事故）。当前 `composeApp/build.gradle.kts` 没有 `buildTypes` 配置、AGP 默认不 minify，所以**现在没风险**；将来开 `isMinifyEnabled = true` 时必须加 keep 规则：
+
+```proguard
+-keep class dev.whyoleg.cryptography.providers.jdk.bc.** { *; }
+-keep class dev.whyoleg.cryptography.providers.jdk.DefaultJdkSecurityProvider
+-keepnames class * implements dev.whyoleg.cryptography.providers.jdk.DefaultJdkSecurityProvider
+```
+
+### 11.2 BC 里真的有 X25519 吗
+
+`bcprov-jdk18on:1.83`（8.2MB）实测含：
+
+| 需要的 | class | 结论 |
+|---|---|---|
+| X25519 密钥对生成 | `KeyPairGeneratorSpi$X25519`、`$XDH` | ✅ |
+| X25519 密钥协商 | `KeyAgreementSpi$X25519` | ✅ |
+| X25519 公私钥 | `BC11XDHPrivateKey`、`BC11XDHPublicKey` | ✅ |
+| P-256 (EC) | 984 个 `ec/` 下的 class | ✅ |
+| Ed25519（顺带） | `KeyPairGeneratorSpi$Ed25519` | ✅ |
+
+**注意最后一行**：BC **确实**有 Ed25519，这也反向印证了 §10 的结论——Android 上要 Ed25519 就得走 BC，原生没有。
+
+### 11.3 仍然未验证的部分（诚实边界）
+
+上面证明的是「jar 里有这些 class」。**没有**证明的是：
+
+1. **APK 打包后 `META-INF/services` 是否还在** —— AGP 一般会保留，但没实测
+2. **minSdk 24 的 Android 上这些 class 能否真跑起来** —— BC 的 X25519 实现有 `META-INF/versions/11` 和 `15` 两套（multi-release jar），低版本 Android 走哪套、是否兼容，没测
+3. **`android` CI job 零测试**（`ci.yml:115` 只有 `assembleDebug`，且有 `continue-on-error: true` 在 `ci.yml:93`）—— 所以「CI 全绿」**不覆盖 Android 运行时**
+
+这三条只能靠真机。**在真机验证之前，不能声称 Android 绑定可用。**
+
+### 11.4 桌面为什么不加 BC
+
+`provider-jdk` 的 `defaultProvider` 有 `size > 1` 检查：如果 classpath 上有两个 `DefaultJdkSecurityProvider`（一个 JDK 自带、一个 BC），会直接 error 而不是选一个。所以 BC **只能加在 androidMain**，桌面必须用 JDK 自带的 XDH（JDK 11+ 有）。
+
+副作用：`devicePublicKey`（私钥反推公钥）在 JDK 后端不支持，会抛 `IllegalStateException: ... not supported in JDK without BouncyCastle APIs`。这是库的硬限制，已在代码 KDoc 和测试里写明。

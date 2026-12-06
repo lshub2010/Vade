@@ -297,8 +297,47 @@ META-INF/services/dev.whyoleg.cryptography.providers.jdk.DefaultJdkSecurityProvi
 
 这三条只能靠真机。**在真机验证之前，不能声称 Android 绑定可用。**
 
-### 11.4 桌面为什么不加 BC
+### 11.4 桌面为什么不加 BC（审查 P1-1/P1-2 纠正过一次）
 
-`provider-jdk` 的 `defaultProvider` 有 `size > 1` 检查：如果 classpath 上有两个 `DefaultJdkSecurityProvider`（一个 JDK 自带、一个 BC），会直接 error 而不是选一个。所以 BC **只能加在 androidMain**，桌面必须用 JDK 自带的 XDH（JDK 11+ 有）。
+**原结论写错了**，这里保留纠错过程，因为它是「文档撒谎会让人写重复代码」的典型案例。
 
-副作用：`devicePublicKey`（私钥反推公钥）在 JDK 后端不支持，会抛 `IllegalStateException: ... not supported in JDK without BouncyCastle APIs`。这是库的硬限制，已在代码 KDoc 和测试里写明。
+#### 错在哪
+
+初版说：「`provider-jdk` 的 `defaultProvider` 有 `size > 1` 检查，如果 classpath 上有两个 `DefaultJdkSecurityProvider`（一个 JDK 自带、一个 BC），会直接 error。所以 BC 只能加在 androidMain。」
+
+**两条都错**：
+
+1. 实测 `cryptography-provider-jdk-jvm-0.6.0.jar` 的 `META-INF/services/` 下**只有** `CryptographyProviderContainer`，**没有** `DefaultJdkSecurityProvider`：
+
+   ```
+   $ unzip -l cryptography-provider-jdk-jvm-0.6.0.jar | grep services
+     178  META-INF/services/dev.whyoleg.cryptography.CryptographyProviderContainer
+   ```
+
+   加桌面也只有一个 SecurityProvider，不会触发 `size > 1`。那个检查针对的是两个 *SecurityProvider* 实现并存（例如 JDK 自带 + BC provider 包），不是 bcprov 这个纯算法库。
+
+2. 「`devicePublicKey` 要桌面支持就得自己写 `G·d`」——**库已经写好了**。`javap -c` 反编译：
+
+   ```
+   BouncyCastleBridge.deriveEcPublicKey(ECPrivateKey, String):
+     ECNamedCurveTable.getParameterSpec(curve).getG()
+     ECPrivateKey.getS()
+     ECPoint.multiply(BigInteger)      ← 就是 G·d
+     ECPoint.normalize()
+   static {}:
+     Class.forName("org.bouncycastle.jce.ECNamedCurveTable") → isAvailable
+   ```
+
+   `isAvailable` 的唯一条件就是 bcprov 在 classpath 上。
+
+#### 现在的真实结论
+
+**桌面不加 bcprov，唯一理由是包体**：8.2MB，而桌面用 JDK 自带的 XDH（JDK 11+）就够。`devicePublicKey` 在桌面因此不可用，但那是**缺一个依赖**，不是库做不到 —— 将来真需要时加一行 `implementation("org.bouncycastle:bcprov-jdk18on:1.83")` 即可。
+
+#### 这个错误值多少
+
+如果照着初版文档做，下一个人会：
+1. 以为「加桌面会炸」，从而不敢加
+2. 真的需要 `devicePublicKey` 时，去手写一遍 P-256 点乘（`G·d`），而库里已经有且经过了测试
+
+一条 `javap` 就能避免。**文档里写「库做不到」之前，先去反编译看它到底怎么写的。**

@@ -341,3 +341,87 @@ META-INF/services/dev.whyoleg.cryptography.providers.jdk.DefaultJdkSecurityProvi
 2. 真的需要 `devicePublicKey` 时，去手写一遍 P-256 点乘（`G·d`），而库里已经有且经过了测试
 
 一条 `javap` 就能避免。**文档里写「库做不到」之前，先去反编译看它到底怎么写的。**
+
+---
+
+## 12. `hello_sig` 验签：EdDSA 可用性与一次假阴性（2026-12-07）
+
+### 12.1 为什么必须验
+
+`fp8 = SHA-256(core_pub)[:16]` 只绑定 **core 的身份**，**不覆盖信封公钥**。绑定流程里：
+
+```
+① POST /admin/bind/info  → { core_pub, fp8, kex_pub, challenge, hello_sig, ... }
+② 客户端用 kex_pub 做 X25519，封 password 进 AES-GCM 信封
+③ POST /admin/bind       → { ticket, eph_pub, nonce, ct }
+```
+
+能终止 TLS 的攻击者可以：
+
+1. 转发真 core 的 `core_pub` / `fp8`（指纹自证与二维码 `fp` pin **都通过**）；
+2. 只把 `kex_pub` 换成自己的 X25519 公钥；
+3. 客户端把密码用攻击者的密钥加密 → 攻击者解出明文；
+4. 攻击者再用真 `kex_pub` 重封同一份明文转发 → core 验签通过（签名是对 challenge 的，明文未变）→ 发放 token。
+
+**这条链已被 MockEngine 探针实测跑通**（`core_pub`/`fp8` 全真、`expectedFp8` 为真值、仅换 `kex_pub`、`hello_sig` 填 64×`0x02`，返回 `Success` 且用攻击者私钥解出明文）。
+
+`hello_sig` 就是补这个洞的：它签的是 `kex_pub` 与 `challenge`。
+
+### 12.2 消息格式（`identity.py:50-56`，一个字节都不能漂）
+
+```
+"vade-bind-hello-v1" ‖ "\n" ‖ kex_pub_b64 ‖ "\n" ‖ challenge_b64 ‖ "\n"
+                    ‖ SHA256(ticket).hexdigest() ‖ "\n" ‖ admin_host
+```
+
+三处易错：
+
+| 项 | 正确做法 | 常见错法 |
+|---|---|---|
+| `kex_pub` / `challenge` | 用响应里的 **base64 原文** | 用解码后的字节再编回去（编码不一定等价） |
+| `ticket` | 用 **hexdigest** | 用 raw digest（那是 AAD 用的，两者不同） |
+| `admin_host` | 与 core 配置**逐字**一致 | 客户端做了小写归一化 |
+
+### 12.3 EdDSA 可用性（纠正一次假阴性）
+
+**初判「客户端库没有 EdDSA」是错的。** 当时用
+
+```bash
+unzip -l /root/.m2/repository/dev/whyoleg/cryptography/cryptography-core-jvm/0.6.0/...jar | grep -c eddsa
+```
+
+那个 `.m2` 路径**并不存在**（真实 jar 在 scratch 缓存里），`grep` 对空输入返回 `0`，就被当成了「不支持」。基于这个错误结论，还差点给出「自研 150 行曲线运算」的方案。
+
+实测（`cryptography-core-jvm-0.6.0.jar` / `cryptography-provider-jdk-jvm-0.6.0.jar`）：
+
+- `cryptography-core-jvm`：**16 个** EdDSA 类（`EdDSA`、`EdDSA$Curve`、`EdDSA$PublicKey$Format$RAW` …）
+- `cryptography-provider-jdk-jvm`：**8 个**（`JdkEdDsa` 等）
+
+官方支持矩阵（whyoleg 文档 + 0.6.0 changelog）：
+
+| Provider | EdDSA | 备注 |
+|---|---|---|
+| JDK | ✅ | 需 JDK 15+（本机 21） |
+| WebCrypto | ✅ | 仅 Ed25519 |
+| Apple / CryptoKit | ✅ | 仅 Ed25519 |
+| OpenSSL3 | ✅ | |
+| Android | 需 BouncyCastle | **项目已装**（B7 为 X25519 引入） |
+
+**结论：零新增依赖。** Android 上 Ed25519 与 X25519 共用同一个 bcprov。
+
+### 12.4 跨语言交叉验证
+
+不自己跟自己对 —— 用 core 同款 Python `cryptography` 签，Kotlin 验：
+
+```
+core 真签名     -> true
+篡改 kex_pub    -> false
+篡改 challenge  -> false
+篡改 admin_host -> false
+```
+
+（Kotlin 侧 `sig` 64B、`core_pub` 32B raw，与 core 契约一致。）
+
+### 12.5 教训
+
+**「库不支持 X」这句话，必须附上 `unzip -l <真实存在的 jar>` 的输出。** 空输入的 `grep -c` 返回 `0`，与「真的没有」在 shell 里长得一模一样。同类错误在 §11 已经犯过一次（那次是 `javap` 救回来的），这是第二次 —— 判断依赖能力时，先 `ls` 确认文件存在，再查内容。

@@ -195,7 +195,7 @@ data_dir   = "/var/lib/vade/data"
 log_level  = "info"
 
 # TLS: leave BOTH keys unset when Caddy/Nginx terminates TLS in front of the
-# core. Setting only one of them silently disables TLS (see §6.3).
+# core. Setting only one now prevents startup (see §6.3).
 # [tls]
 # cert = "/etc/vade/tls/server.crt"
 # key  = "/etc/vade/tls/server.key"
@@ -267,6 +267,13 @@ Precedence: **CLI > env > `<data_dir>/config.overrides.json` > `core.toml` >
 defaults**. The admin page writes only `config.overrides.json`; nothing ever
 rewrites your `core.toml`.
 
+**Changing the default model:** In an authorized device admin session, open
+Settings → Default model and runtime policies, choose an available model on
+this Core and confirm. Sessions following the default pick it up on the next
+turn. Choose automatic priority to set `llm.default_model` to the empty string.
+Browser sessions and environment/CLI overrides are read-only for this setting.
+On a conflict, refresh and check the current value before choosing again.
+
 ### 5.5 Two loading traps
 
 * `--config` pointing at a **missing file does not fail**. The toml is skipped
@@ -310,11 +317,16 @@ cert = "/etc/vade/tls/server.crt"
 key  = "/etc/vade/tls/server.key"
 ```
 
-* Both keys must be set. `cert` without `key` (or the reverse) results in
-  **plaintext**, not an error — the code takes the TLS branch only when both
-  are truthy.
-* A configured path that does not exist fails startup with
-  `configured TLS file … does not exist`.
+* **Upgrade check:** a non-loopback bind on either listener now requires both
+  paths. This includes wildcards, LAN addresses and DNS names, even with a
+  proxy or development mode. For a local TLS-terminating proxy, bind both
+  planes to `127.0.0.1` and omit both TLS fields. On the data plane,
+  `localhost` is pinned to `127.0.0.1`, not resolved through DNS.
+* Partial or blank paths are refused even on loopback. Before creating the
+  data directory or listening, Core checks that the PEM certificate chain
+  loads, the leaf is currently valid for server use and the unencrypted key
+  matches. Client trust, hostname verification and pinning are still required.
+  Correct failures before restarting; there is no plaintext override.
 * With TLS on, the data plane is `https`/`wss` and the setup banner prints
   `https://…` for the admin plane.
 * Binding the admin plane to a non-loopback host **requires** cert+key:
@@ -328,12 +340,20 @@ python -m vade --print-tls-fingerprint          # uses [tls].cert from the confi
 python -m vade admin print-tls-fingerprint --cert /etc/vade/tls/server.crt
 ```
 
+**Process protection.** Before loading private keys the Linux service sets
+and verifies `PR_SET_DUMPABLE=0` for its own process. A sandbox denying this
+operation prevents startup. This can limit ordinary debugger attachment.
+macOS uses and verifies a zero soft `RLIMIT_CORE` and warns that this fallback
+does not cover OS crash reports. Other platforms report `UNSUPPORTED`.
+Neither path changes host-wide settings. These guards do not establish
+zeroization, swap exclusion or application-level redaction.
+
 ### 6.4 Self-signed certificates are **not** generated
 
 `schema/config.schema.json` notes “null = auto-generated self-signed”, and
 `vade.identity.tls.ensure_certificates()` implements such a generator — but
-**`python -m vade` never calls it**. With `[tls]` empty the core serves plain
-HTTP and prints a `http://` admin URL. Treat certificate provisioning as your
+**`python -m vade` never calls it**. With `[tls]` empty, plain HTTP is
+allowed only when both planes bind to loopback. Treat certificate provisioning as your
 job:
 
 ```bash
@@ -933,7 +953,9 @@ Caveats:
 | Starts on port 8443 instead of your port | `--config` path does not exist (silently ignored) | check the `vade: listeners up` line; use an absolute path |
 | `UNKNOWN_CONFIG_KEY: llm.xxx` | typo or extra key | only the schema keys are accepted |
 | `refusing to start the admin plane on non-loopback host` | remote `admin_host` without TLS | set `[tls].cert`+`key`, or bind to loopback |
-| `configured TLS file … does not exist` | bad path or unreadable key | fix path/mode; both keys required |
+| `refusing to start the data plane` | non-local `core.listen` without TLS | provide a complete TLS pair or move the local proxy upstream to loopback |
+| `invalid TLS configuration` | unreadable, mismatched or invalid PEM files | check paths, permissions, server certificate dates and matching unencrypted key |
+| `cannot verify process core-dump protection` | process guard unavailable | check OS support and service sandbox settings; no insecure bypass |
 | `another core is already running with data dir` | `core.lock` held | stop the other process; never delete a held lock |
 | Admin returns `403 ORIGIN_MISMATCH` | `Host`/`Origin` ≠ `core.admin_host` | use the tunnel; do not proxy `/admin` by name |
 | `/admin` on 8443 returns `404` | by design | use 8444 |

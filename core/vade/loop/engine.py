@@ -464,6 +464,13 @@ class LoopEngine:
                 audit_event: dict[str, Any] = {
                     "kind": "tool_call", "session_id": turn.session_id, "turn_id": turn.id,
                     "tool": target.tool_id, "ok": result.ok, "code": result.code,
+                    "method": "tools/call" if entry is not None and core_tool is None else "builtin",
+                    "module_id": target.tool_id.partition("/")[0] if entry is not None and core_tool is None else None,
+                    "instance_id": getattr(result, "instance_id", None),
+                    "duration_ms": int(getattr(result, "duration_ms", 0) or 0),
+                    "status": "ok" if result.ok else "error",
+                    "args_digest": tool_call_payload["args_digest"],
+                    "step": step + 1, "batch_id": batch_id,
                 }
                 interrupted = self._is_interrupted(turn)
                 if interrupted:
@@ -530,7 +537,8 @@ class LoopEngine:
                          "tool_calls": len(recorded)})
             raise asyncio.CancelledError
         self._audit({"kind": "turn_completed", "session_id": turn.session_id, "turn_id": turn.id,
-                     "stopped_reason": stopped_reason, "tool_calls": len(recorded)})
+                     "stopped_reason": stopped_reason, "tool_calls": len(recorded),
+                     "skills": list(activated_skills)})
         return TurnOutcome(
             usage=meter.record(),
             assistant_text=final_text, tool_calls=tuple(recorded),
@@ -911,13 +919,15 @@ class LoopEngine:
         return result
 
     async def _read_memory(self, session_id: str) -> str:
-        if self.memory is None:
+        # A change while the private RPC is in flight affects the NEXT turn.
+        budget = self.context.memory_budget
+        if self.memory is None or budget.char_limit == 0:
             return ""
         try:
             items = await self.memory.read_session(session_id)
+            return budget.render(items)
         except Exception:
             return ""  # M4a absent must not block a turn
-        return "\n".join(getattr(item, "text", "") for item in items if getattr(item, "text", ""))
 
     def _tool_content(self, entry: Any, result: Any) -> tuple[str, bool]:
         """`(content, truncated)` — truncated means the full text left the message.

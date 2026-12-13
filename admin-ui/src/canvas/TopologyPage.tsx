@@ -58,6 +58,7 @@ export function TopologyPage(): ReactElement {
 
   const layout = useLayout({ onNotice: ({ tone, text }) => notify(tone, text) });
   const topo = useTopology();
+  const canEditLayout = !readOnly && layout.status === 'ready';
 
   useEffect(() => {
     if (!toast) return;
@@ -114,15 +115,16 @@ export function TopologyPage(): ReactElement {
                 ? '布局不可用'
                 : '布局加载中…'}
           </span>
-          <button
-            type="button"
-            className="Button Button-ghost Button-sm"
-            onClick={() => void layout.autoArrange()}
-            disabled={layout.status !== 'ready' || layout.saving || topo.status !== 'ready'}
-            title="调用后端 POST /admin/api/layout/auto 重排并落库"
-          >
-            自动排列
-          </button>
+          {!readOnly ? (
+            <button
+              type="button"
+              className="Button Button-ghost Button-sm"
+              onClick={() => void layout.autoArrange()}
+              disabled={!canEditLayout || layout.saving || topo.status !== 'ready'}
+            >
+              自动排列
+            </button>
+          ) : null}
           <button
             type="button"
             className="Button Button-ghost Button-sm"
@@ -189,7 +191,9 @@ export function TopologyPage(): ReactElement {
             </p>
           ) : (
             <p className="muted topo-hint">
-              双击节点查看工具与治理操作；拖动节点保存位置（拖完才写一次，不会在拖动中连续请求）。
+              {readOnly
+                ? '双击节点查看详情。请在已绑定的 App 中编辑布局。'
+                : '双击节点查看工具与治理操作；拖动节点保存位置（拖完才写一次，不会在拖动中连续请求）。'}
             </p>
           )}
           <div className={selected ? 'topo-body topo-body-panel' : 'topo-body'}>
@@ -197,7 +201,7 @@ export function TopologyPage(): ReactElement {
               items={topo.items}
               positions={layout.status === 'ready' ? layout.positions : undefined}
               edgeStates={topo.edgeStates}
-              layoutReady={layout.status === 'ready'}
+              canEditLayout={canEditLayout}
               onMoveNode={layout.savePosition}
               onOpenNode={setSelectedId}
             />

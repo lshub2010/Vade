@@ -8,10 +8,12 @@ response.
 
 from __future__ import annotations
 
+import math
+import threading
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
-__all__ = ["sanitize_endpoint", "to_public_view", "capability_kinds", "NODE_FIELDS", "CAPABILITY_KINDS"]
+__all__ = ["sanitize_endpoint", "to_public_view", "public_layout", "capability_kinds", "NODE_FIELDS", "CAPABILITY_KINDS"]
 
 NODE_FIELDS = (
     "id", "kind", "module_id", "instance_id", "label", "capabilities", "state",
@@ -54,18 +56,103 @@ def capability_kinds(record: Any) -> list[str]:
     return [kind for kind in CAPABILITY_KINDS if kind in kinds]
 
 
+def _placement(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Only C-08 scalars may cross from stored layout data into a public view."""
+    fields: dict[str, Any] = {}
+    for key in ("x", "y"):
+        value = row.get(key)
+        if type(value) is int or (type(value) is float and math.isfinite(value)):
+            fields[key] = value
+    for key in ("label", "group_id"):
+        if key in row:
+            fields[key] = row[key] if isinstance(row[key], str) else None
+    return fields
+
+
+def public_layout(layout: Mapping[str, Any]) -> dict[str, Any]:
+    """C-08 Layout: mirror useLayout.ts, without modifying the stored revision or annotations."""
+    nodes = []
+    for row in layout.get("nodes", []):
+        if not isinstance(row, Mapping):
+            continue
+        node_id = row.get("id")
+        fields = _placement(row)
+        if isinstance(node_id, str) and node_id and "x" in fields and "y" in fields:
+            nodes.append({"id": node_id, **fields})
+    rev = layout.get("rev")
+    return {"rev": rev if type(rev) is int else 0, "nodes": nodes}
+
 
 def sanitize_endpoint(value: str | None) -> str | None:
     if not value:
         return None
     try:
         parts = urlsplit(str(value))
+        host, number = parts.hostname, parts.port
     except ValueError:
         return None
-    if not parts.scheme or not parts.hostname:
+    if not parts.scheme or not host:
         return None
-    port = f":{parts.port}" if parts.port else ""
-    return f"{parts.scheme}://{parts.hostname}{port}"
+    if ":" in host:
+        host = f"[{host}]"
+    port = f":{number}" if number else ""
+    return f"{parts.scheme}://{host}{port}"
+
+
+class ModulePeers:
+    """Process-local, admin-only display cache for the last registered link.
+
+    No socket metadata in NodeRecord, module.status, RPC replies or audit.
+    Only the public tuple, scoped to an exact identity and registration,
+    survives a disconnect. Stale snapshots never update a newer registration.
+    """
+
+    def __init__(self) -> None:
+        self._last: dict[tuple[str, str], tuple[str, float, str, str]] = {}
+        self._lock = threading.Lock()
+
+    def endpoint(self, app: Any, record: Any) -> str | None:
+        if (getattr(app, "registry", None) is None
+                or not callable(getattr(app, "_connections", None))
+                or not callable(getattr(app, "_paired_fingerprint", None))):
+            return None
+        key = (record.module_id, record.instance_id)
+        with self._lock:
+            if app.registry.get(*key) is not record:
+                return None
+            if (record.kind != "module" or record.role == "ui" or record.auth_mode != "module_key"
+                    or record.connected_at is None or not record.fingerprint
+                    or record.health.value == "rejected" or app.registry.is_revoked(record.fingerprint)
+                    or app._paired_fingerprint(*key) != record.fingerprint):
+                self._last.pop(key, None)
+                return None
+            identity = (record.fingerprint, record.connected_at)
+            last = self._last.get(key)
+            if not record.connection_id:
+                if last and last[:2] == identity and record.health.value == "offline":
+                    return last[3]
+                return None
+            # The registry publishes synchronously during register(), before
+            # registered_node is assigned. Its record and the already verified
+            # socket identity must agree; the manifest is not the address source.
+            link = app._connections().get(record.connection_id)
+            stamp = (*identity, record.connection_id)
+            if link is None and last and last[:3] == stamp:
+                # _forget removes the socket just before marking it offline.
+                # A concurrent read must not discard its last known peer.
+                return None
+            peer = getattr(link, "_admin_peer", None)
+            if (getattr(link, "connection_id", None) != record.connection_id
+                    or getattr(link, "browser_session", False)
+                    or getattr(link, "auth_mode", None) != "module_key"
+                    or getattr(link, "device_id", None) != record.node_id
+                    or getattr(getattr(link, "crypto", None), "remote_fingerprint", None) != record.fingerprint
+                    or not isinstance(peer, str) or not peer.startswith(("ws://", "wss://"))
+                    or peer != sanitize_endpoint(peer)):
+                self._last.pop(key, None)
+                return None
+            self._last[key] = (*stamp, peer)
+            return peer
 
 
 def to_public_view(
@@ -79,7 +166,7 @@ def to_public_view(
     health = getattr(record, "health", None)
     state = getattr(health, "value", health) or "unknown"
     node_id = getattr(record, "node_id", None) or f"{record.module_id}#{record.instance_id}"
-    position = layout or {}
+    position = _placement(layout or {})
     return {
         "id": node_id,
         "kind": getattr(record, "kind", "module"),

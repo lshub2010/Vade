@@ -34,6 +34,7 @@ concurrency:
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  MODULE_PIN: "==0.2.*"
 
 jobs:
   core:
@@ -82,6 +83,8 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Stamp the SDK sources in the Core archive
+        run: python tools/stamp_sdk_version.py "$RELEASE_TAG" "$MODULE_PIN"
       - name: Package
         run: |
           chmod +x tools/package_core.sh
@@ -95,12 +98,7 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  # 7 个模块 wheel 的 pyproject 都写死 `vade-sdk==0.1.*`，而这份 release
-  # 以前从不构建 vade-sdk，PyPI 上也没有同名包（/pypi/vade-sdk/json 是 404）。
-  # 后果不是理论风险：下载 release 里的 echo_module-1.0.0-py3-none-any.whl
-  # 在干净环境里装不上——
-  #   ERROR: Could not find a version that satisfies the requirement vade-sdk==0.1.*
-  # 所以 sdk 必须排在 modules 之前，并随同一个 release 发出去。
+  # Each job has a separate checkout. Stamp both with the same release helper.
   sdk:
     name: sdk / wheel
     runs-on: ubuntu-latest
@@ -114,38 +112,10 @@ jobs:
           python-version: "3.12"
       - name: Install build tooling
         run: python -m pip install -U pip build packaging
-      - name: Derive a PEP 440 version from the release tag
+      - name: Stamp the SDK wheel sources and verify the module constraint
         id: ver
-        env:
-          # 模块仓钉的区间；sdk 版本掉出这个区间就没人能装。
-          MODULE_PIN: "==0.2.*"
         run: |
-          # tag `v0.1.0-beta.3` 不是合法 PEP 440，不能直接当版本号。
-          # 用「基础版本 + 本地版本段」表达预发布：0.1.0 -> 0.1.0+b03。
-          # 为什么不是 `0.1.0b3`（hatch-vcs 从 tag 推导的自然结果）：模块依赖
-          # 是 `vade-sdk==0.1.*`，而 pip 对 pre-release 默认不认这个匹配——
-          # 实测 pip 24.0 报 "No matching distribution found for vade-sdk==0.1.*
-          # (from versions: 0.1.0b3)"，只有加 --pre 才能装（uv 反而能装，
-          # 两个安装器行为不一致）。本地版本段 `+bNN` 在 pip 和 uv 下都能解析，
-          # 且每个 beta 拿到不同文件名，升级路径清楚。
-          # 补零到两位是因为本地版本段按字符串比较：+b12 会排在 +b3 之前。
-          tag="${RELEASE_TAG#v}"
-          base="${tag%%-*}"
-          suffix=""
-          case "$tag" in
-            *-beta)   suffix="b00" ;;
-            *-beta.*)
-              n="${tag##*-beta.}"
-              # 只认纯数字：`-beta.3.1` 这种形状该由人来决定版本号，别猜一个出来。
-              [[ "$n" =~ ^[0-9]+$ ]] || {
-                echo "无法从 tag '$RELEASE_TAG' 推导 sdk 版本：beta 编号必须是纯数字" >&2
-                exit 1
-              }
-              suffix="$(printf 'b%02d' "$n")"
-              ;;
-          esac
-          version="$base"
-          [ -n "$suffix" ] && version="${base}+${suffix}"
+          version="$(python tools/stamp_sdk_version.py "$RELEASE_TAG" "$MODULE_PIN")"
           python -c "
           import sys
           from packaging.specifiers import SpecifierSet
@@ -157,18 +127,6 @@ jobs:
           " "$version" "$MODULE_PIN"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sdk version: $version"
-      - name: Stamp the derived version into the package
-        env:
-          SDK_VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          # 版本号只有一处真相：CI 从 tag 推导，同时写进 pyproject 与
-          # `vade_sdk.__version__`，否则 wheel 会自报一个和文件名不符的版本。
-          sed -i "s/^version = \"0\.1\.0\"/version = \"${SDK_VERSION}\"/" sdk/python/pyproject.toml
-          sed -i "s/^__version__ = \"0\.1\.0\"/__version__ = \"${SDK_VERSION}\"/" sdk/python/vade_sdk/__init__.py
-          # sed 没命中说明源码里的字面量被改过；宁可这里红，也不要发一个
-          # 版本号没跟着 tag 走的 wheel。
-          grep -qx "version = \"${SDK_VERSION}\"" sdk/python/pyproject.toml
-          grep -qx "__version__ = \"${SDK_VERSION}\"" sdk/python/vade_sdk/__init__.py
       - name: Build sdk wheel
         run: |
           cd sdk/python

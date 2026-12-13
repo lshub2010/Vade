@@ -26,3 +26,13 @@ not collected by pytest (needs uvicorn, the binding and two ports):
 PYTHONPATH=core VADE_PROTOCOL_PY=<dir with vade_protocol.py + .so> \
   python3 sdk/python/tests/e2e_real_core.py
 ```
+
+### Independent liveness (FR-5.5)
+
+Run a module with `--health` (default port 8766) or `--health --health-port 0`
+for an automatically assigned port. It prints one JSON line with the probe URL
+and waits for GET/HEAD on `http://127.0.0.1:<port>/healthz`. HTTP 200 means
+the local module process responds and its SDK manifest checks pass. A draining
+or invalid module reports 503. No tool is invoked and no Core, model or
+upstream connectivity is claimed. This is independent of the one-shot
+`--standalone TOOL` mode; no listener is added to normal launches.

@@ -191,7 +191,7 @@ data_dir   = "/var/lib/vade/data"
 log_level  = "info"
 
 # TLS：由前置的 Caddy/Nginx 终止时，这两个键都别写。
-# 只写其中一个不会报错，而是静默退回明文（见 §6.3）。
+# 只写其中一个会拒绝启动（见 §6.3）。
 # [tls]
 # cert = "/etc/vade/tls/server.crt"
 # key  = "/etc/vade/tls/server.key"
@@ -261,6 +261,11 @@ VADE_SERVER__UI_ORIGINS='["https://vade.example.com"]'
 优先级：**CLI > 环境变量 > `<data_dir>/config.overrides.json` > `core.toml` >
 默认值**。管理页只写 `config.overrides.json`，永不回写你的 `core.toml`。
 
+**更改默认模型：** 在已获写权限的管理面打开「设置 → 默认模型与运行策略」，
+选中当前内核提供的完整模型 ID 并确认。没有为会话单独选择模型时，下一轮使用
+新默认；选择「按模型优先级自动选择」会把 `llm.default_model` 设为空字符串。
+浏览器、环境变量或 CLI 覆盖时仅可查看。遇到冲突请刷新并核对，不要直接重试。
+
 ### 5.5 两个加载陷阱
 
 * `--config` 指向**不存在的文件不会报错**：toml 被跳过，core 用默认值启动
@@ -302,9 +307,13 @@ cert = "/etc/vade/tls/server.crt"
 key  = "/etc/vade/tls/server.key"
 ```
 
-* 两个键必须同时存在。只配 `cert` 或只配 `key` 的结果是**明文**，不是报错
-  —— 代码只在两者都真值时才走 TLS 分支。
-* 配了但文件不存在：启动失败，`configured TLS file … does not exist`。
+* **升级前检查**：只要数据面或管理面绑定非回环地址，就必须同时提供两个路径。
+  通配地址、局域网地址、域名均适用，反代或开发模式不豁免。若由同机反代
+  终止 TLS，请将两面都绑到 `127.0.0.1`，并同时省略两个键。数据面将
+  `localhost` 固定为 `127.0.0.1`，不交给 DNS 解析。
+* 只提供一项或填空字符串，即使在回环上也拒绝启动。创建数据目录或启动监听前，
+  Core 校验 PEM 证书链能否加载、叶证书有效期和服务端用途、未加密私钥是否匹配。
+  客户端仍须校验信任链或固定指纹、核对主机名。失败后应修正配置，不提供明文绕过。
 * 开了 TLS 后数据面是 `https`/`wss`，启动横幅里的管理面也会打成 `https://…`。
 * 管理面绑非回环地址**必须**有证书：
   `refusing to start the admin plane on non-loopback host … without TLS`。
@@ -317,12 +326,17 @@ python -m vade --print-tls-fingerprint          # 用配置里的 [tls].cert
 python -m vade admin print-tls-fingerprint --cert /etc/vade/tls/server.crt
 ```
 
+**进程保护**：Linux 版在加载私钥前对当前进程设置 `PR_SET_DUMPABLE=0` 并回读确认。
+若沙箱禁止该操作，Core 会拒绝启动。普通调试器附加也可能受限。macOS 版将当前
+进程的 `RLIMIT_CORE` 软限制设为 0 并回读，明确提示该替代措施不涵盖系统崩溃报告。
+其余平台返回 `UNSUPPORTED`。以上都不改主机全局配置，也不代表已验证内存清零、
+交换区保护或应用层脱敏。
+
 ### 6.4 不会自动生成自签证书
 
 `schema/config.schema.json` 写着 “null = auto-generated self-signed”，
 `vade.identity.tls.ensure_certificates()` 也确实实现了生成逻辑 —— 但
-**`python -m vade` 从不调用它**。`[tls]` 留空时 core 就是明文 HTTP，横幅里
-打的是 `http://` 管理面地址。请把证书当成你自己的事：
+**`python -m vade` 从不调用它**。`[tls]` 留空时，仅在两个面都绑定回环地址时允许明文 HTTP。请把证书当成你自己的事：
 
 ```bash
 # 内部 CA 或公网 CA 都行；core 只读 PEM 文件
@@ -887,7 +901,9 @@ sudo systemctl start vade-core
 | 端口不是配置的端口 | `--config` 指向的文件不存在（被静默跳过） | 看 `vade: listeners up` 这行；用绝对路径 |
 | `UNKNOWN_CONFIG_KEY: llm.xxx` | 键名拼错或多写 | 只保留 schema 里的键 |
 | `refusing to start the admin plane on non-loopback host` | 远程 `admin_host` 没配 TLS | 配 `[tls].cert`+`key`，或绑回环 |
-| `configured TLS file … does not exist` | 路径错或密钥不可读 | 修路径/权限；两个键都要有 |
+| `refusing to start the data plane` | 非回环 `core.listen` 未配 TLS | 配齐证书和私钥，或让同机反代连接回环地址 |
+| `invalid TLS configuration` | PEM 文件无法加载、证书过期或私钥不匹配 | 检查路径、权限、证书日期和配套未加密私钥 |
+| `cannot verify process core-dump protection` | 进程保护不可用 | 检查系统支持和服务沙箱配置，不提供不安全绕过 |
 | `another core is already running with data dir` | `core.lock` 被占 | 停掉另一个进程；不要删正在持有的锁 |
 | 管理面 `403 ORIGIN_MISMATCH` | `Host`/`Origin` ≠ `core.admin_host` | 用隧道；不要按域名反代 `/admin` |
 | 8443 上访问 `/admin` 得到 `404` | 设计如此 | 用 8444 |

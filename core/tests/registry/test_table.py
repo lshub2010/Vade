@@ -272,3 +272,40 @@ def test_a_module_cannot_bolt_chat_onto_its_other_tools():
         )
     assert caught.value.code == "MANIFEST_INVALID"
     assert "only tool" in caught.value.message
+
+
+def test_close_and_heartbeat_cannot_affect_a_replacement_or_revoked_socket():
+    now = [1.0]
+    registry = Registry(clock=lambda: now[0])
+    node = ("com.example.fs", "fs-01")
+    registry.register(manifest(), fingerprint="a" * 16, connection_id="old")
+    registry.register(manifest(), fingerprint="a" * 16, connection_id="new")
+    now[0] = 5.0
+    registry.touch(*node, connection_id="old")
+    registry.mark_disconnected(*node, connection_id="old")
+    assert registry.get(*node).connection_id == "new"
+    assert registry.get(*node).last_frame_at == 1.0
+    registry.touch(*node, connection_id="new")
+    assert registry.get(*node).last_frame_at == 5.0
+    registry.revoke_fingerprint("a" * 16)
+    registry.touch(*node, connection_id="new")
+    registry.mark_disconnected(*node, connection_id="new")
+    assert registry.get(*node).health.value == "rejected"
+
+
+def test_operator_disable_drains_and_reconnect_cannot_self_enable():
+    closing, draining = [], []
+    reg = Registry(close_connection=closing.append, drain_connection=draining.append)
+    node = manifest()
+    reg.register(node, fingerprint="a" * 16, connection_id="old")
+    reg.set_enabled(node.module_id, node.instance_id, False)
+    assert draining == ["old"] and not closing
+    assert reg.resolve_tool("read_file") is None
+    with pytest.raises(VadeError) as caught:
+        reg.register(node, fingerprint="a" * 16, connection_id="unsolicited")
+    assert caught.value.code == "PERMISSION_DENIED"
+    assert reg.resolve_tool("read_file") is None
+    reg.set_enabled(node.module_id, node.instance_id, True)
+    reg.register(node, fingerprint="a" * 16, connection_id="new")
+    reg.revoke_fingerprint("a" * 16)
+    assert draining == ["old"] and closing == ["new"]

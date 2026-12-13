@@ -344,6 +344,10 @@ class ConfigError(VadeError):
 class Config:
     values: Mapping[str, Any]
     schema: Mapping[str, Any]
+    # Preserve *names*, never a second copy of values or the raw environment.
+    # Equal-valued overrides still win over the administrator's writable layer.
+    env_keys: frozenset[str] = frozenset()
+    cli_keys: frozenset[str] = frozenset()
 
     # ---------------------------------------------------------------- access
     def get(self, dotted: str, default: Any = None) -> Any:
@@ -596,6 +600,12 @@ def _check_secrets(values: Mapping[str, Any], schema: Mapping[str, Any], prefix:
             raise ConfigError(dotted, "value looks like a credential; store it in an environment variable", code="INVALID_ARGUMENT")
 
 
+def valid_compaction_ratios(threshold: Any, target: Any) -> bool:
+    """One invariant at load and before an admin edit reaches the overrides."""
+    return (type(threshold) in (int, float) and type(target) in (int, float)
+            and 0 < target < threshold <= 1)
+
+
 def _check_origins(cfg: Config) -> None:
     hosts = {str(h) for h in (cfg.get("server.listen_hosts") or [])}
     for origin in cfg.get("server.ui_origins") or []:
@@ -674,8 +684,8 @@ def load_config(
     if env_overlay:
         _deep_merge(merged, env_overlay, source="env", schema=schema)
 
+    overlay: dict[str, Any] = {}
     if cli:
-        overlay: dict[str, Any] = {}
         for dotted, value in cli.items():
             if value is None:
                 continue
@@ -693,6 +703,18 @@ def load_config(
     except SchemaError as exc:
         raise ConfigError(exc.pointer.lstrip("/") or "config", exc.message, code="INVALID_ARGUMENT") from None
 
-    cfg = Config(values=merged, schema=schema)
+    def keys_of(layer: Mapping[str, Any]) -> frozenset[str]:
+        names: dict[str, Any] = {}
+        _flatten(layer, "", names)
+        return frozenset(names)
+
+    cfg = Config(values=merged, schema=schema, env_keys=keys_of(env_overlay), cli_keys=keys_of(overlay))
     _check_origins(cfg)
+    # Schema bounds on individual numbers cannot express this relationship
+    # and comparisons against NaN alone are not a finite-number check.
+    threshold = cfg.get("compaction.threshold")
+    target = cfg.get("compaction.target_ratio")
+    if not valid_compaction_ratios(threshold, target):
+        raise ConfigError("compaction", "need 0 < target_ratio < threshold <= 1",
+                          code="INVALID_ARGUMENT")
     return cfg

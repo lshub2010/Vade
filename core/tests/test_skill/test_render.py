@@ -105,7 +105,7 @@ def test_l0_budget_drops_whole_lines_never_name_only() -> None:
             self.marker = ""
 
     rows = [Row("alpha", "a" * 80), Row("beta", "b" * 80), Row("gamma", "g" * 80)]
-    text, dropped = render_catalog(rows, [], token_budget=40)  # 160 chars: header + one line
+    text, dropped = render_catalog(rows, [], token_budget=160)  # 160 byte units: header + one line
     kept = text.splitlines()[1:]
     assert dropped == ("beta", "gamma")
     assert all(": " in line and len(line) > 20 for line in kept)
@@ -121,18 +121,18 @@ def test_l0_priority_is_activated_then_hit_count_then_name() -> None:
 
     rows = [Row("alpha"), Row("beta"), Row("gamma")]
 
-    # 120 chars: header + one 49-char line. The activated skill wins outright.
-    text, dropped = render_catalog(rows, ["gamma"], token_budget=30, hits={"beta": 9})
+    # 120 byte units: header + one 49-char line. The activated skill wins outright.
+    text, dropped = render_catalog(rows, ["gamma"], token_budget=120, hits={"beta": 9})
     assert [line.split(":")[0] for line in text.splitlines()[1:]] == ["- gamma"]
     assert dropped == ("alpha", "beta")
 
-    # 160 chars: activation, then the trigger hit count (beta over alpha).
-    text, dropped = render_catalog(rows, ["gamma"], token_budget=40, hits={"beta": 2})
+    # 160 byte units: activation, then the trigger hit count (beta over alpha).
+    text, dropped = render_catalog(rows, ["gamma"], token_budget=160, hits={"beta": 2})
     assert [line.split(":")[0] for line in text.splitlines()[1:]] == ["- beta", "- gamma"]
     assert dropped == ("alpha",)
 
     # No hits: the remainder falls back to name order, byte-stable.
-    text, dropped = render_catalog(rows, [], token_budget=40)
+    text, dropped = render_catalog(rows, [], token_budget=160)
     assert [line.split(":")[0] for line in text.splitlines()[1:]] == ["- alpha", "- beta"]
     assert dropped == ("gamma",)
 

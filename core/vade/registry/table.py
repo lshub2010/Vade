@@ -112,6 +112,7 @@ class Registry:
         heartbeat_interval_s: float = 10.0,
         clock: Callable[[], float] = time.monotonic,
         close_connection: Callable[[str], None] | None = None,
+        drain_connection: Callable[[str], None] | None = None,
         paired_fingerprint: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -122,6 +123,7 @@ class Registry:
         self._heartbeat_interval = heartbeat_interval_s
         self._clock = clock
         self._close_connection = close_connection
+        self._drain_connection = drain_connection
         self._paired_fingerprint = paired_fingerprint
         self._revoked: set[str] = set()
         self._risk_overrides: dict[tuple[str, str], str] = {}
@@ -212,6 +214,10 @@ class Registry:
                     fatal=True,
                 )
 
+            if existing is not None and not existing.enabled:
+                # A reconnect (including the SDK's automatic reconnect) is
+                # not an operator's decision to reverse a disabled node.
+                raise VadeError("PERMISSION_DENIED", "module disabled by operator")
             self._check_concurrency(manifest, existing)
             new_index = self._build_index(manifest, exclude_instance=manifest.instance_id if existing else None)
 
@@ -420,13 +426,19 @@ class Registry:
             return tuple(sorted(self._records.values(), key=lambda r: (r.module_id, r.instance_id)))
 
     # ------------------------------------------------------------------ health
-    def touch(self, module_id: str, instance_id: str, *, rtt_ms: float | None = None) -> None:
+    def touch(self, module_id: str, instance_id: str, *, rtt_ms: float | None = None,
+              connection_id: str | None = None) -> None:
         restored = False
         updated: NodeRecord | None = None
         with self._lock:
             key = (module_id, instance_id)
             record = self._records.get(key)
-            if record is None:
+            # The old socket of a reconnect can still be delivering a
+            # heartbeat. Check and mutate under one lock, never revive a
+            # disabled/revoked node or credit a replacement socket.
+            if record is None or not record.enabled or record.health is HealthState.REJECTED:
+                return
+            if connection_id is not None and record.connection_id != connection_id:
                 return
             restored = record.health is not HealthState.ONLINE
             if restored:
@@ -439,12 +451,15 @@ class Registry:
             # change and must reach the topology, not only the model catalog.
             self._publish_status(updated)
 
-    def mark_disconnected(self, module_id: str, instance_id: str) -> None:
+    def mark_disconnected(self, module_id: str, instance_id: str, *,
+                          connection_id: str | None = None) -> None:
         with self._lock:
             key = (module_id, instance_id)
             record = self._records.get(key)
             if record is None:
                 return
+            if connection_id is not None and record.connection_id != connection_id:
+                return  # stale close after reconnect, disable or revoke
             # Record is retained so the topology can still draw a grey dotted line.
             gone = replace(record, connection_id=None, health=HealthState.OFFLINE)
             self._records[key] = gone
@@ -531,8 +546,13 @@ class Registry:
             self._index = new_index
             self._bump()
         self._publish_status(updated)
-        if not enabled and record.connection_id and self._close_connection:
-            self._close_connection(record.connection_id)
+        if not enabled and record.connection_id:
+            # Only operator disable gets a grace period. Revoke, disconnect
+            # and non-module devices still take the immediate close path.
+            stop = self._drain_connection if record.kind == "module" else None
+            stop = stop or self._close_connection
+            if stop:
+                stop(record.connection_id)
 
     def disconnect(self, module_id: str, instance_id: str) -> None:
         record = self.get(module_id, instance_id)

@@ -377,3 +377,54 @@ async def test_the_key_lifetime_rule_does_not_touch_the_browser_channel():
         assert connection.state is ConnectionState.ESTABLISHED
     finally:
         await stop(connection, task)
+
+
+@pytest.mark.asyncio
+async def test_operator_drain_waits_for_existing_replies_and_stops_admission():
+    async def never_called(conn, message):
+        raise AssertionError("new work reached the handler during drain")
+
+    ws = FakeWs()
+    conn, task = await start(ws, FakeCrypto(), on_rpc=never_called)
+    try:
+        call = asyncio.create_task(conn.request("tools/call", {"tool": "echo"}))
+        await wait_until(lambda: len(ws.sent) == 1)
+        await asyncio.to_thread(conn.request_drain, 2000)
+        await wait_until(lambda: len(ws.sent) == 2)
+        assert ws.replies()[-1] == {"jsonrpc": "2.0", "method": "module/drain",
+                                    "id": 2, "params": {"grace_ms": 2000}}
+        ws.feed(inbound({"id": 2, "result": {"accepted": True}}))
+        ws.feed(inbound({"id": 3, "method": "module/capabilities.update"}))
+        await wait_until(lambda: len(ws.sent) == 3)
+        assert ws.replies()[-1]["error"]["code"] == "MODULE_DRAINING"
+        assert conn.state is ConnectionState.DRAINING and not call.done()
+        with pytest.raises(VadeError) as caught:
+            await conn.request("tools/call", {"tool": "echo"})
+        assert caught.value.code == "MODULE_DRAINING"
+        ws.feed(inbound({"id": 1, "result": {"ok": True}}))
+        assert (await call) == {"ok": True}
+        await asyncio.wait_for(task, timeout=1)
+        assert ws.close_codes == [CLOSE_GOING_AWAY]
+    finally:
+        await stop(conn, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_drain_has_a_deadline_and_cannot_delay_revocation(revoke):
+    ws = FakeWs()
+    conn, task = await start(ws, FakeCrypto())
+    try:
+        call = asyncio.create_task(conn.request("tools/call", {"tool": "echo"}))
+        await wait_until(lambda: len(ws.sent) == 1)
+        conn.request_drain(30_000 if revoke else 60)
+        await wait_until(lambda: len(ws.sent) == 2)
+        if revoke:
+            conn.request_close(CLOSE_GOING_AWAY, "fingerprint revoked")
+        await asyncio.wait_for(task, timeout=1)
+        with pytest.raises(VadeError) as caught:
+            await call
+        assert caught.value.code == "UNAVAILABLE"
+        assert not conn._pending and len(ws.close_codes) == 1
+    finally:
+        await stop(conn, task)

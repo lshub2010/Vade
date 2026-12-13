@@ -24,6 +24,7 @@ from typing import Any, Mapping, Sequence
 from ..blob.ids import is_id
 from ..errors import VadeError
 from ..logging import get_logger
+from .quote import QUOTE, normalize_quote, quote_text
 
 __all__ = [
     "TEXT",
@@ -263,7 +264,7 @@ def _normalize_file(part: Mapping[str, Any], field: str) -> dict[str, Any]:
 
 
 def normalize(
-    blocks: Sequence[Mapping[str, Any]], limits: PartLimits
+    blocks: Sequence[Mapping[str, Any]], limits: PartLimits, *, quote_v1: bool = False
 ) -> tuple[dict[str, Any], ...]:
     """§6.4 step 3: part types, required fields, per-turn text budget.
 
@@ -303,6 +304,10 @@ def normalize(
                 )
             text_chars += len(text)
             out.append({"type": TEXT, "text": text})
+            continue
+
+        if kind == QUOTE and quote_v1:
+            out.append(normalize_quote(block, index))
             continue
 
         if kind == AUDIO:
@@ -359,6 +364,8 @@ def parts_text(parts: Sequence[Mapping[str, Any]]) -> str:
             text = str(part.get("text") or "")
             if text:
                 pieces.append(text)
+        elif kind == QUOTE:
+            pieces.append(quote_text(part))
         elif kind == IMAGE:
             pieces.append(f"[image: {part.get('name') or 'image'}]")
         elif kind == FILE:

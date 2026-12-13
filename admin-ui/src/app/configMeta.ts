@@ -16,7 +16,14 @@ export interface ConfigMeta {
   group: ConfigGroup;
 }
 
+export const DEFAULT_MODEL_KEY = 'llm.default_model';
+
 const META: Record<string, ConfigMeta> = {
+  [DEFAULT_MODEL_KEY]: {
+    label: '全局默认模型',
+    hint: '影响这台内核上所有跟随默认设置的会话，从下一轮开始生效。单独选过模型的会话不变。',
+    group: 'other',
+  },
   'evolve.enabled': {
     label: '自进化总开关',
     hint: '关闭后不再产生新记忆与提案；已有记忆与技能保留，已排队的复盘不再执行。',
@@ -24,7 +31,7 @@ const META: Record<string, ConfigMeta> = {
   },
   'evolve.nudge_interval': {
     label: '复盘间隔',
-    hint: '每 N 轮对话触发一次旁路复盘。区间下界 5 会把复盘频率拉到最高，费用近似线性上升。',
+    hint: '每 5–50 轮对话复盘一次。间隔越短，复盘越频繁，费用也越高。',
     unit: '轮',
     group: 'evolve',
   },
@@ -65,7 +72,7 @@ const META: Record<string, ConfigMeta> = {
   },
   'memory.session_inject_char_limit': {
     label: '会话注入预算',
-    hint: '下一轮起按新预算裁剪注入内容；已存记忆不删，只是不注入。',
+    hint: '从下一轮开始，内核按整条记忆截取，换行也计入字符数。不会删除或改写记忆。调高此值不会放宽记忆模块的返回上限。',
     unit: '字符',
     group: 'memory',
   },
@@ -101,16 +108,18 @@ const META: Record<string, ConfigMeta> = {
   },
   'compaction.threshold': {
     label: '压缩触发阈值',
-    hint: '改它等于改费用曲线。',
+    hint: '达到此比例后开始压缩。调整阈值会改变费用曲线：越低，越早压缩。',
     group: 'memory',
   },
   'compaction.target_ratio': {
     label: '压缩目标比例',
+    hint: '压缩后尽量保留的上下文占比，必须低于触发阈值。',
     group: 'memory',
   },
   'compaction.protect_last_n': {
-    label: '压缩保护末 N 轮',
-    unit: '轮',
+    label: '保留最近的消息',
+    hint: '最近的这些消息不压缩。同一组工具调用和结果会一起保留。',
+    unit: '条',
     group: 'memory',
   },
   'policy.approval_timeout_s': {
@@ -164,8 +173,30 @@ export const READ_ONLY_MIRROR: ReadonlySet<string> = new Set([
   'e2e.enabled',
 ]);
 
+// The editor's policy ranges (§7.9) are narrower than older C-18 files.
+// C-16 ConfigItem.min/max are integers; ratio controls need decimal bounds.
+export function policyRule(key: string) {
+  switch (key) {
+    case 'memory.session_inject_char_limit': return { min: 600, max: 20_000, decimal: false };
+    case 'compaction.threshold': return { min: 0.3, max: 0.9, decimal: true };
+    case 'compaction.target_ratio': return { min: 0.1, max: 0.4, decimal: true };
+    case 'compaction.protect_last_n': return { min: 5, max: 50, decimal: false };
+    default: return null;
+  }
+}
+
 export function isEditable(item: ConfigItem): boolean {
-  return !READ_ONLY_MIRROR.has(item.key);
+  if (policyRule(item.key)) {
+    const tag = item.key === 'memory.session_inject_char_limit'
+      ? /^"inject-v1-[0-9a-f]{32}"$/ : /^"compact-v1-[0-9a-f]{32}"$/;
+    return item.mode === 'hot' && item.writable === true &&
+      ['default', 'core.toml', 'overrides'].includes(item.source) &&
+      typeof item.etag === 'string' && tag.test(item.etag) &&
+      typeof item.value === 'number' && Number.isFinite(item.value);
+  }
+  // Global model edits use a dedicated, versioned picker. Never fall through
+  // to the generic, unconditional PUT, even against a partially upgraded Core.
+  return item.key !== DEFAULT_MODEL_KEY && !READ_ONLY_MIRROR.has(item.key) && item.writable !== false;
 }
 
 export type ConfigKind = 'bool' | 'enum' | 'number' | 'text';
@@ -179,11 +210,11 @@ export function kindOf(item: ConfigItem): ConfigKind {
 
 export type DangerKind = 'evolve-off' | 'budget-zero' | 'nudge-low' | null;
 
-/** 三项必须二次确认：关总开关、预算归零、复盘间隔落到 5 以下。 */
+/** 三项必须二次确认：关总开关、预算归零、复盘间隔调到最短的 5 轮。 */
 export function dangerOf(key: string, value: unknown): DangerKind {
   if (key === 'evolve.enabled' && value === false) return 'evolve-off';
   if (key === 'evolve.daily_token_budget' && value === 0) return 'budget-zero';
-  if (key === 'evolve.nudge_interval' && typeof value === 'number' && value < 5) return 'nudge-low';
+  if (key === 'evolve.nudge_interval' && value === 5) return 'nudge-low';
   return null;
 }
 
@@ -221,6 +252,7 @@ export function formatCompact(value: number): string {
 
 export function formatConfigValue(item: ConfigItem): string {
   const value = item.value;
+  if (item.key === DEFAULT_MODEL_KEY && value === '') return '按模型优先级自动选择';
   const meta = metaOf(item.key);
   if (typeof value === 'boolean') return value ? '开' : '关';
   if (typeof value === 'number') {
@@ -236,12 +268,37 @@ export function formatConfigValue(item: ConfigItem): string {
 export function validateNumber(item: ConfigItem, raw: string): { value?: number; error?: string } {
   const text = raw.trim();
   if (text.length === 0) return { error: '请输入数字' };
-  if (!/^-?\d+$/.test(text)) return { error: '只接受整数' };
-  const value = Number.parseInt(text, 10);
+  const rule = policyRule(item.key);
+  if (rule?.decimal) {
+    if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(text)) return { error: '请输入小数比例，例如 0.35' };
+  } else if (!/^-?\d+$/.test(text)) {
+    return { error: '只接受整数' };
+  }
+  const value = Number(text);
+  if (rule && !(value >= rule.min && value <= rule.max)) {
+    return { error: `请输入 ${rule.min}–${rule.max} 之间的值` };
+  }
   if (!Number.isFinite(value)) return { error: '请输入数字' };
+  // The older frozen config schema accepts >=1. The policy editor and
+  // Memory both require 5–50 (FR-9.67), even against an older Core.
+  if (item.key === 'evolve.nudge_interval' && (value < 5 || value > 50)) {
+    return { error: '复盘间隔需为 5–50 轮' };
+  }
   if (item.min !== undefined && value < item.min) return { error: `不能小于 ${item.min}` };
   if (item.max !== undefined && value > item.max) return { error: `不能大于 ${item.max}` };
   return { value };
+}
+
+/** An edit is still bound to the policy the operator actually saw. */
+export function policyWrite(
+  item: ConfigItem, value: unknown, draftTag: string | undefined, readOnly: boolean,
+) {
+  if (
+    readOnly || !policyRule(item.key) || !isEditable(item) ||
+    draftTag !== item.etag || typeof value !== 'number' ||
+    validateNumber(item, String(value)).value !== value
+  ) return null;
+  return { method: 'PUT' as const, ifMatch: draftTag, body: { key: item.key, value } };
 }
 
 // ------------------------------------------------------------- 复盘成本估算
@@ -288,4 +345,32 @@ export function estimateNudge(rows: AuditRow[], interval: number, days = 7): Nud
     tokensPerDay: perReview === null ? null : Math.round(reviewsPerDay * perReview),
     truncated: false,
   };
+}
+
+/** The model allow-list is scoped to the admin target, not the paired chat endpoint. */
+export function defaultModelChoices(item: ConfigItem, readOnly: boolean): string[] | null {
+  if (
+    readOnly || item.key !== DEFAULT_MODEL_KEY || item.mode !== 'hot' || item.writable !== true ||
+    item.source === 'env' || item.source === 'cli' || typeof item.value !== 'string' ||
+    typeof item.etag !== 'string' || !/^"[!#-~]{1,256}"$/.test(item.etag) ||
+    !Array.isArray(item.values) || !item.values.includes('') ||
+    !item.values.every((id) => typeof id === 'string' && (
+      id === '' || (id === id.trim() && /^[^/\x00-\x1f\x7f]+\/[^\x00-\x1f\x7f]+$/.test(id) && !id.endsWith('/'))
+    ))
+  ) return null;
+  return [...new Set(item.values)];
+}
+
+export interface ModelDraft {
+  value: string;
+  etag: string;
+}
+
+/** Pin the edit to exactly what was shown, including while a dialog is open. */
+export function defaultModelWrite(item: ConfigItem, draft: ModelDraft | null, readOnly: boolean) {
+  if (
+    !draft || draft.etag !== item.etag || draft.value === item.value ||
+    !defaultModelChoices(item, readOnly)?.includes(draft.value)
+  ) return null;
+  return { method: 'PUT' as const, ifMatch: draft.etag, body: { key: item.key, value: draft.value } };
 }

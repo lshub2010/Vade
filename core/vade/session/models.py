@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any, Mapping
 
 from .parts import parts_text
+from .quote import QUOTE, quote_text
 
 __all__ = [
     "Message", "Role", "TurnState", "Turn", "Session", "SessionGroup", "QueueItem", "Event",
@@ -175,7 +176,7 @@ class Message:
             payload["tool_call_id"] = self.tool_call_id
         if self.tool_calls:
             payload["tool_calls"] = [dict(c) for c in self.tool_calls]
-        if not self.parts or all(p.get("type") == "text" for p in self.parts):
+        if not self.parts or all(p.get("type") in ("text", QUOTE) for p in self.parts):
             return payload
 
         blocks: list[dict[str, Any]] = []
@@ -183,6 +184,8 @@ class Message:
             kind = part.get("type")
             if kind == "text":
                 blocks.append({"type": "text", "text": str(part.get("text") or "")})
+            elif kind == QUOTE:
+                blocks.append({"type": "text", "text": quote_text(part)})
             elif kind == "image":
                 url = (images or {}).get(str(part.get("file_id") or ""))
                 if url:
@@ -214,7 +217,7 @@ class Message:
             "parts": self.wire_parts(),
         }
 
-    def to_snapshot(self) -> dict[str, Any]:
+    def to_snapshot(self, *, quote_v1: bool = False) -> dict[str, Any]:
         """`ui/attach` shape: the C-05 row with the derived text sent ONCE.
 
         `to_dict()` writes both `content` and the text part it projects — the
@@ -233,6 +236,11 @@ class Message:
         """
         data = self.to_dict()
         parts = data["parts"]
+        if not quote_v1 and parts and parts[0].get("type") == QUOTE:
+            # Kotlin skips unknown part types and uses content only when no
+            # known part remains. Project the first part *before* bounding
+            # and elision so mixed image/file replies keep a readable quote.
+            parts[0] = {"type": "text", "text": quote_text(parts[0])}
         if not parts or all(part.get("type") == "text" for part in parts):
             data.pop("parts", None)
         return data

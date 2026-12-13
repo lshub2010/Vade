@@ -38,7 +38,10 @@ from ..session.helpers import CollectSink, GateExecutor, wait_until
 def _config(tmp_path: Any) -> Any:
     # `llm.provider = mock` keeps the assembly hermetic; the turn that matters
     # here is blocked on a gate, never on a provider.
-    return load_config(cli={"core.data_dir": str(tmp_path), "llm.provider": "mock"})
+    # These assertions deliberately inspect the internal evolve journal.
+    # AC-26 forbids collecting that transcript without explicit consent.
+    return load_config(cli={"core.data_dir": str(tmp_path), "llm.provider": "mock",
+                            "evolve.enabled": True, "evolve.allow_transcript": True})
 
 
 async def _boot(tmp_path: Any) -> App:

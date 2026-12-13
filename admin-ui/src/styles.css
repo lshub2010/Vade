@@ -1857,6 +1857,16 @@ a:hover {
   overflow-wrap: anywhere;
 }
 
+.config-value-line,
+.model-choice {
+  overflow-wrap: anywhere;
+}
+
+.model-choice select {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .config-value-line {
   font-size: 14px;
   color: #d5deee;

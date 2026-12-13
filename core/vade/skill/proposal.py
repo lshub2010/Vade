@@ -261,6 +261,8 @@ class ProposalService:
         from ..transport.connection import RpcError
 
         try:
+            if self.bus is None or not self.bus.may_propose(connection):
+                raise VadeError("PERMISSION_DENIED", "active evolve subscription required")
             return self.submit(params or {}, connection=connection)
         except VadeError as exc:
             return RpcError(exc.code, exc.message)

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import ipaddress
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..errors import VadeError
 from ..logging import get_logger
@@ -123,12 +123,13 @@ def make_server(
     port: int,
     cert: str | Path | None,
     key: str | Path | None,
+    server_factory: Callable[[Any], Any] | None = None,
 ) -> Any:
     import uvicorn
 
     assert_isolated(host, port)
     require_tls(host, cert, key)
-    return uvicorn.Server(
+    return (server_factory or uvicorn.Server)(
         uvicorn.Config(
             app, host=host, port=port,
             ssl_certfile=str(cert) if cert else None,

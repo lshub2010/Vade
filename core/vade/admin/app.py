@@ -28,7 +28,7 @@ import logging
 import os
 import secrets
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -40,7 +40,9 @@ from starlette.responses import JSONResponse, RedirectResponse, Response, Stream
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from ..config import ENV_NESTING, ENV_PREFIX, SCHEMA_PATH
+from ..config import (
+    ENV_NESTING, ENV_PREFIX, SCHEMA_PATH, looks_like_secret_value, valid_compaction_ratios,
+)
 from ..errors import VadeError, http_status
 from ..identity.pairing import Purpose
 from ..logging import get_logger
@@ -56,7 +58,7 @@ from .memory import build_routes as memory_routes
 from .setup import SetupService
 from .skills import build_routes as skill_routes
 from .stream import EventStream
-from .views import to_public_view
+from .views import ModulePeers, public_layout, to_public_view
 
 __all__ = [
     "AdminConfig", "AdminContext", "create_admin_app", "login_message", "refresh_message",
@@ -110,6 +112,17 @@ def readonly_exempt(path: str) -> bool:
     """True iff a browser session may issue a non-GET request to `path`."""
     return path in READONLY_EXEMPT or path.startswith(PREAUTH_PREFIXES)
 
+# The C-18 loader also accepts older installations outside the editor's
+# narrower §7.9 limits. C-16 ConfigItem.min/max stay integer schema bounds.
+MEMORY_INJECT = "memory.session_inject_char_limit"
+MEMORY_INJECT_RANGE = (600, 20_000)
+COMPACTION_EDITOR = {
+    "compaction.threshold": (0.3, 0.9),
+    "compaction.target_ratio": (0.1, 0.4),
+    "compaction.protect_last_n": (5, 50),
+}
+
+
 #: §7.9 whitelist: the ONLY config keys the admin plane lists or writes.
 #:
 #: Every name here must be a real leaf of `schema/config.schema.json`. That is
@@ -128,11 +141,14 @@ CONFIG_ITEMS: dict[str, dict[str, Any]] = {
     "evolve.enabled": {"danger": "off"},
     "evolve.daily_token_budget": {"danger": "zero"},
     "evolve.nudge_interval": {"danger": "low"},
+    MEMORY_INJECT: {},
     "memory.global_capacity": {},
     "memory.ttl_days": {},
     "policy.approval_timeout_s": {},
     "audit.retention_days": {},
     "core.log_level": {},
+    "llm.default_model": {},
+    **{key: {} for key in COMPACTION_EDITOR},
 }
 
 
@@ -312,6 +328,9 @@ class AdminContext:
     _bind_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     _invites: dict[str, str] = field(default_factory=dict)
     _config_overrides: dict[str, Any] = field(default_factory=dict)
+    # An ABA-safe version for the whole dependency group, not a credential.
+    _compaction_revision: str = field(default_factory=lambda: secrets.token_hex(16))
+    _injection_revision: str = field(default_factory=lambda: secrets.token_hex(16))
     _layout: dict[str, Any] = field(default_factory=lambda: {"rev": 0, "nodes": []})
     #: Per-IP window for unauthenticated `admin.rejected` rows (see
     #: `write_rejected`). Process-local: the budget is about load shedding, not
@@ -331,6 +350,7 @@ class AdminContext:
     #: The registry listener that turns health flips into `node.upsert`; kept so
     #: the attachment is idempotent when `create_admin_app` runs twice in tests.
     _registry_listener: Any = None
+    _module_peers: ModulePeers = field(default_factory=ModulePeers, repr=False)
     _limits: dict[str, list[float]] = field(default_factory=dict)
     _global_failures: list[float] = field(default_factory=list)
     _locked_until: float = 0.0
@@ -587,11 +607,12 @@ class AdminContext:
     def source_of(self, key: str) -> str:
         """Which layer the effective value comes from, in `load_config()` order.
 
-        `env` beats `overrides` beats `core.toml` beats the default. `cli` is
-        indistinguishable from a config object alone, so a value that is neither
-        the default nor explained by env/overrides is reported as `core.toml`.
+        CLI and environment settings outrank the writable overrides layer,
+        even if the configured value happens to match the default.
         """
-        if env_name(key) in os.environ:
+        if key in getattr(self.app_config, "cli_keys", ()):
+            return "cli"
+        if key in getattr(self.app_config, "env_keys", ()) or env_name(key) in os.environ:
             return "env"
         if has_dotted(self._config_overrides, key):
             return "overrides"
@@ -613,7 +634,8 @@ class AdminContext:
         if isinstance(values, dict):
             set_dotted(values, key, value)
 
-    def apply_hot(self, key: str, value: Any) -> bool:
+    def apply_hot(self, key: str, value: Any, *,
+                  pending: list[asyncio.Task[Any]] | None = None) -> bool:
         """Run the registered applier for a hot key. False = it did not apply.
 
         A failure is logged and reported as `needs_restart`, never swallowed
@@ -625,6 +647,13 @@ class AdminContext:
             return False
         try:
             applier(self, value)
+            if key in {"evolve.enabled", "evolve.nudge_interval"}:
+                refresh = getattr(self._app, "refresh_evolve", None)
+                tasks = refresh(key) if callable(refresh) else []
+                if pending is not None:
+                    pending.extend(tasks)
+                if key == "evolve.nudge_interval" and not tasks:
+                    return False  # no live Memory consumer to apply this interval
         except Exception as exc:  # noqa: BLE001 - report, never 500 a saved write
             log.error("hot apply failed (key=%s): %s", key, exc,
                       extra={"code": None, "msg": "config_apply_failed"})
@@ -1449,6 +1478,9 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         )
         layout = next((n for n in ctx._layout.get("nodes", [])
                        if isinstance(n, dict) and n.get("id") == record.node_id), None)
+        peer = ctx._module_peers.endpoint(ctx._app, record)
+        if peer is not None:
+            record = replace(record, endpoint=peer)  # transient admin projection only
         return to_public_view(record, tool_names=names, layout=layout,
                               revoked=record.health.value == "rejected")
 
@@ -1676,7 +1708,68 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         return JSONResponse(result)
 
     # ------------------------------------------------------------------- config
-    def _config_items() -> list[dict[str, Any]]:
+    def _default_model_options(session: Any) -> dict[str, Any]:
+        # Never take IDs from another data-plane target. This is the exact
+        # resolver used when a turn dequeues, and catalog() does no network I/O.
+        resolver = getattr(ctx._app, "models", None)
+        available = (
+            ctx.app_config is not None and getattr(resolver, "config", None) is ctx.app_config
+            and callable(getattr(resolver, "catalog", None))
+            and callable(getattr(resolver, "default_changed", None))
+        )
+        choices = [""]
+        if available:
+            # IDs originate in provider metadata, not in our own schema.
+            # Don't offer malformed names or values the config loader would
+            # reject as literal credentials on the next start.
+            choices.extend(
+                entry.id for entry in resolver.catalog().available()
+                if entry.id.isprintable() and entry.id == entry.id.strip()
+                and not entry.id.endswith("/") and not looks_like_secret_value(entry.id)
+                and not looks_like_secret_value(entry.model)
+            )
+        current = ctx.live_value("llm.default_model", "")
+        source = ctx.source_of("llm.default_model")
+        # This validator is scoped to this Core + this item. A registry
+        # heartbeat or an unrelated config write must not lose an edit. The
+        # selected ID is separately revalidated against the *live* catalog.
+        digest = hashlib.sha256(json.dumps(
+            [ctx.identity.public_b64(), "llm.default_model", current, source]
+        ).encode()).hexdigest()
+        return {
+            "values": choices,
+            "writable": available and session.mode == "device" and source not in {"env", "cli"},
+            "etag": f'"model-v1-{digest[:32]}"',
+        }
+
+    def _injection_options(session: Any) -> dict[str, Any]:
+        source = ctx.source_of(MEMORY_INJECT)
+        current = ctx.live_value(MEMORY_INJECT, schema_leaf(MEMORY_INJECT)["default"])
+        digest = hashlib.sha256(json.dumps([
+            ctx.identity.public_b64(), ctx._injection_revision, MEMORY_INJECT, current, source,
+        ]).encode()).hexdigest()
+        return {
+            "etag": f'"inject-v1-{digest[:32]}"',
+            "writable": session.mode == "device" and source not in {"env", "cli"},
+            "min": MEMORY_INJECT_RANGE[0], "max": MEMORY_INJECT_RANGE[1],
+        }
+
+    def _compaction_options(session: Any, key: str) -> dict[str, Any]:
+        # A draft of either ratio depends on the other ratio. Pin all three
+        # controls to this Core + group + key; unrelated edits do not conflict.
+        enabled = ctx.live_value("compaction.enabled", True) is True
+        values = [(k, ctx.live_value(k, schema_leaf(k)["default"]), ctx.source_of(k))
+                  for k in COMPACTION_EDITOR]
+        digest = hashlib.sha256(json.dumps([
+            ctx.identity.public_b64(), ctx._compaction_revision, key, enabled, values,
+        ], allow_nan=False).encode()).hexdigest()
+        return {
+            "etag": f'"compact-v1-{digest[:32]}"',
+            "writable": (enabled and session.mode == "device"
+                         and ctx.source_of(key) not in {"env", "cli"}),
+        }
+
+    def _config_items(session: Any) -> list[dict[str, Any]]:
         """One row per whitelisted key: live value, origin, and honest mode.
 
         `value`/`source` come from the loaded config (`ctx.app_config`), not from
@@ -1700,12 +1793,24 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
                 item["max"] = leaf["maximum"]
             if "enum" in leaf:
                 item["values"] = list(leaf["enum"])
+            if key in {"evolve.enabled", "evolve.nudge_interval"}:
+                item["writable"] = session.mode == "device" and item["source"] not in {"env", "cli"}
+            if key == "evolve.nudge_interval":
+                # The frozen loader accepts historic values >=1. The policy
+                # editor is narrower by design (§7.9.1) and matches Memory.
+                item.update(min=5, max=50)
+            if key == MEMORY_INJECT:
+                item.update(_injection_options(session))
+            if key in COMPACTION_EDITOR:
+                item.update(_compaction_options(session, key))
+            if key == "llm.default_model":
+                item.update(_default_model_options(session))
             items.append(item)
         return items
 
     async def get_config(request: Request) -> Response:
-        guard(request)
-        return JSONResponse({"items": _config_items()})
+        session = guard(request)
+        return JSONResponse({"items": _config_items(session)})
 
     async def put_config(request: Request) -> Response:
         session = guard(request)
@@ -1719,6 +1824,40 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             raise VadeError("UNKNOWN_CONFIG_KEY", f"unknown config key {key!r}")
         leaf = schema_leaf(key)
         value = _coerce_item(key, leaf, body.get("value"))
+        if key == MEMORY_INJECT:
+            options = _injection_options(session)
+            if not options["writable"]:
+                raise VadeError("PERMISSION_DENIED", "memory policy is managed outside this session")
+            if request.headers.getlist("if-match") != [options["etag"]]:
+                raise VadeError("TOOL_CONFLICT", "refresh the injection policy before saving")
+            if not options["min"] <= value <= options["max"]:
+                raise VadeError("INVALID_ARGUMENT", "injection limit must be 600 to 20000 characters")
+        if key in COMPACTION_EDITOR:
+            options = _compaction_options(session, key)
+            if not options["writable"]:
+                raise VadeError("PERMISSION_DENIED", "compaction is disabled or externally managed")
+            if request.headers.getlist("if-match") != [options["etag"]]:
+                raise VadeError("TOOL_CONFLICT", "refresh the compaction policy before saving")
+            low, high = COMPACTION_EDITOR[key]
+            if not low <= value <= high:
+                raise VadeError("INVALID_ARGUMENT", f"{key} must be between {low} and {high}")
+            ratios = {k: ctx.live_value(k, schema_leaf(k)["default"]) for k in COMPACTION_EDITOR}
+            ratios[key] = value
+            if not valid_compaction_ratios(ratios["compaction.threshold"], ratios["compaction.target_ratio"]):
+                raise VadeError("INVALID_ARGUMENT", "target_ratio must be lower than threshold")
+        if key in {"evolve.enabled", "evolve.nudge_interval"}:
+            if session.mode != "device" or ctx.source_of(key) in {"cli", "env"}:
+                raise VadeError("PERMISSION_DENIED", "evolve policy is managed outside this session")
+            if key == "evolve.nudge_interval" and not 5 <= value <= 50:
+                raise VadeError("INVALID_ARGUMENT", "review interval must be 5 to 50 turns")
+        if key == "llm.default_model":
+            options = _default_model_options(session)
+            if not options["writable"]:
+                raise VadeError("PERMISSION_DENIED", "the global default is managed outside this session")
+            if request.headers.getlist("if-match") != [options["etag"]]:
+                raise VadeError("TOOL_CONFLICT", "refresh this Core's default model before saving")
+            if value not in options["values"]:
+                raise VadeError("INVALID_ARGUMENT", "choose an available model or clear the default")
         old = ctx.live_value(key, leaf.get("default"))
         danger = _danger(key, value, old)
         if danger and body.get("confirm") is not True:
@@ -1739,12 +1878,24 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         # The running config follows every accepted write; `needs_restart` is
         # what says whether the components have actually picked it up.
         ctx.set_live(key, value)
+        if key == MEMORY_INJECT:
+            ctx._injection_revision = secrets.token_hex(16)
+        if key in COMPACTION_EDITOR:
+            ctx._compaction_revision = secrets.token_hex(16)
         mode = item_mode(key)
-        applied = bool(mode == "hot" and ctx.apply_hot(key, value))
+        pending: list[asyncio.Task[Any]] = []
+        applied = bool(mode == "hot" and ctx.apply_hot(key, value, pending=pending))
+        if pending:
+            # A notification has no peer acknowledgement (RFC-0018). Only
+            # claim live dispatch after every selected socket accepted it.
+            pushed = await asyncio.gather(*pending, return_exceptions=True)
+            wire_key = "evolve_enabled" if key == "evolve.enabled" else "nudge_interval"
+            applied = applied and all(isinstance(keys, frozenset) and wire_key in keys for keys in pushed)
         event = ctx.write_audit(
             kind="config.changed", status="ok", code=None, actor=actor_of(session),
             method="PUT /admin/api/config",
-            extra={"key": key, "old": old, "new": value, "mode": mode, "applied": applied},
+            extra={"key": key, "old": old, "new": value, "mode": mode, "applied": applied,
+                   "source": "overrides"},
         )
         return JSONResponse({
             "applied": applied,
@@ -1788,7 +1939,7 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
     # ------------------------------------------------------------------- layout
     async def get_layout(request: Request) -> Response:
         guard(request)
-        return JSONResponse(ctx._layout)
+        return JSONResponse(public_layout(ctx._layout))
 
     async def patch_layout(request: Request) -> Response:
         session = guard(request)
@@ -2031,12 +2182,20 @@ def _danger(key: str, value: Any, old: Any) -> str | None:
         return "turning evolution off stops new memories and proposals"
     if rule == "zero" and value == 0:
         return "a zero budget stops generation for the rest of the day"
-    if rule == "low" and isinstance(value, int) and value < 5:
-        return "an interval below 5 turns will spend tokens quickly"
+    if rule == "low" and value == 5:
+        return "reviewing every 5 turns is the highest frequency and may increase cost"
     return None
 
 
 # ------------------------------------------------------------------ hot appliers
+def _apply_default_model(ctx: "AdminContext", value: Any) -> None:
+    """Dequeue reads the shared config on each turn. Invalidate cached listings too."""
+    resolver = getattr(ctx._app, "models", None)
+    if resolver is None or resolver.config is not ctx.app_config or resolver.config.get("llm.default_model") != value:
+        raise VadeError("UNSUPPORTED", "no live model resolver for this config")
+    resolver.default_changed()
+
+
 def _apply_log_level(ctx: "AdminContext", value: Any) -> None:
     """`core.log_level`: change the live root logger level.
 
@@ -2068,13 +2227,58 @@ def _apply_approval_timeout(ctx: "AdminContext", value: Any) -> None:
     manager.timeout_s = float(value)
 
 
+def _apply_memory_injection(ctx: AdminContext, value: int) -> None:
+    """Only the local prompt ceiling changes; no module config RPC or write."""
+    from ..loop.context import ContextBuilder
+
+    config = getattr(ctx._app, "config", None)
+    engine = getattr(ctx._app, "loop", None)
+    builder = getattr(engine, "context", None)
+    # The lazy wrapper can exist even in builds missing the adapter.
+    # This proves the local consumer, not that a remote node is online.
+    ports = (getattr(engine, "memory", None), getattr(ctx._app, "memory_port", None))
+    if (config is None or config is not ctx.app_config or config.get(MEMORY_INJECT) != value
+            or not isinstance(builder, ContextBuilder)
+            or not all(callable(getattr(port, "read_session", None)) for port in ports)):
+        raise VadeError("UNSUPPORTED", "no active session memory prompt consumer")
+    builder.apply_memory_limit(value)
+
+
+def _apply_compaction(ctx: AdminContext, _value: Any) -> None:
+    from ..loop.context import ContextBuilder
+
+    config = getattr(ctx._app, "config", None)
+    builder = getattr(getattr(ctx._app, "loop", None), "context", None)
+    if (config is None or config is not ctx.app_config or not isinstance(builder, ContextBuilder)
+            or config.get("compaction.enabled") is not True):
+        raise VadeError("UNSUPPORTED", "no active context fitter for this configuration")
+    builder.apply_policy(**{key.split(".", 1)[1]: config.get(key) for key in COMPACTION_EDITOR})
+
+
+def _apply_evolve_enabled(ctx: AdminContext, value: Any) -> None:
+    bus = getattr(ctx._app, "event_bus", None)
+    if bus is None:
+        raise VadeError("UNSUPPORTED", "the evolve channel is not installed in this core")
+    bus.set_evolve_enabled(value is True)
+
+
+def _apply_nudge_interval(ctx: AdminContext, value: Any) -> None:
+    config = getattr(ctx._app, "config", None)
+    if config is None or config is not ctx.app_config or config.get("evolve.nudge_interval") != value:
+        raise VadeError("UNSUPPORTED", "no live evolve policy source for this config")
+
+
 #: Keys whose `hot` label is backed by code that changes the running process.
 #: A key missing here reports `mode: "restart"` no matter what the schema says —
 #: the schema describes C-18 ownership, not whether this build re-reads the
-#: value. `evolve.*` has no consumer in this core yet (M4b is not built), so
-#: claiming it applied would be exactly the fake-hot bug.
+#: value. Module-owned token budgets still require a live consumer.
 HOT_APPLIERS: dict[str, Callable[["AdminContext", Any], None]] = {
+    **{key: _apply_compaction for key in COMPACTION_EDITOR},
+    MEMORY_INJECT: _apply_memory_injection,
     "core.log_level": _apply_log_level,
+    "evolve.enabled": _apply_evolve_enabled,
+    "evolve.nudge_interval": _apply_nudge_interval,
+    "llm.default_model": _apply_default_model,
     "policy.approval_timeout_s": _apply_approval_timeout,
 }
 

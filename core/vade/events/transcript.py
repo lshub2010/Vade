@@ -179,12 +179,15 @@ def turn_payload(store: Any, session_id: str, turn_id: str, *, state: str | None
 
 
 def closed_payload(store: Any, session_id: str, *, tail: int = TAIL_TURNS,
-                   closed_at: int | None = None) -> dict[str, Any] | None:
+                   closed_at: int | None = None,
+                   include_turns: set[str] | None = None) -> dict[str, Any] | None:
     """Build the `session.closed` payload: per-turn metadata plus the last `tail` texts."""
     session = store.load(session_id)
     if session is None:
         return None
     turns = list(getattr(session, "turns", ()) or ())
+    if include_turns is not None:
+        turns = [turn for turn in turns if str(getattr(turn, "id", "")) in include_turns]
     rows: list[dict[str, Any]] = []
     tails: list[dict[str, Any]] = []
     for turn in turns:

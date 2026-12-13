@@ -166,6 +166,18 @@ class ModuleApp:
         #: behavior remains an acknowledgement; a module that declares
         #: subscriptions can opt in without changing the transport.
         self._event_handler: Callable[[str, Any], Any] | None = None
+        # Opt-in event requests are distinct from a manifest declaration.
+        # No subscription or background work is started by default.
+        self._requested_topics: tuple[str, ...] = ()
+        self._redact_fields: tuple[str, ...] = ()
+        self._granted_topics: frozenset[str] = frozenset()
+        self._event_background: Callable[[], Any] | None = None
+        self._event_task: asyncio.Task[Any] | None = None
+        self._event_calls: dict[asyncio.Task[Any], str] = {}
+        self._event_lock = asyncio.Lock()
+        self._subscribe_lock = asyncio.Lock()
+        self._event_enabled = True
+        self._subscription_generation = 0
 
     # ---------------------------------------------------------- private RPC
     def on_rpc(self, method: str, handler: Callable[[Mapping[str, Any]], Any]) -> "ModuleApp":
@@ -242,9 +254,136 @@ class ModuleApp:
         self._event_handler = handler
         return self
 
+    def subscribe_events(
+        self,
+        topics: Sequence[str],
+        *,
+        redact: Sequence[str] = (),
+        while_subscribed: Callable[[], Any] | None = None,
+    ) -> "ModuleApp":
+        """Opt into declared topics after each successful registration.
+
+        Core alone grants access. A manifest, handler, or server configuration
+        by itself never starts a subscription. The optional background task
+        runs once per fully authorized connection and is cancelled on teardown.
+        """
+        if self._transport is not None:
+            raise RuntimeError("configure event delivery before registration")
+        declared = self.manifest().get("subscriptions") or ()
+        if (self._event_handler is None or not topics or isinstance(topics, str)
+                or any(not isinstance(t, str) or t not in declared for t in topics)):
+            raise ValueError("subscribe_events requires a handler and declared topics")
+        if isinstance(redact, str) or any(not isinstance(f, str) or not f for f in redact):
+            raise ValueError("redact must be a sequence of fields")
+        if while_subscribed is not None and not callable(while_subscribed):
+            raise TypeError("while_subscribed must be callable")
+        self._requested_topics = tuple(dict.fromkeys(topics))
+        self._redact_fields = tuple(dict.fromkeys(redact))
+        self._event_background = while_subscribed
+        return self
+
+    async def set_event_delivery_enabled(self, enabled: bool) -> bool:
+        """Pause live work or request fresh grants; this never grants access.
+
+        Used by opted-in subscribers when Core signals a permission change.
+        A module that never called subscribe_events remains unsubscribed.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("event switch must be a boolean")
+        if not self._requested_topics or enabled == self._event_enabled:
+            return False
+        self._event_enabled = enabled
+        if enabled:
+            await self._start_event_delivery()
+        else:
+            await self._stop_event_delivery()
+        return True
+
+    async def _start_event_delivery(self) -> None:
+        if not self._requested_topics or self._transport is None:
+            return
+        link = self._transport
+        async with self._subscribe_lock:
+            if (not self._event_enabled or self._granted_topics or self.draining
+                    or self._transport is not link):
+                return
+            await self._request_events(link, self._subscription_generation)
+
+    async def _request_events(self, link: Any, generation: int) -> None:
+        params = {"topics": list(self._requested_topics)}
+        if self._redact_fields:
+            params["redact"] = list(self._redact_fields)
+        try:
+            reply = await link.request("events/subscribe", params, timeout=5.0)
+            if (self._transport is not link or not self._event_enabled or self.draining
+                    or generation != self._subscription_generation):
+                return
+            accepted = reply.get("accepted") if isinstance(reply, Mapping) else None
+            if (not isinstance(accepted, list) or set(accepted) != set(self._requested_topics)
+                    or reply.get("rejected")):
+                self.log.warning("events subscription denied", code="PERMISSION_DENIED")
+                return
+            self._granted_topics = frozenset(accepted)
+            if self._event_background is not None:
+                self._event_task = asyncio.create_task(self._run_event_background())
+        except Exception as exc:
+            # A failed optional subscription must not break tools or reconnect.
+            self._granted_topics = frozenset()
+            self.log.warning("events subscription unavailable", code="UNAVAILABLE", error=type(exc).__name__)
+
+    async def _run_event_background(self) -> None:
+        try:
+            await self._event_background()
+        except Exception as exc:
+            self.log.warning("subscriber background failed", code="INTERNAL", error=type(exc).__name__)
+
+    async def _stop_event_delivery(self) -> None:
+        # A delayed subscribe reply must not revive a revoked grant.
+        self._subscription_generation += 1
+        self._granted_topics = frozenset()
+        tasks = set(self._event_calls)
+        if self._event_task is not None:
+            tasks.add(self._event_task)
+            self._event_task = None
+        tasks.discard(asyncio.current_task())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def propose_skill(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Submit a C-13 proposal, never install/approve, never retry."""
+        if (self.role != "evolve" or self._transport is None or self.draining
+                or "session.closed" not in self._granted_topics
+                or self._event_calls.get(asyncio.current_task()) != "session.closed"):
+            raise ToolError("PERMISSION_DENIED", "skill proposals require an authorized event handler")
+        if not isinstance(payload, Mapping) or payload.get("action") not in ("create", "patch"):
+            raise ToolError("INVALID_ARGUMENT", "expected a create or patch proposal")
+        reply = await self._transport.request("skill/proposal", dict(payload), timeout=10.0)
+        if (not isinstance(reply, Mapping) or reply.get("ok") is False or reply.get("accepted") is False
+                or reply.get("status", "pending") != "pending"
+                or (reply.get("status") != "pending" and reply.get("accepted") is not True)):
+            raise ToolError("UNAVAILABLE", "core did not acknowledge a pending proposal")
+        return dict(reply)
+
     async def dispatch_event(self, topic: str, payload: Any = None) -> Any:
         if self._event_handler is None:
             return {"ok": True}
+        if not self._requested_topics:
+            return await self._invoke_event(topic, payload)
+        if topic not in self._granted_topics or self.draining:
+            return {"ok": False, "handled": False}
+        # Preserve event order (the last turn must precede session.closed).
+        # These tasks are connection-local; no stale proposal after reconnect.
+        current = asyncio.current_task()
+        self._event_calls[current] = topic
+        try:
+            async with self._event_lock:
+                return await self._invoke_event(topic, payload)
+        finally:
+            self._event_calls.pop(current, None)
+
+    async def _invoke_event(self, topic: str, payload: Any) -> Any:
         result = self._event_handler(topic, payload)
         if inspect.isawaitable(result):
             result = await result
@@ -501,6 +640,17 @@ class ModuleApp:
         parser = _build_parser(self)
         args = parser.parse_args(list(argv) if argv is not None else None)
 
+        if args.health_port is not None and not args.health:
+            sys.stderr.write("--health-port requires --health\n")
+            return 2
+        if args.health:
+            if args.core or args.standalone or args.pair_code or args.print_manifest or args.check:
+                sys.stderr.write("--health is a separate standalone mode\n")
+                return 2
+            from .health import serve_health
+
+            return serve_health(self, 8766 if args.health_port is None else args.health_port)
+
         if args.print_manifest:
             sys.stdout.write(self.manifest_json())
             return 0
@@ -620,6 +770,8 @@ def _build_parser(app: ModuleApp) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description=f"{app.module_id} {app.version}")
     parser.add_argument("--print-manifest", action="store_true", help="print the exact registration manifest and exit")
     parser.add_argument("--check", action="store_true", help="validate the manifest and tool signatures (exit 2 on error)")
+    parser.add_argument("--health", action="store_true", help="serve only a local GET /healthz; no tools or core")
+    parser.add_argument("--health-port", type=int, help="loopback probe port (default 8766, 0 for automatic)")
     parser.add_argument("--standalone", metavar="TOOL", help="run one tool locally; no core, no transport import")
     parser.add_argument("--args", default="{}", help="JSON object passed to --standalone TOOL")
     parser.add_argument("--core", metavar="URL", help="wss://host:8443 (or VADE_CORE_URL)")

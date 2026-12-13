@@ -310,7 +310,9 @@ def test_no_pair_banner_prints_nothing_and_mints_nothing(tmp_path):
 def test_no_pair_banner_flag_reaches_the_server(monkeypatch, tmp_path):
     calls: list[dict[str, Any]] = []
 
-    def fake_serve(app: Any, uvicorn: Any, *, strict: bool, pair_banner: bool = True) -> int:
+    def fake_serve(app: Any, uvicorn: Any, *, strict: bool, pair_banner: bool = True,
+                   print_setup_token: bool = False) -> int:
+        assert not print_setup_token
         calls.append({"strict": strict, "pair_banner": pair_banner})
         return 0
 

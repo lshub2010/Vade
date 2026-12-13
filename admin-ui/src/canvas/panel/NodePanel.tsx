@@ -105,8 +105,14 @@ function ConfirmBody({ kind, node }: { kind: ActionKind; node: NodeView }): Reac
   if (kind === 'enable') {
     return (
       <p>
-        启用 <code>{node.module_id}</code> 后，其 <strong>{node.tool_count}</strong>{' '}
-        个工具将在下一轮对话起对模型可见；不会重启模块进程。
+        启用后允许 <code>{node.module_id}</code> 接入。
+        {node.kind === 'module' && (
+          node.state === 'offline'
+            ? '模块当前离线。若进程已退出，请在部署端启动。上线并完成登记后，工具才可用于后续对话。'
+            : node.state === 'online'
+              ? '模块当前在线。启用不会重启进程，工具是否可用取决于实际登记结果和配置。'
+              : '启用不会启动进程。工具是否可用取决于连接状态、登记结果和配置。'
+        )}
       </p>
     );
   }
@@ -176,13 +182,13 @@ export function NodePanel({
           body: { enabled },
         });
         onEnabledChange(node.id, enabled);
-        // impact 是后端返回的，原样展示；前端不自己数。
-        onNotice(
-          'ok',
-          `已${enabled ? '启用' : '停用'} ${node.module_id}：影响 ${result.impact.tool_count} 个工具、` +
-            `${result.impact.sessions_affected} 个会话` +
-            (result.audit_id ? `（审计 ${result.audit_id}）` : ''),
-        );
+        // impact 是变更前的快照；启用成功并不证明模块已回连，实时状态看下方节点视图。
+        const message = enabled
+          ? `已允许 ${node.module_id} 接入。` +
+            (node.kind === 'module' ? '模块需在线并完成登记，工具才可用。' : '')
+          : `已停用 ${node.module_id}：影响 ${result.impact.tool_count} 个工具、` +
+            `${result.impact.sessions_affected} 个会话`;
+        onNotice('ok', message + (result.audit_id ? `（审计 ${result.audit_id}）` : ''));
       }
       await onRefreshNode(node.id);
     } catch (caught) {
@@ -275,7 +281,11 @@ export function NodePanel({
       <section className="topo-panel-section" aria-labelledby="topo-panel-tools">
         <div className="topo-panel-section-head">
           <h3 id="topo-panel-tools">工具</h3>
-          <span className="muted">{toolBadge(node.tool_count)}</span>
+          <span className="muted">
+            {node.kind === 'module' && node.state === 'offline'
+              ? node.tool_count > 0 ? `已登记 ${node.tool_count} 个，离线不可用` : '离线不可用'
+              : toolBadge(node.tool_count)}
+          </span>
         </div>
         {names.length === 0 ? (
           <p className="muted">当前无工具。</p>

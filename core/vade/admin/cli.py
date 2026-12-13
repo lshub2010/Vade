@@ -19,8 +19,9 @@ import os
 import shutil
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 from ..config import load_config
 from ..errors import VadeError
@@ -51,22 +52,25 @@ def _audit(data_dir: Path, **event: Any) -> None:
         writer.close()
 
 
-def _require_not_running(data_dir: Path) -> None:
-    """Refuse to touch `data/` while a core holds `data/core.lock`.
-
-    Same lock, same truth as `__main__._serve`: a CLI write to `devices.json`
-    while a core is running used to be erased by that core's next
-    `mark_used()` write-back (review P0-5). `DeviceStore` also invalidates its
-    cache on every stat, so a write that does land is at least not ignored —
-    but the supported contract is "stop the core first".
-    """
+@contextmanager
+def _hold_offline_lock(data_dir: Path) -> Iterator[None]:
+    """Hold the server's instance lock through input, mutation and final audit."""
     from .locks import acquire_instance_lock, release_instance_lock
 
     try:
         fd = acquire_instance_lock(data_dir)
     except OSError:
         raise SystemExit("core appears to be running (data/core.lock is held); stop it first") from None
-    release_instance_lock(fd)
+    try:
+        yield
+    finally:
+        release_instance_lock(fd)
+
+
+def _require_not_running(data_dir: Path) -> None:
+    """Compatibility probe only; do not use as a full-transaction lock."""
+    with _hold_offline_lock(data_dir):
+        pass
 
 
 def _resolve_data_dir(args) -> Path:  # pragma: no cover - thin alias
@@ -132,6 +136,14 @@ def _parse_ttl(text: str) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     data_dir = _data_dir(args)
+    if args.command in {"init", "rotate-setup-token", "reset"}:
+        # Do not release after a probe: a core must not start during an offline mutation.
+        with _hold_offline_lock(data_dir):
+            return _dispatch(args, data_dir)
+    return _dispatch(args, data_dir)
+
+
+def _dispatch(args: argparse.Namespace, data_dir: Path) -> int:
     command = args.command
 
     if command == "print-fingerprint":
@@ -163,7 +175,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if command == "rotate-setup-token":
-        _require_not_running(data_dir)
         if (data_dir / "admin" / "admin.json").exists():
             raise SystemExit("already initialised; setup tokens are not accepted")
         token = setup_token.rotate(data_dir)
@@ -206,7 +217,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if command == "init":
-        _require_not_running(data_dir)
         if (data_dir / "admin" / "admin.json").exists():
             raise SystemExit("already initialised")
         if not args.password_stdin:
@@ -254,7 +264,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if command == "reset":
-        _require_not_running(data_dir)
         print("This wipes data/admin (password, devices, identity) and returns to setup mode.")
         if input("type RESET to continue: ") != "RESET":
             raise SystemExit("aborted")

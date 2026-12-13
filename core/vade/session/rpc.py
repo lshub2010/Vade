@@ -12,6 +12,7 @@ dispatcher (C2-owned) is what routes `ui/*` here.
 from __future__ import annotations
 
 import inspect
+from functools import partial
 from typing import Any, Awaitable, Callable, Mapping
 
 from ..errors import VadeError
@@ -73,8 +74,9 @@ APPROVER_MODES: dict[str, str] = {
 class ConnectionSink:
     """Adapts a C2 `Connection` to the `EventSink` protocol."""
 
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, *, quote_v1: bool = False) -> None:
         self.connection = connection
+        self.quote_v1 = quote_v1
 
     async def send(self, event: Mapping[str, Any]) -> None:
         frame = {"jsonrpc": "2.0", "method": "event", "params": dict(event)}
@@ -190,10 +192,33 @@ class SessionRPC:
             # then holds exactly one worker, and the replay/snapshot below is
             # the only source of any given seq.
             self._retire_sink(connection_key, session_id)
-        result = await self.log.attach(session_id, last_seq, ConnectionSink(connection))
+        # RFC-0019 proposal: per live (socket, session), never a device-wide
+        # claim. No echo means no support. Existing requests are unchanged.
+        quote_v1 = (
+            params.get("quote_v1") is True and bool(connection_key)
+            and bool(getattr(connection, "device_id", None))
+            and getattr(connection, "auth_mode", None) in {"browser_session", "device_key", "module_key"}
+        )
+        result = await self.log.attach(session_id, last_seq, ConnectionSink(connection, quote_v1=quote_v1))
         self._sinks[(connection_key, result.session_id)] = result.sink_id
-        return {"session_id": result.session_id, "from_seq": result.from_seq,
-                "snapshot": result.snapshot}
+        bind = getattr(connection, "bind_session_cleanup", None)
+        if callable(bind):
+            # Hold only the exact registration IDs, not a snapshot or replay.
+            bind(result.session_id, partial(self._retire_sink, connection_key,
+                                            result.session_id, expected=result.sink_id))
+        response = {"session_id": result.session_id, "from_seq": result.from_seq, "snapshot": result.snapshot}
+        if quote_v1:
+            response["quote_v1"] = True
+        return response
+
+    def _quotes_enabled(self, connection: Any, session_id: str) -> bool:
+        sink_id = self._sinks.get((self._connection_key(connection), session_id))
+        if sink_id is None:
+            return False
+        worker = self.log._sinks.get(session_id, {}).get(sink_id)
+        return (worker is not None and not worker.dropped
+                and getattr(worker.sink, "connection", None) is connection
+                and getattr(worker.sink, "quote_v1", False) is True)
 
     async def ui_detach(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         session_id = params.get("session_id")
@@ -203,9 +228,12 @@ class SessionRPC:
         sink_id = self._sinks.pop(key, None)
         if sink_id is None:
             raise VadeError("NOT_FOUND", "this connection is not attached to that session")
+        bind = getattr(connection, "bind_session_cleanup", None)
+        if callable(bind):
+            bind(session_id, None)
         return {"ok": await self.log.detach(session_id, sink_id)}
 
-    def _retire_sink(self, connection_key: str, session_id: str) -> None:
+    def _retire_sink(self, connection_key: str, session_id: str, *, expected: str | None = None) -> None:
         """Unregister and discard the sink this connection has for a session.
 
         `drop()` and not `SessionLog.detach()`: detach writes its stop sentinel
@@ -216,6 +244,8 @@ class SessionRPC:
         once. The id leaves `SessionRPC._sinks` first, so the two maps cannot
         disagree about who is attached.
         """
+        if expected is not None and self._sinks.get((connection_key, session_id)) != expected:
+            return
         sink_id = self._sinks.pop((connection_key, session_id), None)
         if sink_id is None:
             return
@@ -253,6 +283,7 @@ class SessionRPC:
             content,  # type: ignore[arg-type]
             client_msg_id,
             device_id=getattr(connection, "device_id", None) or None,
+            **({"quote_v1": True} if self._quotes_enabled(connection, session_id) else {}),
         )
         return {"turn_id": turn.id, "queue_pos": pos}
 

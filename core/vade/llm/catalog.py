@@ -37,7 +37,7 @@ import logging
 import os
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -365,6 +365,7 @@ class ModelResolver:
         self._cache_endpoint = _endpoint_fingerprint(config)
         self._discovered: tuple[ModelEntry, ...] = ()
         self._discovered_revision = 0
+        self._default_revision = 0
         self._last_discovery_at = 0.0
         self._discovered_at: str | None = None
         self._discovery_generation = 0
@@ -468,8 +469,14 @@ class ModelResolver:
                 except Exception:
                     pass
 
+    def default_changed(self) -> None:
+        """Invalidate model/list's default, without disturbing discovery or explicit choices."""
+        self._default_revision += 1
+
     def catalog(self) -> ModelCatalog:
         base = build_catalog(self.config, self.registry)
+        if self._default_revision:
+            base = replace(base, revision=base.revision + self._default_revision)
         if not self._discovery_generation or not self.can_discover():
             return base
         configured = {entry.id for entry in base.entries}

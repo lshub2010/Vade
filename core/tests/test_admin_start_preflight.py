@@ -36,6 +36,12 @@ def no_network(event, args):
 sys.addaudithook(no_network)
 import uvicorn
 from vade.__main__ import main
+if sys.platform == "win32":
+    # Only this network-denied child with a deliberately unreachable
+    # listener construction tests the post-guard setup state machine.
+    from unittest.mock import Mock
+    from vade import _startup_security as security
+    security.protect_process = Mock(return_value=None)
 def stop(*args, **kwargs):
     raise SystemExit(83)
 uvicorn.Config = stop
@@ -56,6 +62,7 @@ def state(tmp_path):
 
 def _env(state):
     return {
+        **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
         "HOME": str(state),
         "PYTHONPATH": os.pathsep.join([str(ROOT / "core"), str(ROOT / "protocol/core/python")]),
         "PYTHONIOENCODING": "utf-8",
@@ -68,7 +75,7 @@ def _offline(state, host="0.0.0.0", *, pin=None):
         env["VADE_SETUP_TOKEN"] = pin
     proc = subprocess.run(
         [sys.executable, "-B", "-c", OFFLINE, *ARGS, "--admin-bind", host],
-        cwd=state, env=env, capture_output=True, text=True, timeout=30,
+        cwd=state, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
     )
     assert "Traceback" not in proc.stderr and "listeners up" not in proc.stdout
     if re.search(r"acs_[A-Za-z0-9_-]{43}", proc.stdout + proc.stderr):
@@ -79,7 +86,7 @@ def _offline(state, host="0.0.0.0", *, pin=None):
 def _rescue(state, *args, password=None):
     result = subprocess.run(
         [sys.executable, "-B", "-m", "vade", "admin", *args, "--data-dir", "./data"],
-        cwd=state, env=_env(state), input=password, capture_output=True, text=True, timeout=30,
+        cwd=state, env=_env(state), input=password, capture_output=True, text=True, encoding="utf-8", timeout=30,
     )
     assert result.returncode == 0
     return result.stdout

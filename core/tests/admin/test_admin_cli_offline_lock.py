@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import io
+import os
 import secrets
 import sys
 
@@ -27,11 +28,16 @@ def _held(directory):
 def test_offline_admin_commands_refuse_a_running_owner(tmp_path, command):
     fd = locks.acquire_instance_lock(tmp_path)
     try:
-        original = locks.lock_path(tmp_path).read_bytes()
+        # Windows enforces the first-byte lock even against a second read
+        # handle in this process. Read through the actual owner instead.
+        def read_owner():
+            os.lseek(fd, 0, os.SEEK_SET)
+            return os.read(fd, os.fstat(fd).st_size)
+        original = read_owner()
         with pytest.raises(SystemExit, match="core.lock is held"):
             cli.main([command, "--data-dir", str(tmp_path)])
         assert list(tmp_path.iterdir()) == [locks.lock_path(tmp_path)]
-        assert locks.lock_path(tmp_path).read_bytes() == original
+        assert read_owner() == original
     finally:
         locks.release_instance_lock(fd)
 

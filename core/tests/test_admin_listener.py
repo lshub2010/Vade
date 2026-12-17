@@ -245,6 +245,7 @@ def test_startup_plaintext_requires_the_complete_option():
 
 
 @pytest.mark.parametrize("opt_in", [False, True])
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_setup_stdout_opt_in_never_changes_banner_logs_or_ready(tmp_path, monkeypatch, capsys, caplog, opt_in):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     ready, thread, errors = _start_core(tmp_path, print_setup_token=opt_in)
@@ -318,6 +319,7 @@ def test_a_sigint_also_stops_every_listener():
 
 
 # --------------------------------------------------- both listeners on one loop
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, monkeypatch):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     ready, thread, errors = _start_core(tmp_path)
@@ -326,14 +328,14 @@ def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, m
         data_port = ready["data_port"]
         assert admin_port != data_port
 
-        health = httpx.get(f"http://127.0.0.1:{admin_port}/admin/api/health", timeout=10)
+        health = httpx.get(f"http://127.0.0.1:{admin_port}/admin/api/health", timeout=10, trust_env=False)
         assert health.status_code == 200, health.text
         assert health.json()["ok"] is True
         # The Host allow-list must have followed the kernel-assigned port; a
         # stale `127.0.0.1:0` would answer 403 ORIGIN_MISMATCH here.
-        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=10).status_code == 200
+        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=10, trust_env=False).status_code == 200
 
-        setup = httpx.get(f"http://127.0.0.1:{admin_port}/admin/setup", timeout=10)
+        setup = httpx.get(f"http://127.0.0.1:{admin_port}/admin/setup", timeout=10, trust_env=False)
         assert setup.status_code == 200
         body = setup.json()
         assert body["setup_required"] is True and body["requires_token"] is False
@@ -349,6 +351,7 @@ def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, m
     assert _port_closed(ready["admin_port"]) and _port_closed(ready["data_port"])
 
 
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_initialised_core_does_not_banner_or_keep_a_stale_token(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     (tmp_path / "admin").mkdir(parents=True)
@@ -358,7 +361,7 @@ def test_initialised_core_does_not_banner_or_keep_a_stale_token(tmp_path, monkey
     ready, thread, errors = _start_core(tmp_path)
     try:
         assert not (tmp_path / "setup.token").exists(), "a token left over after setup must be removed"
-        health = httpx.get(f"http://127.0.0.1:{ready['admin_port']}/admin/api/health", timeout=10)
+        health = httpx.get(f"http://127.0.0.1:{ready['admin_port']}/admin/api/health", timeout=10, trust_env=False)
         assert health.status_code == 200
     finally:
         _stop_core(ready, thread, errors)
@@ -402,7 +405,7 @@ def _wait_for_http(url: str, proc: subprocess.Popen[str], timeout: float = 60.0)
         if proc.poll() is not None:
             raise AssertionError(f"core exited before {url} answered (rc={proc.returncode})")
         try:
-            if httpx.get(url, timeout=1).status_code == 200:
+            if httpx.get(url, timeout=1, trust_env=False).status_code == 200:
                 return
         except httpx.HTTPError:
             pass
@@ -415,7 +418,7 @@ def test_python_m_vade_admin_listener_stops_cleanly_on_sigterm(tmp_path):
     proc = _spawn_core(tmp_path, data_port, admin_port)
     try:
         _wait_for_http(f"http://127.0.0.1:{admin_port}/admin/api/health", proc)
-        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=5).status_code == 200
+        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=5, trust_env=False).status_code == 200
         # HTTP sockets may answer briefly before the announcement. This test
         # checks the banner as well as healthy shutdown, so wait for the banner.
         prefix: list[str] = []

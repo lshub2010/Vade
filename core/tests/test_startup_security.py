@@ -213,8 +213,9 @@ def test_linux_failure_to_apply_or_verify_stops_before_reading_tls(tmp_path, mon
 
 
 def test_macos_fallback_is_process_scoped_and_explicit(monkeypatch, capsys):
-    import resource
-
+    # The test models macOS even on hosts with no Unix resource module.
+    resource = SimpleNamespace(RLIMIT_CORE=4, getrlimit=None, setrlimit=None)
+    monkeypatch.setitem(sys.modules, "resource", resource)
     limits = [4, 10]
     monkeypatch.setattr(security, "sys", SimpleNamespace(platform="darwin", stderr=sys.stderr))
     monkeypatch.setattr(resource, "getrlimit", lambda key: tuple(limits))
@@ -232,8 +233,9 @@ def test_macos_fallback_is_process_scoped_and_explicit(monkeypatch, capsys):
         security.protect_process()
 
 
-def test_unknown_platform_refuses_explicitly(monkeypatch):
-    monkeypatch.setattr(security, "sys", SimpleNamespace(platform="other"))
+@pytest.mark.parametrize("platform", ["win32", "other"])
+def test_unknown_platform_refuses_explicitly(monkeypatch, platform):
+    monkeypatch.setattr(security, "sys", SimpleNamespace(platform=platform))
     with pytest.raises(VadeError) as caught:
         security.protect_process()
     assert caught.value.code == "UNSUPPORTED"
@@ -247,3 +249,16 @@ def test_cli_bad_bind_exits_two_without_material_or_traceback(tmp_path, before_l
     assert "INVALID_ARGUMENT" in captured.err and "data plane" in captured.err
     assert not captured.out and "Traceback" not in captured.err
     assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize("mode", [[], ["--print-fingerprint"]])
+def test_windows_native_cli_refuses_before_any_key_or_lock_io(tmp_path, monkeypatch, capsys, mode):
+    obj = app_at(tmp_path)
+    monkeypatch.setattr(security, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(cli, "load_config", lambda **kwargs: obj.config)
+    monkeypatch.setattr(locks, "acquire_instance_lock", lambda *_: pytest.fail("lock before guard"))
+    monkeypatch.setattr(App, "print_fingerprint", lambda *_: pytest.fail("key before guard"))
+    assert cli.main(mode) == 2
+    captured = capsys.readouterr()
+    assert "UNSUPPORTED" in captured.err and "Linux or macOS" in captured.err
+    assert not captured.out and not (tmp_path / "state").exists()

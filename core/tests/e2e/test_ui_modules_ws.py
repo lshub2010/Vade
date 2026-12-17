@@ -214,7 +214,7 @@ def test_ui_modules_over_a_real_browser_socket(live_core):
     assert "ui/modules" in app.session_handlers
 
 
-def test_noise_heartbeat_and_peer_close_are_visible_in_registry_and_audit(live_core):
+def test_noise_heartbeat_and_peer_close_are_visible_in_registry_and_audit(live_core, monkeypatch):
     app, _, ws_url, tmp_path = live_core
     fake = _load_fake_module()
     identity_path = tmp_path / "module.key"
@@ -223,9 +223,13 @@ def test_noise_heartbeat_and_peer_close_are_visible_in_registry_and_audit(live_c
     with fake.FakeModule(ws_url, _hex_pub(app.identity), identity_path=identity_path) as client:
         assert client.register(MANIFEST)["result"]["accepted"]
         before = app.registry.get(MODULE_ID, INSTANCE_ID)
+        # Windows monotonic can return the same tick for two adjacent
+        # frames. Advance only the registry clock, not the socket/test clock.
+        next_tick = before.last_frame_at + 0.25
+        monkeypatch.setattr(app.registry, "_clock", lambda: next_tick)
         reply = client.call("module/heartbeat", {"load": 0.0, "inflight": 0})
         assert reply["result"]["ok"] and reply["result"]["server_time"].endswith("Z")
-        assert app.registry.get(MODULE_ID, INSTANCE_ID).last_frame_at > before.last_frame_at
+        assert app.registry.get(MODULE_ID, INSTANCE_ID).last_frame_at == next_tick
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and app.registry.get(MODULE_ID, INSTANCE_ID).connection_id:
         time.sleep(0.01)

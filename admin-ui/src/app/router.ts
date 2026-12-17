@@ -1,4 +1,4 @@
-/** 极小的 hash 路由：同一份 dist 在 `/admin/`、`app://admin/`、`file://…/index.html` 下都能跑。 */
+/** Hash 路由不负责校验来源。App 在挂载前阻止未支持的文档。 */
 
 import { useEffect, useState } from 'react';
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactElement } from 'react';
 import { api, describeError } from '../../app/api';
+import { documentMode } from '../../app/host';
 import { ConfirmDialog } from '../../app/ConfirmDialog';
 import { formatCountdown, formatFingerprint, relativeTime, absoluteTime } from '../../app/format';
 import type { AdminDevice, BindTicket, DeviceListResponse } from '../../app/types';
@@ -19,6 +20,8 @@ interface TicketState {
 
 /** 已绑定设备 + step-up 添加（绑定票 / OpenSSH 公钥）+ 吊销。 */
 export function DevicesCard({ readOnly }: { readOnly: boolean }): ReactElement {
+  // Enrollment requires a password step-up. Listing and revocation are separate.
+  const canEnrollHere = !readOnly && documentMode !== 'webview';
   const [items, setItems] = useState<AdminDevice[]>([]);
   const [max, setMax] = useState(5);
   const [loading, setLoading] = useState(true);
@@ -283,7 +286,7 @@ export function DevicesCard({ readOnly }: { readOnly: boolean }): ReactElement {
           <button type="button" className="Button Button-sm Button-ghost" onClick={() => void load()} disabled={loading}>
             {loading ? '刷新中…' : '刷新'}
           </button>
-          {readOnly ? null : (
+          {!canEnrollHere ? null : (
             <button
               type="button"
               className="Button Button-sm Button-primary"
@@ -385,9 +388,9 @@ export function DevicesCard({ readOnly }: { readOnly: boolean }): ReactElement {
         ))}
       </ul>
 
-      {ticketBlock}
+      {canEnrollHere ? ticketBlock : null}
 
-      {readOnly ? null : (
+      {!canEnrollHere ? null : (
         <details className="alt-add">
           <summary>加一台设备的备用方式（开发者）</summary>
           <div className="alt-add-body">
@@ -439,7 +442,7 @@ export function DevicesCard({ readOnly }: { readOnly: boolean }): ReactElement {
         </div>
       ) : null}
 
-      {stepUp ? (
+      {canEnrollHere && stepUp ? (
         <StepUpDialog
           title={stepUp === 'ticket' ? '添加设备 · 确认密码' : '用公钥登记设备 · 确认密码'}
           lede={
@@ -473,7 +476,7 @@ export function DevicesCard({ readOnly }: { readOnly: boolean }): ReactElement {
           }}
         >
           <p>
-            吊销「<strong>{revokeTarget.label}</strong>」（fp8 <code>{formatFingerprint(revokeTarget.fp8)}</code>）后，
+            吊销「<strong>{revokeTarget.label}</strong>」后，
             这台设备换发的所有会话立即失效，它下次请求会 401。当前这台设备不受影响；绑定关系解除后可重新登记。
           </p>
           {revokeError ? <p className="form-error">{revokeError}</p> : null}

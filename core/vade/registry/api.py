@@ -8,7 +8,7 @@ module assumes it is never exposed on the data plane).
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any, Literal
+from typing import Any, Callable, Literal, Mapping
 
 from ..errors import VadeError
 from .health import HealthState
@@ -49,7 +49,6 @@ def _node_view(record: NodeRecord) -> dict[str, Any]:
 class RegistryAPI:
     def __init__(self, registry: Registry) -> None:
         self._registry = registry
-        self._concurrency_overrides: dict[str, str] = {}
 
     # ------------------------------------------------------------ read-only
     def snapshot_for_admin(self) -> list[dict[str, Any]]:
@@ -87,22 +86,23 @@ class RegistryAPI:
     async def set_concurrency_override(self, module_id: str, mode: ConcurrencyMode) -> None:
         if mode not in ("exclusive", "pooled", "mirrored"):
             raise VadeError("INVALID_ARGUMENT", f"unknown concurrency mode {mode!r}")
-        records = self._registry.by_module(module_id)
-        if not records:
-            raise VadeError("NOT_FOUND", f"{module_id} is not registered")
-        # Overrides apply to future registrations; running instances keep the
-        # concurrency they registered with (changing it live would silently
-        # drop in-flight calls).
-        self._concurrency_overrides[module_id] = mode
+        node = next((r for r in self._registry.by_module(module_id)
+                     if r.manifest is not None and r.health is not HealthState.REJECTED), None)
+        if node is None:
+            raise VadeError("NOT_FOUND", "module is not registered")
+        self._registry.patch_governance(module_id, node.instance_id, {"concurrency": mode})
 
     async def set_risk_override(self, module_id: str, tool: str, risk: Risk) -> None:
         """Raise only. Downgrade -> RISK_DOWNGRADE_FORBIDDEN (change core.toml + restart)."""
         self._registry.set_risk_override(module_id, tool, risk)
 
-    async def disconnect(self, module_id: str, instance_id: str) -> None:
-        self._registry.disconnect(module_id, instance_id)
+    async def patch_governance(self, module_id: str, instance_id: str, changes: Mapping[str, Any],
+                               *, guard: Callable[[], None] | None = None) -> None:
+        self._registry.patch_governance(module_id, instance_id, changes, guard=guard)
 
-    _concurrency_overrides: dict[str, str] = {}
+    async def disconnect(self, module_id: str, instance_id: str,
+                         *, guard: Callable[[], None] | None = None) -> None:
+        self._registry.disconnect(module_id, instance_id, guard=guard)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:  # pragma: no cover
         super().__init_subclass__(**kwargs)

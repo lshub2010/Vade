@@ -35,12 +35,13 @@ import time
 import zipfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 
 from ..errors import VadeError
 from ..logging import get_logger
 from . import audit as skill_audit
+from . import local_zip
 from . import render as skill_render
 from .contract import Contract, SchemaError, load_contract, validate_frontmatter
 from .matcher import select
@@ -72,7 +73,7 @@ REJECTED_TTL_DAYS = 7
 # --------------------------------------------------------------------- payloads
 @dataclass(frozen=True, slots=True)
 class InstallSource:
-    """Where a skill comes from. `kind` is one of text / path / zip / url."""
+    """Where a skill comes from. `kind` is one of text / path / zip / url / local_zip."""
 
     kind: str
     text: str = ""
@@ -88,6 +89,7 @@ class Material:
     digest: str = ""
     source: str = "text"
     entries: tuple[str, ...] = ()
+    archive: local_zip.Archive | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +103,7 @@ class PreviewResult:
     missing_sections: tuple[str, ...] = ()
     files: tuple[str, ...] = ()
     name: str = ""
+    zip_review: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +111,7 @@ class _Preview:
     name: str
     digest: str
     expires_at: float
+    review_id: str = ""
 
 
 # ------------------------------------------------------------------- helpers
@@ -379,6 +383,10 @@ def materialize(source: InstallSource, contract: Contract) -> Material:
         if len(text.encode("utf-8")) > MAX_SKILL_FILE_BYTES:
             _reject("skill text is larger than 1MB")
         return Material(text=text, digest=_digest(text, {}), source="text")
+    if source.kind == "local_zip":
+        archive = local_zip.decode(source.data, contract)
+        return Material(archive.document, archive.references, archive.stamp, source.kind,
+                        tuple(sorted(archive.references)), archive)
     if source.kind == "zip":
         text, files, entries = _read_zip(source.data, contract)
         return Material(text=text, files=files, digest=_digest(text, files), source="zip", entries=entries)
@@ -557,24 +565,55 @@ class SkillLoader:
                 continue
             self._scan_one(entry, root_real, pending=False)
         pending_root = root / "pending"
+        zip_root = self._zip_root()
+        if zip_root.is_dir() and not (zip_root.is_symlink() or pending_root.is_symlink()):
+            for entry in sorted(zip_root.iterdir(), key=lambda p: p.name):
+                if re.fullmatch(self.contract.name_pattern, entry.name):
+                    self._scan_one(entry, root_real, pending=True, zip_proposal=True)
         if pending_root.is_dir():
             for entry in sorted(pending_root.iterdir(), key=lambda p: p.name):
-                if entry.is_dir() and re.fullmatch(self.contract.name_pattern, entry.name):
+                if (entry.is_dir() and re.fullmatch(self.contract.name_pattern, entry.name)
+                        and entry.name not in self._pending):
                     self._scan_one(entry, root_real, pending=True)
 
-    def _scan_one(self, directory: Path, root_real: str, *, pending: bool) -> None:
+    def _scan_one(self, directory: Path, root_real: str, *, pending: bool,
+                  zip_proposal: bool = False) -> None:
         skill_md = directory / "SKILL.md"
-        if not skill_md.is_file():
-            return
-        real = os.path.realpath(skill_md)
-        if not _within(real, root_real):
-            self._warn(f"skill path escapes the skills root: {directory.name}")
-            return
-        try:
-            raw = skill_md.read_bytes()
-        except OSError as exc:
-            self._warn(f"skill unreadable: {directory.name}: {type(exc).__name__}")
-            return
+        invalid_path = zip_proposal and (
+            self.skills_dir.is_symlink() or directory.is_symlink() or not directory.is_dir()
+        )
+        zip_stamp = ("invalid" if invalid_path else
+                     local_zip.read_stamp(directory, required=zip_proposal) if pending else "")
+        # Do not interpret old experimental layout as a legacy proposal.
+        # Nor parse damaged ZIP text at startup before checking its receipt.
+        if zip_stamp:
+            name = directory.name
+            self._pending[name] = SkillState(
+                SkillMeta(name=name, description="", when_to_use="", path=skill_md),
+                status="pending", origin="install", zip_stamp="invalid",
+            )
+            if not zip_proposal or zip_stamp == "invalid":
+                return
+            try:
+                revision = local_zip.pending_revision(directory)
+                archive = local_zip.pending_archive(directory, zip_stamp, revision)
+                local_zip.validate_document(archive.document)
+            except VadeError:
+                return
+            # Read only the exact document just checked, not a second open.
+            raw = archive.document.encode("utf-8")
+        else:
+            if not skill_md.is_file():
+                return
+            real = os.path.realpath(skill_md)
+            if not _within(real, root_real):
+                self._warn(f"skill path escapes the skills root: {directory.name}")
+                return
+            try:
+                raw = skill_md.read_bytes()
+            except OSError as exc:
+                self._warn(f"skill unreadable: {directory.name}: {type(exc).__name__}")
+                return
         if len(raw) > MAX_SKILL_FILE_BYTES:
             self._warn(f"skill file too large: {directory.name}")
             return
@@ -588,6 +627,10 @@ class SkillLoader:
         except SkillParseError as exc:
             self._warn(f"skill parse failed: {directory.name}: {exc}")
             return
+        except (ValueError, RecursionError, OverflowError):
+            if zip_proposal:
+                return
+            raise
         frontmatter = parsed.frontmatter
         try:
             validate_frontmatter(frontmatter)
@@ -607,10 +650,12 @@ class SkillLoader:
             self._invalid[name] = message
             return
         target = self._pending if pending else self._states
-        if name in target:
+        if name in target and not zip_proposal:
             self._warn(f"duplicate skill name: {name} (skipped {skill_md})")
             return
-        meta = self._read_meta(directory, revision=0, status="pending" if pending else "active")
+        meta = ({"revision": revision, "origin": "install", "status": "pending"}
+                if zip_proposal else
+                self._read_meta(directory, revision=0, status="pending" if pending else "active"))
         body, truncated, _reason = truncate_body(
             parsed.body,
             max_chars=self.body_max_chars,
@@ -646,6 +691,7 @@ class SkillLoader:
             hardware=meta.get("hardware"),
             sha256=hashlib.sha256(raw).hexdigest(),
             sections=tuple(parsed.sections),
+            zip_stamp=zip_stamp,
         )
         if pending:
             state = state.with_status("pending")
@@ -773,6 +819,7 @@ class SkillLoader:
                 origin=s.origin,
                 available=s.available,
                 unavailable_reason=s.unavailable_reason,
+                native_review_only=bool(s.zip_stamp),
                 last_used_at=s.last_used_at,
                 fail_count=s.fail_count,
                 derived_from=s.derived_from,
@@ -857,16 +904,20 @@ class SkillLoader:
         if activation drops, is to preload trigger hits here again).
         """
         mentioned = tuple(activation.mentioned)
-        content = skill_render.render_content(
+        content, injected, dropped = skill_render.render_content_sections(
             states, mentioned, budget_chars=self.body_budget_chars
         )
-        self._note_used(mentioned)
+        if dropped:
+            event = skill_audit.trim_event((), dropped)
+            log.warning(event["event"], extra={"event": event["event"], "code": None,
+                                               "msg": f"l1={event['l1_dropped']}"})
+        self._note_used(injected)
         return replace(
             parts,
             skill_catalog="",
             skill_bodies="",
             skill_content=content,
-            activated_skills=tuple(sorted(mentioned)),
+            activated_skills=injected,
         )
 
     # ------------------------------------------------------- catalog message
@@ -874,27 +925,31 @@ class SkillLoader:
         """RFC-0003 §4.2.1: sha256 over name + clipped description + marker,
         name order. Envelope wording and `[match]` markers stay OUT of it, so
         rewording never resends and per-turn trigger hits never poison it."""
-        from ..loop.catalog import CatalogEntry, catalog_digest as _digest
+        from ..loop.catalog import CatalogEntry, bounded_catalog
 
         entries = [
             CatalogEntry(name=str(s.name), description=str(s.description), marker=str(s.marker))
             for s in (states if states is not None else self.catalog())
         ]
-        return _digest(entries)
+        return bounded_catalog(entries, token_budget=self.l0_token_budget).digest
 
     def catalog_message(self, states: Any, last: str | None = None) -> str | None:
         """RFC-0003 §5.3: the full replacement message, or `None` = do not
         resend (`last` is the digest of the log's most recent catalog message)."""
-        from ..loop.catalog import CatalogEntry, catalog_message as _message
+        from ..loop.catalog import CatalogEntry, bounded_catalog
 
         entries = [
             CatalogEntry(name=str(s.name), description=str(s.description), marker=str(s.marker))
             for s in states
         ]
-        digest = self.catalog_digest(entries)
-        if last is not None and last == digest:
-            return None
-        return _message(entries, digest)
+        view = bounded_catalog(entries, token_budget=self.l0_token_budget)
+        return None if last is not None and last == view.digest else view.text
+
+    def catalog_priority(self, states: Any, user_text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Use exactly the same hit ordering as the legacy catalog."""
+        matched = select(user_text or "", states, limit=self.max_activated)
+        ordered = skill_render.catalog_priority(states, matched.names, matched.hits)
+        return tuple(matched.names), tuple(state.name for state in ordered)
 
     def catalog_matches(self, user_text: str) -> tuple[str, ...]:
         """Names this message activates (@name + trigger hits), rank order —
@@ -967,28 +1022,71 @@ class SkillLoader:
             self._states[name] = updated
 
     # ---------------------------------------------------------------- preview
+    def _zip_root(self) -> Path:
+        return self.skills_dir / "pending" / local_zip.NAMESPACE
+
+    def _zip_roots(self) -> None:
+        if self.skills_dir.is_symlink() or self._zip_root().is_symlink() or any(
+            (self.skills_dir / name).is_symlink()
+            for name in ("pending", ".history", ".rejected", ".trash")
+        ):
+            raise VadeError("PERMISSION_DENIED", "skill ZIP requires a private store")
+
+    def _zip_conflict(self, name: str) -> str:
+        # A stale cache is not proof of absence. Never replace an unscanned
+        # directory, offline proposal, or symlink, even in a private store.
+        pending = self.skills_dir / "pending"
+        self._zip_roots()
+        if (name in self._pending or os.path.lexists(pending / name)
+                or os.path.lexists(self._zip_root() / name)):
+            return "pending"
+        if name in self._states or os.path.lexists(self.skills_dir / name):
+            return "active"
+        if os.path.lexists(self.skills_dir / ".history" / name):
+            return "history"
+        return ""
+
     def preview(self, source: InstallSource) -> PreviewResult:
         material = materialize(source, self.contract)
-        frontmatter, missing_sections, problems = check_source(material.text, contract=self.contract)
+        try:
+            frontmatter, missing_sections, problems = check_source(material.text, contract=self.contract)
+        except (ValueError, RecursionError, OverflowError):
+            if material.archive:
+                _reject("invalid SKILL.md frontmatter")
+            raise
         name = str(frontmatter.get("name") or "")
+        if material.archive is not None:
+            if (problems or _bad_name(name, self.contract.reserved_names)
+                    or not re.fullmatch(self.contract.name_pattern, name)):
+                _reject("invalid SKILL.md frontmatter or required sections")
         available = self._tool_names()
         requires = tuple(str(t) for t in (frontmatter.get("requires_tools") or ()))
         conflict = ""
-        if name:
+        if material.archive is not None:
+            conflict = self._zip_conflict(name)
+        elif name:
             if name in self._states:
                 conflict = "active"
             elif name in self._pending:
                 conflict = "pending"
         valid = not problems and bool(name)
+        # Never reuse a confirmation tag after rejection and re-upload, even
+        # for exactly the same envelope, name and freshly stamped revision 0.
+        review_id = secrets.token_hex(32) if material.archive else ""
         token = ""
-        if valid:
+        if valid and not (material.archive and conflict):
             token = secrets.token_hex(32)
             with self._lock:
                 self._previews = {
                     k: v for k, v in self._previews.items() if v.expires_at > self._clock()
                 }
+                if material.archive is not None:
+                    active = [k for k, row in self._previews.items() if row.review_id]
+                    if len(active) >= 16:
+                        self._previews.pop(active[0])
                 self._previews[token] = _Preview(name=name, digest=material.digest,
-                                                 expires_at=self._clock() + PREVIEW_TTL_S)
+                                                 expires_at=self._clock() + PREVIEW_TTL_S,
+                                                 review_id=review_id)
         body_head = self._body_head(material.text)
         return PreviewResult(
             frontmatter=frontmatter,
@@ -1000,6 +1098,7 @@ class SkillLoader:
             missing_sections=missing_sections,
             files=material.entries,
             name=name,
+            zip_review=material.archive.review(review_id) if material.archive else None,
         )
 
     @staticmethod
@@ -1012,7 +1111,8 @@ class SkillLoader:
         return body.strip()[:limit]
 
     # ---------------------------------------------------------------- install
-    def install(self, source: InstallSource, preview_token: str) -> SkillState:
+    def install(self, source: InstallSource, preview_token: str, *,
+                before_zip_commit: Callable[[], None] | None = None) -> SkillState:
         """Land a validated skill in `skills/pending/<name>/`. Never active.
 
         The pending state is stamped with its **own** revision, strictly above
@@ -1033,26 +1133,38 @@ class SkillLoader:
             name = str(frontmatter.get("name") or "")
             if problems:
                 _reject("invalid skill: " + "; ".join(problems)[:240])
-            if name != preview.name or material.digest != preview.digest:
+            if (name != preview.name or material.digest != preview.digest
+                    or bool(preview.review_id) != (material.archive is not None)):
                 _reject("preview_token does not match this content")
             reason = _bad_name(name, self.contract.reserved_names)
             if reason:
                 # C-11: "Reserved install directories are not legal names."
                 _reject(f"invalid skill name: {reason}")
 
-            pending_root = self.skills_dir / "pending"
+            legacy_root = self.skills_dir / "pending"
+            pending_root = legacy_root
+            if material.archive:
+                if self._zip_conflict(name):
+                    raise VadeError("TOOL_CONFLICT", "a skill with that name already exists")
+                if before_zip_commit is None:
+                    raise VadeError("PERMISSION_DENIED", "local ZIP requires live device confirmation")
+                pending_root = self._zip_root()
+            elif (getattr(self._pending.get(name), "zip_stamp", "")
+                  or os.path.lexists(self._zip_root() / name)
+                  or local_zip.read_stamp(legacy_root / name)):
+                raise VadeError("TOOL_CONFLICT", "review the pending ZIP first")
             # mkdir's mode is masked by umask and only applies to the leaf, so
             # both levels are chmod-ed explicitly: skill text is prompt content,
             # not world-readable data.
-            for directory in (self.skills_dir, pending_root):
+            for directory in dict.fromkeys((self.skills_dir, legacy_root, pending_root)):
                 directory.mkdir(parents=True, exist_ok=True)
                 os.chmod(directory, 0o700)
             target = pending_root / name
             revision = self._stamp_pending_revision(name, target)
-            if target.exists():
+            if material.archive is None and target.exists():
                 self._move_to(self.skills_dir / ".trash", target, reason="pending-replaced")
             staging = pending_root / f".{name}.tmp-{secrets.token_hex(4)}"
-            staging.mkdir(parents=True, exist_ok=True, mode=0o700)
+            staging.mkdir(mode=0o700)
             os.chmod(staging, 0o700)
             try:
                 _atomic_write(staging / "SKILL.md", material.text.encode("utf-8"))
@@ -1068,11 +1180,20 @@ class SkillLoader:
                     revision=revision,
                     status="pending",
                     origin="install",
+                    zip_stamp=f"{material.archive.stamp}:{preview.review_id}" if material.archive else "",
                     sha256=hashlib.sha256(material.text.encode("utf-8")).hexdigest(),
                 )
                 _atomic_write(staging / "meta.json",
                               (json.dumps(state.meta_json(), ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
                 os.chmod(staging, 0o700)
+                if material.archive:
+                    _atomic_write(staging / local_zip.STAMP, material.archive.stamp.encode("ascii"))
+                    _atomic_write(staging / local_zip.REVIEW_ID, preview.review_id.encode("ascii"))
+                    if self._zip_conflict(name):
+                        raise VadeError("TOOL_CONFLICT", "a skill with that name already exists")
+                    before_zip_commit()
+                    if preview.expires_at <= self._clock():
+                        _reject("preview_token expired; call preview() again")
                 os.replace(staging, target)
             finally:
                 if staging.exists():
@@ -1107,7 +1228,55 @@ class SkillLoader:
         return seen + 1
 
     # ------------------------------------------------------------ lifecycle
-    def approve(self, name: str, *, expect_revision: int | None = None) -> SkillState:
+    def _pending_folder(self, name: str, pending: SkillState | None) -> Path:
+        legacy = self.skills_dir / "pending"
+        if ((pending is not None and pending.zip_stamp)
+                or os.path.lexists(self._zip_root() / name)
+                or local_zip.read_stamp(legacy / name)):
+            self._zip_roots()
+            return self._contained(self._zip_root() / name, self._zip_root())
+        return self._contained(legacy / name, legacy)
+
+    def pending_zip_review(self, name: str, revision: int, *,
+                           expected_stamp: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            self._require_name(name)
+            pending = self._pending.get(name)
+            if (not pending or pending.revision != revision or not pending.zip_stamp
+                    or expected_stamp is not None and expected_stamp != pending.zip_stamp):
+                raise VadeError("TOOL_CONFLICT", "refresh the pending ZIP")
+            directory = self._pending_folder(name, pending)
+            archive = local_zip.pending_archive(directory, pending.zip_stamp, revision)
+            self._check_zip_not_expired(directory)
+            return archive.review(pending.zip_stamp[-64:])
+
+    def _check_zip_not_expired(self, directory: Path) -> None:
+        if directory.stat().st_mtime <= self._clock() - self.pending_ttl_days * 86400:
+            raise VadeError("TOOL_CONFLICT", "the ZIP proposal expired")
+
+    def _zip_verdict(self, directory: Path, pending: SkillState | None,
+                     etag: str | None, revision: int | None,
+                     revalidate: Callable[[], None] | None) -> Callable[[], None] | None:
+        if directory.parent != self._zip_root():
+            if etag is not None:
+                raise VadeError("TOOL_CONFLICT", "the pending skill changed; review it again")
+            return None
+        stamp = pending.zip_stamp if pending else ""
+        if (not stamp or stamp == "invalid" or revision is None or revalidate is None
+                or etag != f'"skill-zip-v1-{stamp[-64:]}"'):
+            raise VadeError("TOOL_CONFLICT", "review and confirm the pending ZIP")
+        # Both dispositions must act on EXACTLY what this reviewer read.
+        local_zip.pending_archive(directory, stamp, revision)
+        self._check_zip_not_expired(directory)
+
+        def commit_check() -> None:
+            self._check_zip_not_expired(directory)
+            revalidate()  # consumed lease, same live credential, same deadline
+        return commit_check
+
+    def approve(self, name: str, *, expect_revision: int | None = None,
+                zip_etag: str | None = None,
+                before_zip_verdict: Callable[[], None] | None = None) -> SkillState:
         """Promote `pending/<name>` to `skills/<name>` — if the bytes still match.
 
         Three gates before anything moves:
@@ -1134,18 +1303,29 @@ class SkillLoader:
                 raise VadeError(
                     "TOOL_CONFLICT",
                     f"revision conflict: pending {name!r} is at revision {pending.revision}")
-            source_dir = self._contained(self.skills_dir / "pending" / name,
-                                         self.skills_dir / "pending")
+            source_dir = self._pending_folder(name, pending)
             if not source_dir.is_dir():
-                raise VadeError("NOT_FOUND", f"pending directory for {name!r} is gone")
-            self._verify_pending_digest(name, source_dir)
+                raise VadeError("NOT_FOUND", f"no pending proposal for {name!r}")
+            check = self._zip_verdict(source_dir, pending, zip_etag, expect_revision,
+                                      before_zip_verdict)
             target = self.skills_dir / name
             previous = self._states.get(name)
-            parked = self._park_superseded(source_dir, name)
-            if target.exists():
-                self._move_to(self.skills_dir / ".trash", target,
-                              reason=f"replaced-rev{previous.revision if previous else 0}")
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if check is not None:
+                # No directory changes occur before rechecking the captured
+                # signed access + review deadline inside this same lock.
+                if (os.path.lexists(target) or previous is not None
+                        or os.path.lexists(self.skills_dir / "pending" / name)
+                        or os.path.lexists(self.skills_dir / ".history" / name)):
+                    raise VadeError("TOOL_CONFLICT", "a skill with that name already exists")
+                parked = ()
+                check()
+            else:
+                self._verify_pending_digest(name, source_dir)
+                parked = self._park_superseded(source_dir, name)
+                if target.exists():
+                    self._move_to(self.skills_dir / ".trash", target,
+                                  reason=f"replaced-rev{previous.revision if previous else 0}")
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.replace(source_dir, target)
             # The stamp is already above the active revision for every install
             # since the P1-1 fix; the max() keeps a legacy pending (one that
@@ -1202,7 +1382,9 @@ class SkillLoader:
             parked.append(str(destination))
         return tuple(parked)
 
-    def reject(self, name: str, reason: str = "", *, expect_revision: int | None = None) -> None:
+    def reject(self, name: str, reason: str = "", *, expect_revision: int | None = None,
+               zip_etag: str | None = None,
+               before_zip_verdict: Callable[[], None] | None = None) -> None:
         """Move `pending/<name>` to `.rejected/`, CAS-ed like `approve`.
 
         `expect_revision` is checked against the pending state under the same
@@ -1219,12 +1401,14 @@ class SkillLoader:
                     raise VadeError(
                         "TOOL_CONFLICT",
                         f"revision conflict: pending {name!r} is at revision {pending.revision}")
-            pending_dir = self._contained(self.skills_dir / "pending" / name,
-                                         self.skills_dir / "pending")
+            pending = self._pending.get(name)
+            pending_dir = self._pending_folder(name, pending)
             if not pending_dir.is_dir():
-                raise VadeError("NOT_FOUND", f"no pending skill named {name!r}")
+                raise VadeError("NOT_FOUND", f"no pending proposal for {name!r}")
+            check = self._zip_verdict(pending_dir, pending, zip_etag, expect_revision,
+                                      before_zip_verdict)
             parked = self._move_to(self.skills_dir / ".rejected", pending_dir,
-                                   reason=reason or "rejected")
+                                   reason=reason or "rejected", before_move=check)
             # `os.replace` keeps the pending directory's mtime, which can predate the
             # rejection by the whole review period. `_expire_rejected` measures "7
             # days after rejection", so stamp the moment it was rejected.
@@ -1238,6 +1422,10 @@ class SkillLoader:
             self._require_name(name)
             target = self.skills_dir / name
             pending_dir = self.skills_dir / "pending" / name
+            if (os.path.lexists(self._zip_root() / name)
+                    or getattr(self._pending.get(name), "zip_stamp", "")
+                    or local_zip.read_stamp(pending_dir)):
+                raise VadeError("TOOL_CONFLICT", "review and reject the pending ZIP first")
             moved = False
             for directory in (target, pending_dir):
                 if directory.is_dir():
@@ -1308,7 +1496,8 @@ class SkillLoader:
         _atomic_write(directory / f"{revision}.md", raw)
 
     # ----------------------------------------------------------------- moving
-    def _move_to(self, root: Path, directory: Path, *, reason: str) -> Path:
+    def _move_to(self, root: Path, directory: Path, *, reason: str,
+                 before_move: Callable[[], None] | None = None) -> Path:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(root, 0o700)
         destination = root / f"{directory.name}-{int(self._clock())}"
@@ -1316,25 +1505,34 @@ class SkillLoader:
         while destination.exists():
             destination = root / f"{directory.name}-{int(self._clock())}-{suffix}"
             suffix += 1
+        if before_move is not None:
+            before_move()
         os.replace(directory, destination)
         self._audit("skill.moved", name=directory.name, reason=reason, path=str(destination))
         return destination
 
     def _expire_pending(self, root: Path) -> None:
         pending_root = root / "pending"
-        if not pending_root.is_dir():
-            return
         cutoff = self._clock() - self.pending_ttl_days * 86_400
-        for entry in sorted(pending_root.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir() or entry.name.startswith("."):
+        for directory in (pending_root, self._zip_root()):
+            if not directory.is_dir():
                 continue
-            try:
-                mtime = entry.stat().st_mtime
-            except OSError:
+            if directory == self._zip_root() and (root.is_symlink() or any(
+                path.is_symlink() for path in (pending_root, directory, root / ".trash")
+            )):
                 continue
-            if mtime < cutoff:
-                self._move_to(root / ".trash", entry, reason="pending_expired")
-                self._audit("skill.pending_expired", name=entry.name)
+            for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                if directory != pending_root and entry.is_symlink():
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime < cutoff or (directory != pending_root and mtime == cutoff):
+                    self._move_to(root / ".trash", entry, reason="pending_expired")
+                    self._audit("skill.pending_expired", name=entry.name)
 
     def _expire_rejected(self, root: Path) -> None:
         """Purge `.rejected/<name>-<ts>/` older than REJECTED_TTL_DAYS.

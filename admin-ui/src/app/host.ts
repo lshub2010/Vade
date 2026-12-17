@@ -16,11 +16,8 @@ export interface HostSession {
   /** 只存内存；refresh_token 永远不进页面。 */
   access_token: string;
   expires_in?: number;
-  /**
-   * 会话绑定的 double-submit token。core 对**所有**非 GET 请求都验它，
-   * 而写请求由页面代发，所以原生登录后必须把 `csrf_token` 一并交给页面
-   * （与 access_token 同级、同样只存内存）。
-   */
+  /** 设备 Bearer 不依赖 Cookie；可选 CSRF 与 access 一样只放内存。
+   * 浏览器的 cookie 会话则必须在非 GET 请求中回传 CSRF。 */
   csrf_token?: string;
 }
 
@@ -35,42 +32,37 @@ export interface HostInjection {
   session?: HostSession;
 }
 
-/**
- * App 原生桥（**接口占位**）。
- * 密码框、challenge、设备私钥签名、`POST /admin/api/login` 全部在原生层完成
- * （design.md §7.11 第 8 条：密码输入不走 WebView）。
- * 原生只需把 `{access_token}` 交给页面；`refresh_token` 留在钥匙串。
- */
-export interface AdminNativeBridge {
-  login?: () => Promise<HostSession>;
-  refresh?: () => Promise<HostSession>;
-}
-
 declare global {
   interface Window {
     __AC_HOST__?: HostInjection;
-    __AC_BRIDGE__?: AdminNativeBridge;
   }
 }
 
-export function readHost(): HostInjection {
-  if (typeof window === 'undefined') return { mode: 'browser' };
-  const injected = window.__AC_HOST__ ?? {};
-  const metaMode = metaContent('vade-mode');
-  const explicitMode =
-    injected.mode === 'webview' || injected.mode === 'browser'
-      ? injected.mode
-      : metaMode === 'webview' || metaMode === 'browser'
-        ? metaMode
-        : undefined;
-  // CSP 是 `script-src 'self'`，所以 core 改写 index.html 时不能塞 inline script；
-  // 它可以用 <meta name="vade-mode"/vade-fp8"> 这两个无脚本通道。
-  const fp8 = injected.fp8 ?? metaContent('vade-fp8');
-  return {
-    ...injected,
-    fp8,
-    mode: explicitMode ?? (window.__AC_BRIDGE__ ? 'webview' : 'browser'),
-  };
+// Capture the document class once, before opening storage or a network channel.
+// A legacy bridge is only a signal to withhold browser credentials, never a login API.
+function snapshotHost(): Omit<HostInjection, 'session'> | null {
+  if (typeof window === 'undefined') return null;
+  const injected = window.__AC_HOST__;
+  const device = injected?.mode === 'webview' || metaContent('vade-mode') === 'webview'
+    || '__AC_BRIDGE__' in window || injected?.session !== undefined;
+  return Object.freeze({
+    mode: device ? 'webview' : 'browser',
+    fp8: injected?.fp8 ?? metaContent('vade-fp8'),
+    deviceLabel: injected?.deviceLabel,
+    adminHost: injected?.adminHost,
+  });
+}
+
+const host = snapshotHost();
+export const documentMode = host?.mode;
+export const unsupportedDocument = typeof window !== 'undefined' &&
+  window.location.protocol !== 'https:' && !(
+    documentMode === 'browser' && window.location.protocol === 'http:' &&
+    ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+  );
+
+export function readHost(): Omit<HostInjection, 'session'> {
+  return host ?? { mode: 'browser' };
 }
 
 function metaContent(name: string): string | undefined {
@@ -80,5 +72,5 @@ function metaContent(name: string): string | undefined {
 }
 
 export function hostMode(): HostMode {
-  return readHost().mode === 'webview' ? 'webview' : 'browser';
+  return documentMode ?? 'browser';
 }

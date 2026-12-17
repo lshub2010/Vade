@@ -2,6 +2,7 @@ import { Suspense, lazy } from 'react';
 import { useEffect } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { AuthProvider, useAuth } from './auth';
+import { documentMode, unsupportedDocument } from './host';
 import { isRoute, navigate, useRoute } from './router';
 import { Shell } from './Shell';
 import { LoginPage } from '../pages/LoginPage';
@@ -85,7 +86,9 @@ function Routes(): ReactElement {
   }
 
   // setup 页自己就是「未初始化」入口，不做鉴权守卫。
-  if (path === '/setup') return <SetupPage />;
+  if (path === '/setup') {
+    return documentMode === 'browser' ? <SetupPage /> : <Redirect to="/login" />;
+  }
 
   if (phase === 'checking') return <BootScreen />;
   if (phase !== 'authed') return <Redirect to="/login" />;
@@ -95,6 +98,9 @@ function Routes(): ReactElement {
 }
 
 export function App(): ReactElement {
+  if (unsupportedDocument) {
+    return <BootScreen label="当前页面来源不受支持。请使用系统浏览器访问 Core 的 HTTPS 管理地址（只读）。" />;
+  }
   return (
     <AuthProvider>
       <Routes />

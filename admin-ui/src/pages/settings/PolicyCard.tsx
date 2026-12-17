@@ -6,6 +6,7 @@ import { ConfirmDialog } from '../../app/ConfirmDialog';
 import {
   DEFAULT_MODEL_KEY,
   GROUP_TITLE,
+  isModuleLimit,
   policyRule,
   policyWrite,
   dangerOf,
@@ -15,6 +16,8 @@ import {
   formatNumber,
   groupOf,
   isEditable,
+  isEvolveControl,
+  isPolicyRow,
   kindOf,
   metaOf,
   sourceLabel,
@@ -80,8 +83,7 @@ export function PolicyCard({
   }, []);
 
   const modelRows = items.filter((item) => item.key === DEFAULT_MODEL_KEY);
-  const editable = items.filter((item) => item.mode === 'hot' &&
-    (isEditable(item) || policyRule(item.key) !== null));
+  const policies = items.filter(isPolicyRow);
   const groups: ConfigGroup[] = ['evolve', 'memory', 'other'];
   const missing = MISSING_DESIGN_KEYS.filter((key) => !items.some((item) => item.key === key));
   const hotCount = items.filter((item) => item.mode === 'hot').length;
@@ -92,7 +94,7 @@ export function PolicyCard({
         <div>
           <h2 id="settings-policy">默认模型与运行策略</h2>
           <p className="card-sub">
-            这些键热生效：保存后下一轮对话或下一次触发器就用新值。每次写入都记审计{' '}
+            内核策略从下一轮或下次触发起使用。模块限额只通知已明确选择的实例，已发送不代表模块已采用。每次修改都记入审计{' '}
             <code>config.changed</code>，落 <code>data/config.overrides.json</code>，不回写{' '}
             <code>core.toml</code>。
           </p>
@@ -111,12 +113,12 @@ export function PolicyCard({
         <p className="hint">此内核未提供可核对的全局默认模型设置。可由管理员在内核配置中指定。</p>
       )}
 
-      {editable.length === 0 && modelRows.length === 0 ? (
-        <p className="muted">core 没有下发可改的策略项。</p>
+      {policies.length === 0 && modelRows.length === 0 ? (
+        <p className="muted">内核没有提供可显示的策略项。</p>
       ) : null}
 
       {groups.map((group) => {
-        const rows = editable.filter((item) => groupOf(item.key) === group);
+        const rows = policies.filter((item) => groupOf(item.key) === group);
         if (rows.length === 0) return null;
         return (
           <div className="config-group" key={group}>
@@ -141,7 +143,7 @@ export function PolicyCard({
         );
       })}
 
-      {auditError && editable.some((item) => item.key === 'evolve.nudge_interval') ? (
+      {auditError && policies.some((item) => item.key === 'evolve.nudge_interval') ? (
         <p className="hint">
           成本估算依赖审计里的 <code>llm.call</code> 行，当前读取失败（{auditError}），先不显示估算。
         </p>
@@ -199,7 +201,7 @@ function ConfigRow({
   const [draft, setDraft] = useState<string | boolean>(() => draftOf(item));
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState('');
-  const [phase, setPhase] = useState<'idle' | 'saving' | 'applied' | 'restart'>('idle');
+  const [phase, setPhase] = useState<'idle' | 'saving' | 'applied' | 'restart' | 'sent' | 'stored'>('idle');
   const [danger, setDanger] = useState<DangerKind>(null);
   const [pendingValue, setPendingValue] = useState<number | boolean | null>(null);
 
@@ -207,7 +209,9 @@ function ConfigRow({
     setDraft(draftOf(item));
     setDraftTag(item.etag);
     setDirty(false);
-  }, [item.key, item.value, item.etag]);
+    setDanger(null);
+    setPendingValue(null);
+  }, [item.key, item.value, item.etag, readOnly]);
 
   const save = useCallback(
     async (value: unknown, confirmed: boolean): Promise<void> => {
@@ -216,8 +220,8 @@ function ConfigRow({
       try {
         const body: Record<string, unknown> = { key: item.key, value };
         if (confirmed) body.confirm = true;
-        const request = policyRule(item.key)
-          ? policyWrite(item, value, draftTag, readOnly)
+        const request = policyRule(item.key) || isEvolveControl(item.key)
+          ? policyWrite(item, value, draftTag, readOnly, confirmed)
           : { method: 'PUT' as const, body };
         if (!request || readOnly) {
           setPhase('idle');
@@ -236,7 +240,20 @@ function ConfigRow({
           setError('内核未确认是否生效，请刷新后核对。');
           return;
         }
-        setPhase(result.needs_restart ? 'restart' : 'applied');
+        if (isModuleLimit(item.key)) {
+          if (result.delivery === 'sent_unconfirmed' && result.applied === true) {
+            setPhase('sent');
+          } else if (result.delivery === 'not_sent' && result.needs_restart === true) {
+            setPhase('stored');
+          } else {
+            setPhase('idle');
+            setError('内核没有返回明确的投递状态，请刷新核对后再操作。');
+            await onSaved();
+            return;
+          }
+        } else {
+          setPhase(result.needs_restart ? 'restart' : 'applied');
+        }
         setDirty(false);
         await onSaved();
       } catch (cause) {
@@ -302,9 +319,13 @@ function ConfigRow({
         <div className="config-label">
           <span className="config-name">{meta.label}</span>
           <code className="config-key">{item.key}</code>
-          {item.mode === 'restart' ? <span className="badge badge-muted">需重启</span> : null}
+          {readOnly ? <span className="badge badge-muted">只读</span> : null}
         </div>
         {meta.hint ? <p className="hint">{meta.hint}</p> : null}
+        {isModuleLimit(item.key) && (
+          <p className="hint">运行中的模块只会收紧限额。放宽时需核对模块本地设置并重启该模块。</p>
+        )}
+        {dangerOf(item.key, item.value) && <span className="badge badge-danger">需谨慎</span>}
 
         {readOnly ? (
           <p className="config-value-line">{formatConfigValue(item)}</p>
@@ -395,7 +416,7 @@ function ConfigRow({
                         {formatNumber(usage.tokens_budget)} token
                       </>
                     ) : (
-                      ' token（预算 0 = 不限）'
+                      ' token（内核不设上限）'
                     )}
                   </span>
                   <span className="muted">
@@ -459,12 +480,14 @@ function ConfigRow({
               {phase === 'saving' ? '保存中…' : '保存'}
             </button>
           ) : null}
+          {phase === 'sent' ? <span role="status" className="badge badge-muted">已发送，模块未回执</span> : null}
+          {phase === 'stored' ? <span role="status" className="badge badge-warn">内核已保存，未投递。请检查模块连接和授权。</span> : null}
           {phase === 'applied' ? <span className="badge badge-ok">已生效</span> : null}
           {phase === 'restart' ? <span className="badge badge-warn">已保存，重启后生效</span> : null}
         </div>
       </div>
 
-      {danger ? (
+      {danger && !readOnly ? (
         <ConfirmDialog
           title={dangerTitle(danger)}
           confirmLabel={dangerConfirmLabel(danger, pendingValue)}
@@ -551,7 +574,7 @@ function dangerBody(
     case 'evolve-off':
       return '关闭后不再产生新记忆与新技能提案；已有记忆与技能保留；已排队的复盘不再执行。要恢复需重新打开这个开关。';
     case 'budget-zero':
-      return `0 = 不限量：当天不再有 token 总闸，复盘与技能进化会一直花钱到次日 00:00（UTC）重置。今日已用 ${
+      return `设为 0 后，内核不再限制每日 token 用量，费用可能增加。模块本地上限仍然有效。今日已用 ${
         usage ? formatNumber(usage.tokens_used) : '未知'
       } token。`;
     case 'nudge-low':

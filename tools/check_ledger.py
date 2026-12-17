@@ -18,7 +18,7 @@ Recomputes everything the ledger claims and diffs it. Four independent checks:
      the RFC file (rows whose first cell is an A-id) and compared; the checked
      count is recounted from [x] markers.
 
-Contract parsing is a plain `json.load` — the heavy lifting in
+Contract parsing uses `json.loads` and `yaml.safe_load` (C-08) — the heavy lifting in
 tools/check_contracts.py (emit-site scans, handler registration) is a
 different gate and is NOT duplicated here; this file only checks that the
 LEDGER document does not drift from the contracts and the RFC texts.
@@ -32,6 +32,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "docs" / "rfc" / "LEDGER.md"
@@ -123,6 +125,22 @@ def contract_truth() -> tuple[dict, dict]:
             entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
             entry["manifest_fields"].extend(block.get("fields") or [])
             entry["append_versions"]["config.schema.json"] = block.get("version")
+    # The two HTTP planes are OpenAPI. Keep their version counts
+    # separate from the three original JSON append counters.
+    for plane in ("admin", "ui"):
+        name = f"{plane}-api.yaml"
+        info = yaml.safe_load((SCHEMA / name).read_text(encoding="utf-8"))["info"]
+        appends = info.get("x-vade-appends") or []
+        for block in appends:
+            key = block.get("rfc") or ""
+            check(bool(re.fullmatch(r"RFC-\d{4}", key)) and bool(block.get("adds")),
+                  f"invalid {name} append: {key!r}")
+            entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
+            check(name not in entry["append_versions"], f"duplicate {name} append: {key}")
+            entry["append_versions"][name] = block.get("version")
+        check(bool(appends) and appends[-1]["version"] == info["version"], f"{name} version / appends mismatch")
+        aggregate[plane+"_version"] = info["version"]
+        aggregate["appends_"+plane] = len(appends)
     return aggregate, per_rfc
 
 

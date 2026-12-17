@@ -72,9 +72,85 @@ async def test_cancel_interrupts_an_async_tool():
             break
         await asyncio.sleep(0.01)
     assert app.cancel("call-1") is True
+    assert app.cancel("call-1") is False
     envelope = await task
     assert envelope["ok"] is False
     assert envelope["error"]["code"] == "CANCELLED"
+
+
+async def test_cancel_admitted_queue_before_callback_and_ignore_late_ids():
+    app = ModuleApp("com.example.queue", "1.0.0", max_concurrency=1)
+    entered, release = asyncio.Event(), asyncio.Event()
+    observed = []
+
+    async def call(label: str):
+        observed.append(label)
+        if label == "first":
+            entered.set()
+            await release.wait()
+        return {"label": label}
+
+    app.add_tool(ToolSpec("call", call, "Harmless queued calls", timeout_ms=3000))
+    first = asyncio.create_task(app.call_tool("call", {"label": "first"}, call_id="a"))
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        second = asyncio.create_task(app.call_tool("call", {"label": "second"}, call_id="b"))
+        await asyncio.sleep(0)  # B is admitted, waiting behind A's only permit.
+        assert app.inflight == 2 and observed == ["first"]
+        assert app.cancel("b") is True
+        assert app.cancel("b") is False
+        cancelled = await asyncio.wait_for(second, 1)
+        assert cancelled["error"]["code"] == "CANCELLED"
+        assert not first.done() and app.inflight == 1 and observed == ["first"]
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second is not None else []))
+    assert first.result()["ok"]
+    for index in range(16):
+        assert app.cancel(f"unknown-{index}") is False
+    assert app.cancel("a") is False and app.cancel("b") is False
+    assert not app._tasks and not getattr(app, "_cancelled", ()) and app.inflight == 0
+    # Reusing B's ID for a later explicit call must not inherit cancellation.
+    third = await app.call_tool("call", {"label": "third"}, call_id="b")
+    assert third["ok"] and observed == ["first", "third"]
+
+
+async def test_cancel_running_sync_work_does_not_release_permit_early():
+    from threading import Event
+
+    app = ModuleApp("com.example.queue", "1.0.0", max_concurrency=1)
+    entered, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+    entered_later = []
+
+    def blocking():
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(timeout=3)
+        return {}
+
+    async def later():
+        entered_later.append(True)
+        return {}
+
+    app.add_tool(ToolSpec("blocking", blocking, "Wait in test worker", timeout_ms=4000))
+    app.add_tool(ToolSpec("later", later, "Observe the next SDK permit"))
+    first = asyncio.create_task(app.call_tool("blocking", {}, call_id="thread"))
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        second = asyncio.create_task(app.call_tool("later", {}, call_id="later"))
+        await asyncio.sleep(0)
+        assert app.cancel("thread") is True
+        assert app.cancel("thread") is False
+        await asyncio.sleep(0)
+        assert not first.done() and not entered_later and app.inflight == 2
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second is not None else []))
+    assert first.result()["error"]["code"] == "CANCELLED"
+    assert second.result()["ok"] and entered_later == [True]
+    assert app.inflight == 0 and not app._tasks and not app.cancel("thread")
 
 
 async def test_bytes_return_is_refused():

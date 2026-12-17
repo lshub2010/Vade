@@ -1,6 +1,6 @@
 {
   "id": "C-05",
-  "version": "1.9.0",
+  "version": "1.16.0",
   "status": "frozen",
   "frozen_at": "2026-11-14",
   "owner": "C2",
@@ -209,6 +209,117 @@
           "no new error code (C-04 stays 34), no new event (C-06 stays 34), no new C-18 key (the `[modules.<id>]` source table is a separate C-18 change). A module that predates this answers nothing — it has no `capabilities.config`, so core never sends the notification"
         ],
         "rewrites": "none. One core_to_module method appended (RFC-0018); C-05 version 1.8.0 -> 1.9.0 per the append-per-minor discipline (1.1.0 four methods, 1.2.0 three, 1.3.0 ten, 1.4.0 two, 1.5.0 one, 1.6.0 one, 1.7.0 one, 1.8.0 one, 1.9.0 one). No existing method, error code, direction or field changed. Recorded in docs/rfc/LEDGER.md."
+      },
+      {
+        "contract": "C-05",
+        "version": "1.10.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0019-quote-parts.md",
+        "adds": [],
+        "fields": {
+          "ui/attach": [
+            "params.quote_v1",
+            "result.quote_v1"
+          ],
+          "ui/submit": [
+            "params.content.x-vade.quote_v1"
+          ]
+        },
+        "notes": [
+          "Only after request and echo of literal true on this live session sink. The base oneOf and all attachment permissions remain unchanged."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-05",
+        "version": "1.11.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0020-service-health.md",
+        "adds": [],
+        "fields": {
+          "module/heartbeat": [
+            "params.service_health"
+          ]
+        },
+        "notes": [
+          "Optional service availability of the sending authenticated instance; topology projection only, never registry liveness or a capability grant."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-05",
+        "version": "1.12.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0021-session-close.md",
+        "adds": [
+          "session/close"
+        ],
+        "fields": {},
+        "notes": [
+          "Explicit idle closure only. A writable authenticated UI attached to this session is required. No change to archive, unarchive or detach."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-05",
+        "version": "1.13.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0022-queued-user.md",
+        "adds": [],
+        "fields": {
+          "ui/attach": [
+            "params.queued_user_v1",
+            "result.queued_user_v1"
+          ]
+        },
+        "notes": [
+          "Per-UI-sink opt-in only. A cursor missing user inputs gets a bounded snapshot; no new authority, method or automatic retry."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-05",
+        "version": "1.14.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0023-module-pairing.md",
+        "adds": [
+          "module/pair.complete"
+        ],
+        "fields": {},
+        "notes": [
+          "Only the isolated WSS /ws/module-pair/v1 exchange after C-01 XXpsk3. No new method on ordinary IK or browser connections and no change to legacy enrollment."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-05",
+        "version": "1.15.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0030-native-approval.md",
+        "adds": [],
+        "fields": {
+          "ui/attach": ["params.native_approval_v1", "result.native_approval_v1", "result.approval_lease"],
+          "approval/decide": ["params.session_id", "params.approval_lease"]
+        },
+        "notes": [
+          "Enrolled native UI IK only. A named session opts into fresh authoritative snapshot and one live per-attachment lease. No browser, module, scope escalation or automatic retry."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-05",
+        "version": "1.16.0",
+        "owner": "C2",
+        "doc": "docs/rfc/RFC-0032-text-outbox.md",
+        "adds": [],
+        "fields": {
+          "ui/attach": ["params.text_outbox_v1", "result.text_outbox_v1"],
+          "ui/submit": ["params.text_outbox_v1"]
+        },
+        "notes": [
+          "Named writable UI attachment only. Each marked plain text submit rechecks the active attachment and identity; browser pages require the same-origin CSRF proof. No implicit retries or grants to legacy peers."
+        ],
+        "rewrites": "none"
       }
     ],
     "rfc0005_append": {
@@ -276,6 +387,13 @@
   },
   "directions": {
     "module_to_core": {
+      "module/pair.complete": {
+        "params": {"module_id": "C-03 module_id", "instance_id": "C-03 instance_id"},
+        "result": {"paired": true, "module_id": "string", "instance_id": "string", "fingerprint": "fp8 hex"},
+        "errors": [],
+        "x-vade": {"path": "/ws/module-pair/v1", "mode": "xxpsk3", "id": 1, "max_bytes": 2048, "timeout_s": 10},
+        "notes": "RFC-0023: one encrypted request after the WSS bootstrap preface, then close. Failure refuses the upgrade or closes with 1008. Not dispatched on ordinary connections; register separately over new IK."
+      },
       "module/register": {
         "params": "manifest (schema/manifest.schema.json)",
         "result": {
@@ -313,14 +431,20 @@
       "module/heartbeat": {
         "params": {
           "load": "number 0..1",
-          "inflight": "int >= 0"
+          "inflight": "int >= 0",
+          "service_health": {
+            "type": "string",
+            "enum": ["ok", "degraded", "offline", "unknown"],
+            "description": "Optional, authenticated module instance only. Absent means transport health only."
+          }
         },
         "result": {
           "ok": true,
           "server_time": "RFC3339 string"
         },
         "errors": [
-          "INVALID_ARGUMENT"
+          "INVALID_ARGUMENT",
+          "PERMISSION_DENIED"
         ]
       },
       "module/event": {
@@ -491,8 +615,24 @@
     },
     "ui_to_core": {
       "ui/attach": {
-        "params": {"session_id": "string|null", "last_seq": "int|null"},
-        "result": {"session_id": "string", "from_seq": "int", "snapshot": "object|null"},
+        "params": {
+          "session_id": "string|null",
+          "last_seq": "int|null",
+          "quote_v1": "optional; literal true requests structured quote parts for this live sink",
+          "text_outbox_v1": "optional; literal true requests a write check on this named UI attachment only",
+          "queued_user_v1": "optional; literal true requests live turn.queued user messages for this authenticated UI sink",
+          "native_approval_v1": "optional; literal true requests a fresh snapshot and lease for this named session on an enrolled native IK connection"
+        },
+        "result": {
+          "session_id": "string",
+          "from_seq": "int",
+          "snapshot": "object|null",
+          "quote_v1": "optional; literal true only when negotiated, absent otherwise",
+          "text_outbox_v1": "optional; literal true only on a negotiated writable named UI attachment; false denies; absent never enables replay",
+          "queued_user_v1": "optional; literal true only when negotiated, absent otherwise",
+          "native_approval_v1": "optional; literal true only when negotiated, absent otherwise",
+          "approval_lease": "optional; 32 lowercase hex characters; present only with native_approval_v1, bound to this live named attachment"
+        },
         "errors": ["NOT_FOUND", "PERMISSION_DENIED"],
         "notes": "snapshot.session (RFC-0005 append): the session block gained `model: {model_id: string|null, source: \"session\"|\"global\"|\"priority\"|\"none\"}`, so a device that reconnects lights the FR-8.46 badge without calling session/model.get first. `snapshot` stays `object`; no key was renamed or removed. RFC-0004 §6.3: `snapshot.messages[]` carries `content` (the text projection) and `parts` (the typed part union). The text travels ONCE: `parts` is ELIDED from a text-only row (`content` is its exact projection — a client that renders only `parts` MUST rebuild `[{type:'text',text:content}]` when `parts` is absent) and every elision is declared in `snapshot['x-vade'].dedup = {version, elided[], fallback{}}`; a row with an image/file part keeps `parts` so the order survives. `turns[].user_text` is a projection too and is elided the same way (`x-vade.dedup` names it; fallback `user_message_id` -> `messages[].id`, or `messages[].turn_id == turn.id` when NULL). No C-05 field is removed and the version stays 1.7.0 — the marker is what makes the elided encoding explicit instead of a silent shape change. All three clients MUST render `parts` in the same order when present: `[{type:'text',text} | {type:'image',file_id,mime,name,size,width,height,sha256} | {type:'file',file_id,mime,name,size}]`. A client may render `content` alone and get the same text. Rows written before parts existed are read back as a single `text` part synthesised from `content` (never rewritten on disk). Attachments are referenced by `file_id` only — never a local URI (§2.3). RFC-0013: `snapshot.messages[]` carries `partial` (bool, default false) — true for the persisted partial answer of an interrupted turn (`turn.interrupted.partial_message_id` points at it), so a fresh attach renders the N already-generated characters without replaying `turn.delta` (FR-8.35). RFC-0008 §8.2: `snapshot.pending_inputs[]` lists unanswered input requests (the `turn.input_required` row shape minus `source`/`default`), so a client that missed the replay window can still rebuild the dialog; an `input_id` that is already resolved never appears there. RFC-0007 §5.6: `snapshot.tasks` is the authoritative starting point for the activity list (all non-terminal tasks, then the newest `tasks.snapshot_finished` terminals), with `snapshot.tasks_truncated=true` when older history exists (page it with `task/list`) and `pending_approvals[].task_id` naming the task that owns a prompt. A snapshot MISSING the `tasks` key means the core predates RFC-0007 — the client shows its static empty state and must not fabricate progress. f9-attach / f15: `snapshot` is bounded to ONE frame (65 519 bytes, FR-8.39). `last_seq` must be inside `[oldest, store.last_seq]` — a cursor AHEAD of the newest event is answered with a snapshot, not with `snapshot:null` and zero events; an empty replay buffer always answers with a snapshot (a restarted core cannot prove what a replay-only attach would miss, e.g. `session/model.set`, which emits no event). When the snapshot does not fit, the recoverable `tasks` block is dropped FIRST and the frame is RE-MEASURED; only then are the OLDEST `messages[]` dropped and the oldest `turns[]` after them. `snapshot.truncated=true` + `snapshot.omitted` (dropped message count) + `snapshot.truncated_before_seq` (seq of the oldest message still present; `from_seq+1` when none survived) say exactly what is missing; `snapshot.omitted_turns` counts dropped `turns[]`. A single row larger than the budget is clipped rather than refused: `snapshot.content_truncated=true`, and the clipped row carries `truncated:true` + `omitted_chars`. Each truncated attach writes a `session.snapshot_truncated` audit row. `snapshot.turns[]` carries `user_message_id`; `user_text` is elided (declared in `x-vade.dedup`). A turn whose `user_message_id` is NULL (a row written before RFC-0006 added the column) MUST be resolved through `messages[].turn_id == turn.id` — `client_msg_id` is an extra hint, not a replacement — so a legacy turn stays readable. `snapshot.running_partial` is `{turn_id, text, chars, truncated?}` for the turn running at snapshot time — the already-streamed assistant text that exists only in `turn.delta` events — or `null` when nothing is running; a client attaching mid-turn appends the deltas that follow it instead of showing half an answer; a clipped partial also carries `truncated:true` + `omitted_chars`. Blocking state: if `pending_approvals`/`pending_inputs` still cannot fit after tasks/messages/turns/clipping, they are dropped as a COUNTED loss — `snapshot.pending_truncated=true`, `omitted_approvals`/`omitted_inputs` counts, `snapshot.truncated=true` and the same `session.snapshot_truncated` audit row — even when no message/turn row was lost. `pending_approvals[].args` is clipped by its largest string leaf first (`args_truncated:true` + `args_omitted_chars`) and the live request is never mutated; a client that shows a clipped request MUST say the details are incomplete and MUST NOT reuse the snapshot args for `ui/tool.call` stage two (stage two re-sends the full args). When an args value is too deep or too large to detach safely, the row is kept WHOLE and is never clipped: `pending_copy_failed` counts it and `pending_truncated=true`. Such a row is still subject to step four: it is kept whole when it fits the frame and otherwise dropped and counted in `omitted_approvals` like any other row — never silently. The depth the clipper walks and the depth the copy allows are THE SAME (64), so a legal depth 9–64 `args` is clipped (`args_truncated`) instead of costing the dialog. `tasks`/`tasks_truncated`/`omitted_tasks` are written only when the core has the task component — bounding never injects an empty `tasks` key. A bounding drop sets `tasks_truncated=true` (same client action as older history: page with `task/list`), and `omitted_tasks` counts the rows gone from THIS snapshot. C-05 stays 1.7.0: f15 removes no declared field and adds no method, so there is no append block for it; the elisions are a snapshot-level encoding declared by `x-vade.dedup`, not a field removal or a version bump."      },
 
@@ -532,10 +672,28 @@
         "params": {
           "session_id": "string",
           "client_msg_id": "string (non-empty; the idempotency key)",
+          "text_outbox_v1": "optional; literal true for one plain text part after negotiation on this attachment; page must send params.csrf (RFC-0032)",
           "content": {
             "type": "array",
             "minItems": 1,
             "maxItems": 20,
+            "x-vade": {
+              "quote_v1": {
+                "requires": "ui/attach.quote_v1 request and echo true on this exact live session sink",
+                "index": 0,
+                "maxOccurrences": 1,
+                "part": {
+                  "type": "object",
+                  "required": ["type", "message_id", "text"],
+                  "properties": {
+                    "type": {"const": "quote"},
+                    "message_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "text": {"type": "string", "minLength": 1, "maxLength": 120}
+                  }
+                },
+                "notes": "Only with opt-in, prepend this part to 1..19 ordinary parts containing nonblank text or a valid owned attachment. Exact same-session source prefix, no trim, in Unicode code points. Snapshot projection only; never a skill directive. See RFC-0019."
+              }
+            },
             "description": "RFC-0004 §6.1: ordered content parts. The order is the display order and the server must not reorder it. A message with no text part but at least one image/file part is legal (pure-image turn); `attach.max_per_turn` is the soft ceiling, 20 the frozen hard cap.",
             "items": {
               "oneOf": [
@@ -694,6 +852,8 @@
           "PAYLOAD_TOO_LARGE",
           "UNSUPPORTED",
           "READ_ONLY_SESSION",
+          "PERMISSION_DENIED",
+          "ORIGIN_MISMATCH",
           "OVERLOADED"
         ],
         "notes": "RFC-0004 §6.4 — the validation ORDER is contractual: (1) shape, (2) idempotency by client_msg_id, (3) part types/required fields/text budget, (4) every file_id exists + visible + owned + unexpired, (5) `attach.*` byte/pixel ceilings, (6) at least one renderable part, (7) persist + pin. A refusal carries `error.data.field` pointing at the offending part (`content[i].<key>`); `content has no renderable part` is the new wording for the old `content has no text block`, same INVALID_ARGUMENT code."
@@ -726,7 +886,9 @@
         "params": {
           "request_id": "string",
           "decision": "approve|deny",
-          "scope": "once|session"
+          "scope": "once|session",
+          "session_id": "string; required for native_approval_v1 (explicit scope once only)",
+          "approval_lease": "string; required for native_approval_v1; same live attachment only"
         },
         "result": {
           "ok": true
@@ -734,7 +896,8 @@
         "errors": [
           "APPROVER_INVALID",
           "READ_ONLY_SESSION",
-          "NOT_FOUND"
+          "NOT_FOUND",
+          "INVALID_ARGUMENT"
         ]
       },
       "model/list": {
@@ -1138,6 +1301,12 @@
           "NOT_FOUND"
         ],
         "notes": "RFC-0010 append (FR-8.26 verb). Archived sessions leave the default list (session/list defaults archived=false) and appear under the archived filter. Orthogonal to the session `state` (open/closed, RFC-0005): archiving does not close the session (RFC-0010 §10 Q5). Emits session.updated."
+      },
+      "session/close": {
+        "params": {"session_id": "string"},
+        "result": {"ok": true, "state": "closed"},
+        "errors": ["INVALID_ARGUMENT", "NOT_FOUND", "PERMISSION_DENIED", "READ_ONLY_SESSION", "ORIGIN_MISMATCH"],
+        "notes": "RFC-0021: authenticated writable UI on this exact active sink; mandatory transport params.csrf for Origin-bearing cookie sockets unless previously verified. Idle only; INVALID_ARGUMENT data.reason=turn_active for busy sessions. Idempotent. Retains readable history and metadata. Neither archive nor detach closes a session."
       },
       "session/delete": {
         "params": {

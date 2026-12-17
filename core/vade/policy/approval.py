@@ -75,7 +75,8 @@ class PendingApproval:
     risk: str
     deadline: float                 # monotonic
     started: float                  # monotonic
-    created_at: float               # wall clock, for the event payload
+    created_at: float               # wall seconds (legacy snapshot field)
+    expires_at_s: float             # frozen wall seconds; never a monotonic deadline
     scope_key: tuple[str, str, str]
     future: "asyncio.Future[tuple[bool, str, str, str]]"
     emit: Callable[[str, Mapping[str, Any]], Awaitable[Any]] | None = None
@@ -83,11 +84,17 @@ class PendingApproval:
     task_id: str | None = None
     task_name: str | None = None
     depth: int = 0
-    #: RFC-0009 §6.2: `request()` awaits the future, so only it may turn a
-    #: missed deadline into a timeout. A minted-but-not-awaited page approval
-    #: (`open_request`) is reaped by `reap_expired` instead, and this flag is
-    #: what keeps the two from racing over the same future.
+    #: RFC-0009 §6.2: page approvals have no waiter to enforce their
+    #: deadline. Reap only those, not a turn with its own timer. Both kinds
+    #: are checked again under the decision lock before a grant is recorded.
     awaited: bool = False
+    policy_epoch: int = 0
+    page_binding: object | None = None
+
+    @property
+    def expires_at_ms(self) -> int:
+        """One C-06 Unix-ms deadline for live events, reattach and page offers."""
+        return int(self.expires_at_s * 1_000)
 
 
 class ApprovalManager:
@@ -100,6 +107,7 @@ class ApprovalManager:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         approver_probe: Callable[[], bool] | None = None,
+        approval_epoch: Callable[[str], int] | None = None,
     ) -> None:
         self.timeout_s = float(timeout_s)
         self.engine = engine or PolicyEngine()
@@ -122,7 +130,8 @@ class ApprovalManager:
         #: resolved may be queued here again. `decision_of()` must never answer
         #: `cancelled` while the wire says `deny`.
         self._cancelled: dict[str, PendingApproval] = {}
-        self._grants: dict[tuple[str, str, str], float] = {}
+        self._grants: dict[tuple[str, str, str], tuple[float, int]] = {}
+        self._approval_epoch = approval_epoch
         self._lock = asyncio.Lock()
         self._ui_count = 0
         #: Writes the turn state to the queue (which persists + broadcasts it).
@@ -131,6 +140,11 @@ class ApprovalManager:
         self._state_hook: Callable[[str, str, str], Any] | None = None
 
     # ---------------------------------------------------------------- approvers
+    def _epoch(self, tool_id: str) -> int:
+        if self._approval_epoch is None:
+            return 0
+        return self._approval_epoch(tool_id.partition("/")[0])
+
     def note_ui_attached(self, delta: int = 1) -> None:
         self._ui_count = max(0, self._ui_count + delta)
 
@@ -184,16 +198,19 @@ class ApprovalManager:
 
         depth = int(getattr(req, "depth", 0) or 0)
         scope_key = (req.session_id, req.tool_id, digest_args(req.args))
-        now = self._clock()
-        if depth == 0:
+        if depth == 0 and getattr(req, "page_binding", None) is None:
+            # Native page decisions are always one-shot. A prior admin grant
+            # for a turn is not a device's consent to this page invocation.
             # RFC-0007 §7.2 rule 4: a `scope:"session"` grant covers the main
             # turn of this session only. A subagent that hits the same tool with
             # the same arguments must ask again — otherwise "allow one file
             # write" is amplified into "any write, from any spawned agent".
             async with self._lock:
-                expiry = self._grants.get(scope_key)
-                if expiry is not None and expiry > self._wall():
-                    return None, "session_grant"
+                grant = self._grants.get(scope_key)
+                if grant is not None:
+                    if grant[0] > self._wall() and grant[1] == self._epoch(req.tool_id):
+                        return None, "session_grant"
+                    self._grants.pop(scope_key, None)
 
         if self._approver_probe is not None and not self._approver_probe():
             # No UI attached: deny now. Queueing would stall the turn until the
@@ -208,14 +225,18 @@ class ApprovalManager:
 
         rid = new_request_id()
         loop = asyncio.get_running_loop()
+        now, created_at, timeout_s = self._clock(), self._wall(), self.timeout_s
         pending = PendingApproval(
             request_id=rid, session_id=req.session_id, turn_id=req.turn_id,
             tool_id=req.tool_id, args=dict(req.args or {}), risk=risk,
-            deadline=now + self.timeout_s, started=now, created_at=self._wall(),
+            deadline=now + timeout_s, started=now, created_at=created_at,
+            expires_at_s=created_at + timeout_s,
             scope_key=scope_key, future=loop.create_future(), emit=req.emit,
             task_id=getattr(req, "task_id", None),
             task_name=getattr(req, "task_name", None),
             depth=depth,
+            policy_epoch=self._epoch(req.tool_id),
+            page_binding=getattr(req, "page_binding", None),
         )
         async with self._lock:
             self._pending[rid] = pending
@@ -224,7 +245,7 @@ class ApprovalManager:
                 await req.emit("turn.approval_required", {
                     "turn_id": req.turn_id, "request_id": rid, "tool": req.tool_id,
                     "args": dict(req.args or {}), "risk": risk,
-                    "expires_at": int(pending.created_at + self.timeout_s),
+                    "expires_at": pending.expires_at_ms,
                     # §7.1: `session_id` was already on the wire before C-06
                     # declared it (a drift `check_contracts.py` could not see,
                     # since it only verifies that required ⊆ payload). It is
@@ -253,58 +274,32 @@ class ApprovalManager:
     async def _await_decision(self, pending: PendingApproval) -> ApprovalDecision:
         """Wait for `approval/decide` (or the deadline) on a minted request."""
         rid = pending.request_id
-        req = ApprovalRequest(
-            session_id=pending.session_id, turn_id=pending.turn_id,
-            tool_id=pending.tool_id, args=pending.args, risk=pending.risk,
-            expires_at=int(pending.created_at + self.timeout_s),
-        )
-        risk = pending.risk
         pending.awaited = True
         # The turn is blocked on a human now. Without this the queue kept it
         # `running` for up to `timeout_s`, so the only state a UI could render
         # was a turn that looked alive but emitted nothing.
-        await self._set_state(pending, "waiting_approval")
         try:
+            await self._set_state(pending, "waiting_approval")
             # `shield` is load-bearing: plain `wait_for` cancels the very future
             # the approver resolves, so a decision landing at the deadline used
             # to leave a done-but-unclaimed entry in `_pending` and `decide()`
             # answered "already resolved" instead of a clean timeout. With the
             # shield the deadline never touches the future, and the claim below
             # happens under the same lock `decide()` takes.
+            # Delivery and state hooks spend part of the original TTL. Neither
+            # a slow sink nor a later config change grants a second window.
+            remaining = max(0.0, pending.deadline - self._clock())
             allowed, by, scope, reason = await asyncio.wait_for(
-                asyncio.shield(pending.future), self.timeout_s
+                asyncio.shield(pending.future), remaining
             )
         except asyncio.TimeoutError:
-            raced: tuple[bool, str, str, str] | None = None
             async with self._lock:
                 if pending.future.done() and not pending.future.cancelled():
-                    # The approver answered in the same tick the deadline fired;
-                    # a real decision beats a timeout.
-                    raced = pending.future.result()
-                elif not pending.future.done():
-                    pending.future.cancel()
-                    self._resolved[rid] = "timeout"
-                    self._pending.pop(rid, None)
+                    # A verdict claimed before the cutoff wins even if the
+                    # waiting coroutine did not resume until after it.
+                    allowed, by, scope, reason = pending.future.result()
                 else:
-                    self._pending.pop(rid, None)
-            if raced is not None:
-                allowed, by, scope, reason = raced
-            else:
-                elapsed = (self._clock() - pending.started) * 1000.0
-                self._write_audit(
-                    kind="approval_timeout", status="denied", code="PERMISSION_DENIED",
-                    request_id=rid, actor="system", tool=req.tool_id, risk=risk,
-                    args=req.args, session_id=req.session_id, turn_id=req.turn_id,
-                    duration_ms=elapsed,
-                    reason=f"审批超时（{self.timeout_s:g}s 内无人确认）", scope="once",
-                )
-                # The wait is over, so the turn is running again even though the
-                # tool call was refused.
-                await self._set_state(pending, "running")
-                return ApprovalDecision(
-                    False, reason=f"审批超时（{self.timeout_s:g}s 内无人确认，approval_timeout）",
-                    request_id=rid, scope="once", by="system",
-                )
+                    allowed, by, scope, reason = self._expire(pending, self._clock())
         except asyncio.CancelledError:
             # A cancelled turn must not strand the entry: `pending_requests()`
             # would keep advertising a request nobody can resolve. It is not
@@ -341,6 +336,23 @@ class ApprovalManager:
         return ApprovalDecision(True, reason=reason, request_id=rid, scope=scope, by=by,
                                 cached=(reason == "session_grant"))
 
+    def _expire(self, pending: PendingApproval, now: float) -> tuple[bool, str, str, str]:
+        """Claim one timeout without yielding; the loop emits the denial once."""
+        ttl = pending.deadline - pending.started
+        result = (False, "system", "once", f"审批超时（{ttl:g}s 内无人确认，approval_timeout）")
+        if not pending.future.done():
+            pending.future.set_result(result)
+        self._resolved[pending.request_id] = "timeout"
+        self._pending.pop(pending.request_id, None)
+        self._write_audit(
+            kind="approval_timeout", status="denied", code="PERMISSION_DENIED",
+            request_id=pending.request_id, actor="system", tool=pending.tool_id,
+            risk=pending.risk, args=pending.args, session_id=pending.session_id,
+            turn_id=pending.turn_id, duration_ms=(now - pending.started) * 1000.0,
+            reason=f"审批超时（{ttl:g}s 内无人确认）", scope="once",
+        )
+        return result
+
     # -------------------------------------------------------------- page calls
     def reap_expired(self, now: float | None = None) -> int:
         """Resolve minted-but-unawaited approvals whose deadline passed.
@@ -360,18 +372,7 @@ class ApprovalManager:
             if p.deadline <= current and not p.awaited
         ]
         for pending in expired:
-            if not pending.future.done():
-                pending.future.set_result((False, "system", "once", "approval_timeout"))
-            self._resolved[pending.request_id] = "timeout"
-            self._pending.pop(pending.request_id, None)
-            self._write_audit(
-                kind="approval_timeout", status="denied", code="PERMISSION_DENIED",
-                request_id=pending.request_id, actor="system", tool=pending.tool_id,
-                risk=pending.risk, args=pending.args, session_id=pending.session_id,
-                turn_id=pending.turn_id,
-                duration_ms=(current - pending.started) * 1000.0,
-                reason=f"审批超时（{self.timeout_s:g}s 内无人确认）", scope="once",
-            )
+            self._expire(pending, current)
         return len(expired)
 
     def decision_of(self, request_id: str) -> str | None:
@@ -397,6 +398,7 @@ class ApprovalManager:
         by: str | None = None,
         *,
         actor_kind: str = "",
+        native_guard: Callable[[PendingApproval], bool] | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Called by C3's `approval/decide` handler after it authenticated the caller.
 
@@ -445,6 +447,30 @@ class ApprovalManager:
                 raise VadeError("NOT_FOUND", "unknown approval request")
             if pending.future.done():
                 raise VadeError("INVALID_ARGUMENT", "approval request already resolved")
+            # Check the active transport, attachment and exact offer inside
+            # the decision lock, without yielding before consuming the row.
+            if native_guard is not None and (scope != "once" or not native_guard(pending)):
+                raise VadeError("APPROVER_INVALID", "approval is not active on this attachment")
+            # Re-check after taking the lock, including awaited approvals.
+            # A delayed timer callback must not let a late reply create a grant.
+            now = self._clock()
+            if now >= pending.deadline:
+                self._expire(pending, now)
+                raise VadeError("INVALID_ARGUMENT", "approval request expired")
+            if allow and pending.policy_epoch != self._epoch(pending.tool_id):
+                # The operator changed this tool while its dialog was open.
+                # Never carry a stale decision over to a different binding.
+                pending.future.set_result((False, "system", "once", "module policy changed"))
+                self._resolved[request_id] = "denied"
+                self._pending.pop(request_id, None)
+                self._write_audit(
+                    kind="approval", status="denied", code="PERMISSION_DENIED",
+                    request_id=request_id, actor="system", tool=pending.tool_id, risk=pending.risk,
+                    args=pending.args, session_id=pending.session_id, turn_id=pending.turn_id,
+                    duration_ms=(self._clock() - pending.started) * 1000.0,
+                    reason="module policy changed", scope="once",
+                )
+                raise VadeError("INVALID_ARGUMENT", "module policy changed; request a fresh approval")
             if scope == "session":
                 bare = pending.tool_id.rsplit("/", 1)[-1]
                 if bare in GENERIC_EXECUTORS:
@@ -460,7 +486,7 @@ class ApprovalManager:
                 # bounded by an 8h ceiling so a forgotten session cannot live
                 # forever in memory. A subagent's approval stores nothing:
                 # RFC-0007 §7.2 rule 4, no downwards inheritance.
-                self._grants[pending.scope_key] = self._wall() + 8 * 3600
+                self._grants[pending.scope_key] = (self._wall() + 8 * 3600, pending.policy_epoch)
 
         elapsed = (self._clock() - pending.started) * 1000.0
         self._write_audit(
@@ -595,7 +621,8 @@ class ApprovalManager:
                 self._cancelled.pop(request_id, None)
 
     def grants(self) -> dict[tuple[str, str, str], float]:
-        return dict(self._grants)
+        return {k: expires for k, (expires, epoch) in self._grants.items()
+                if expires > self._wall() and epoch == self._epoch(k[1])}
 
     @staticmethod
     def _row(p: PendingApproval) -> dict[str, Any]:
@@ -603,14 +630,17 @@ class ApprovalManager:
             "request_id": p.request_id, "session_id": p.session_id, "turn_id": p.turn_id,
             "tool": p.tool_id, "args": dict(p.args), "risk": p.risk,
             "created_at": p.created_at, "deadline": p.deadline,
+            "expires_at": p.expires_at_ms,
             "task_id": p.task_id, "task_name": p.task_name, "depth": p.depth,
         }
 
     def pending_requests(self) -> list[dict[str, Any]]:
         """Snapshot for the admin UI; args are included because the approver must
         see exactly what will run (`31 §T2`). Nothing here is persisted."""
-        self.reap_expired()
-        return [self._row(p) for p in self._pending.values()]
+        now = self._clock()
+        self.reap_expired(now)
+        # Do not advertise an awaited row while its timer callback is queued.
+        return [self._row(p) for p in self._pending.values() if p.deadline > now]
 
     # ------------------------------------------------------------------ auditing
     def _write_audit(

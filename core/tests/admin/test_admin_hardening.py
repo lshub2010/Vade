@@ -455,6 +455,7 @@ def test_cli_write_commands_refuse_while_the_lock_is_held(tmp_path):
     cli._require_not_running(tmp_path)  # no-op when free
 
 
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_serve_refuses_to_start_a_second_core_on_the_same_data_dir(tmp_path):
     """The real entry point, not just the helper: `_serve` dies before startup."""
     import uvicorn

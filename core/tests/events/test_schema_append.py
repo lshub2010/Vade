@@ -57,7 +57,7 @@ def test_c06_is_untouched():
     # an exhaustive validator, so the version moved with it. This assertion is
     # the drift guard for that decision — an extra state without a major bump
     # (or a major bump with no state) fails here.
-    assert data["version"] == "2.0.0"
+    assert data["version"] == "2.4.0"
     assert data["status"] == "frozen"
     assert data["owner"] == "C3"
     assert C06_EVENTS <= set(data["events"])

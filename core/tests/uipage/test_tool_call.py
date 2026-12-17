@@ -13,6 +13,7 @@ from dataclasses import replace
 import pytest
 
 from vade.errors import VadeError
+from vade.policy.approval import ApprovalManager
 from vade.registry.uipage import validate_page
 
 from .helpers import (
@@ -67,6 +68,40 @@ def test_high_risk_call_mints_an_approval_and_does_not_execute():
         assert second["status"] == "ok"
         assert [call["tool_id"] for call in router.calls] == ["com.example.download/purge"]
         assert router.calls[0]["turn_id"] is None, "a page action is not a turn"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("wall_rollback", [False, True])
+def test_page_offer_uses_unix_ms_and_redeeming_at_the_deadline_is_refused(wall_rollback):
+    async def scenario() -> None:
+        wall = 1797261442.25
+        mono = 11.0
+        approval = ApprovalManager(
+            timeout_s=2.125, clock=lambda: mono, wall_clock=lambda: wall, approver_probe=lambda: True,
+        )
+        service, _record, _caller, router = make_service(high_risk_page(), tools=(HIGH_TOOL,), approval=approval)
+        service._wall = lambda: wall
+        service._clock = lambda: mono
+        connection = FakeConnection()
+        first = await service.tool_call(connection, call_params())
+        offer = first["approval"]
+        assert offer["expires_at"] == 1797261444375
+        [row] = approval.pending_requests()
+        assert offer["expires_at"] == row["expires_at"]
+        await approval.decide(offer["request_id"], "approve", "once",
+                              by="dev-1", actor_kind="device_key")
+        if wall_rollback:
+            wall -= 300.0
+            mono += 2.125
+        else:
+            wall = 1797261444.375
+        with pytest.raises(VadeError) as caught:
+            await service.tool_call(connection, call_params(
+                call_id=first["call_id"], approval_id=offer["request_id"],
+            ))
+        assert caught.value.code == "PERMISSION_DENIED"
+        assert router.calls == []
 
     asyncio.run(scenario())
 

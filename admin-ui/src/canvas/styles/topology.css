@@ -842,25 +842,8 @@
   font-size: 11px;
 }
 
-.topo-panel-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 .topo-panel-notice {
   margin: 0;
-  font-size: 11.5px;
-}
-
-.topo-impact-tools {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 180px;
-  overflow: auto;
-  margin: 8px 0 0;
-  padding-left: 18px;
   font-size: 11.5px;
 }
 
@@ -915,3 +898,63 @@
     margin-left: 0;
   }
 }
+
+.invite-dialog {
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
+  margin: auto;
+  border-radius: var(--radius);
+  color: inherit;
+  background: transparent;
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.invite-dialog::backdrop { background: rgb(4 7 12 / 72%); backdrop-filter: blur(3px); }
+.invite-dialog .modal { width: 100%; }
+.invite-dialog p { margin: 0; font-size: 14px; line-height: 1.55; }
+.invite-dialog code { white-space: normal; overflow-wrap: anywhere; }
+.invite-fields, .invite-field, .invite-qr, .invite-launch { display: grid; gap: 10px; min-width: 0; }
+.invite-field { font-size: 13px; gap: 4px; }
+.invite-fields summary { cursor: pointer; }
+.invite-fields details[open] > * + * { margin-top: 8px; }
+.invite-code { font-size: clamp(24px, 7vw, 40px); font-weight: 650; text-align: center; }
+.invite-qr .qr { display: block; width: min(184px, 80%); margin: 0 auto; height: auto; }
+.invite-launch code { padding: 8px; background: rgb(4 7 12 / 35%); font-size: 12px; user-select: all; }
+
+.topo-limit {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.topo-limit { justify-content: space-between; }
+.topo-registry { min-width: 0; }
+.topo-registry-rows {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  max-height: clamp(340px, calc(100dvh - 390px), 720px);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.topo-registry-rows button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  padding: 12px;
+  gap: 10px;
+  width: 100%;
+  align-items: center;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.topo-registry-rows button:hover, .topo-registry-rows button[aria-expanded="true"] { background: #202e40; }
+.topo-registry-rows li + li { border-top: 1px solid var(--border); }
+.topo-registry-rows b, .topo-registry-rows code { display: block; overflow-wrap: anywhere; white-space: normal; }
+.topo-registry-rows code { margin-top: 4px; }

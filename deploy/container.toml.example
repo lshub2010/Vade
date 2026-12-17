@@ -1,0 +1,14 @@
+# Docker bridge mode. Host publish is restricted to 127.0.0.1 by Compose.
+# Even a host-loopback publish is a non-loopback bind *inside* this container.
+[core]
+listen = "0.0.0.0:8443"
+admin_host = "127.0.0.1:8444"
+data_dir = "/var/lib/vade/data"
+
+[tls]
+cert = "/etc/vade/tls/server.crt"
+key = "/etc/vade/tls/server.key"
+
+# No external model traffic until explicitly configured.
+[llm]
+provider = "mock"

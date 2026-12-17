@@ -243,6 +243,29 @@ def test_host_header_must_match(ctx, app):
 
 
 # ---------------------------------------------------------------------- nodes
+def test_node_view_uses_wall_epoch_not_process_uptime():
+    from vade.admin.views import to_public_view
+
+    monotonic, wall = 142.0, 1_800_000_000.125
+    registry = Registry(clock=lambda: monotonic, wall_clock=lambda: wall)
+    manifest = _manifest()
+    pair = (manifest.module_id, manifest.instance_id)
+    registry.register(manifest, fingerprint="a" * 16, connection_id="current")
+    assert to_public_view(registry.get(*pair))["last_seen"] == wall
+    # If NTP moves the clock back, elapsed time still increases. Frames from
+    # a replaced connection cannot advance either timestamp.
+    monotonic += 4.5
+    wall -= 30.0
+    registry.touch(*pair, connection_id="prior")
+    assert to_public_view(registry.get(*pair))["last_seen"] == wall + 30.0
+    registry.touch(*pair, connection_id="current")
+    record = registry.get(*pair)
+    assert record.last_frame_at == monotonic
+    assert to_public_view(record)["last_seen"] == wall
+    registry.mark_disconnected(*pair, connection_id="current")
+    assert to_public_view(registry.get(*pair))["last_seen"] == wall
+
+
 def test_node_list_is_whitelisted_and_endpoint_is_sanitised(ctx, app):
     async def scenario():
         registry = _registry(ctx)

@@ -57,6 +57,8 @@ class ToolCallResult:
     retriable: bool = False
     duration_ms: int = 0
     instance_id: str | None = None
+    # Local-only provenance, deliberately absent from every wire projection.
+    observed_connection: str | None = field(default=None, repr=False, compare=False)
 
     def to_tool_result(self) -> dict[str, Any]:
         if self.ok:
@@ -278,7 +280,11 @@ class Router:
             self.breaker.record_success(target.module_id, target.instance_id)
             return ToolCallResult(True, tool_id, result=reply.get("result"),
                                   duration_ms=int(reply.get("duration_ms", duration_ms)),
-                                  instance_id=target.instance_id)
+                                  instance_id=target.instance_id,
+                                  observed_connection=(target.connection_id
+                                      if reply["ok"] is True and "result" in reply
+                                      and reply.get("truncated", False) is False and "error" not in reply
+                                      else None))
         error = reply.get("error") or {}
         code = str(error.get("code", "INTERNAL"))
         if code not in ERROR_CODES:

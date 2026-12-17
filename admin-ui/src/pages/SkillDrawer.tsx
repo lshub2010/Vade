@@ -377,7 +377,7 @@ export function SkillDrawer({ name, readOnly, onClose, onChanged }: SkillDrawerP
             <>
               {readOnly ? (
                 <div className="notice notice-readonly" role="status">
-                  浏览器会话是只读的：这里只能查看 diff 与正文。通过 / 驳回 / 回滚要在 Vade App 里做。
+                  本页仅可查看差异与正文。通过、驳回和回滚请在原生界面操作。
                 </div>
               ) : null}
 

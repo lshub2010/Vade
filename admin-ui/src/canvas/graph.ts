@@ -8,11 +8,11 @@
  */
 
 import type { Edge, Node } from '@xyflow/react';
-import { MarkerType } from '@xyflow/react';
+import { MarkerType, Position } from '@xyflow/react';
 import type { NodeView } from '../app/types';
 import { displayEndpoint, nodeTitle, truncateMiddle } from './format';
 import type { NodeShape, Side, Size } from './shape';
-import { SHAPE_SIZE, oppositeSide, sideFor } from './shape';
+import { SHAPE_SIZE, SIDES, oppositeSide, sideFor } from './shape';
 
 export const CORE_NODE_ID = '__core__';
 
@@ -44,6 +44,8 @@ export type TopoNodeData = {
   /** 同 module_id 的实例数；> 1 时节点上标 `×N`。 */
   instanceCount: number;
   size: Size;
+  /** One registered peer has a single incoming spoke, never four. */
+  targetSide?: Side;
   /** core 卡片专用：注册表里的模块数 / 在线数。 */
   totals?: { nodes: number; online: number };
 };
@@ -159,6 +161,20 @@ function compareNodes(a: NodeView, b: NodeView): number {
   return a.id < b.id ? -1 : 1;
 }
 
+// React Flow otherwise waits for a resize observer before locating every
+// handle. These fixed six-pixel attachment bounds match .topo-handle.
+function initialGeometry(size: Size, type: 'source' | 'target', sides: readonly Side[]) {
+  const { width, height } = size;
+  return {
+    initialWidth: width, initialHeight: height,
+    handles: sides.map(side => ({
+      type, id: side, position: side as Position, width: 6, height: 6,
+      x: (side === 'left' ? 0 : side === 'right' ? width : width / 2) - 3,
+      y: (side === 'top' ? 0 : side === 'bottom' ? height : height / 2) - 3,
+    })),
+  };
+}
+
 function moduleNode(item: NodeView, placement: Placement, instanceCount: number): TopoFlowNode {
   const shape = shapeFor(item);
   const size = SHAPE_SIZE[shape];
@@ -196,6 +212,7 @@ function coreNode(totals: { nodes: number; online: number }): TopoFlowNode {
   const size = SHAPE_SIZE.core;
   return {
     id: CORE_NODE_ID,
+    ...initialGeometry(size, 'source', SIDES),
     type: NODE_TYPE.core,
     position: { x: -size.width / 2, y: -size.height / 2 },
     draggable: false,
@@ -295,6 +312,10 @@ export function buildGraph(items: NodeView[], options: BuildGraphOptions = {}): 
       dx: nodeCenter.x - coreCenter.x,
       dy: nodeCenter.y - coreCenter.y,
     });
+    // Only one target side can ever be connected in a star. Recompute
+    // both initial and rendered bounds on every layout update/drag commit.
+    Object.assign(node, initialGeometry(node.data.size, 'target', [target]));
+    node.data.targetSide = target;
     const isPending = node.data.kind === 'pending';
     // SSE 的 edge.state 只覆盖边：节点描边仍由 NodeView.state 决定（T4）。
     const overlay = options.edgeStates?.[node.id];

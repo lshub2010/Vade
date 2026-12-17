@@ -96,10 +96,35 @@ def _teardown(app: App) -> None:
 
 
 @pytest.fixture()
-def live_core(tmp_path):
+def live_core(tmp_path, request, monkeypatch):
     import uvicorn
 
-    config = load_config(cli={"core.data_dir": str(tmp_path), "core.listen": "127.0.0.1:0"})
+    # Each loopback Core owns its live sockets; do not inherit synthetic
+    # connections installed by a preceding in-process integration fixture.
+    monkeypatch.setattr("vade.transport.CONNECTIONS", {})
+    mode = getattr(request, "param", None)
+    options = {"core.data_dir": str(tmp_path), "core.listen": "127.0.0.1:0"}
+    if mode in ("evidence", "without-selector", "governed"):
+        # Synthetic reading is deliberately registered for the opt-in tests.
+        # The ordinary "wss" case keeps an empty table and requires approval.
+        options["policy.tool_risk"] = {"com.example.local": {"reading": "low"}}
+    if mode in ("evidence", "without-selector"):
+        identity = load_or_create(tmp_path / "subscriber")
+        options.update({"evolve.enabled": True, "evolve.allow_transcript": True,
+                        "evolve.allowlist": ["com.example.evolve:" + identity.fp8]})
+        monkeypatch.delenv("VADE_TRANSCRIPT_RESULT_PEER", raising=False)
+        if mode == "evidence":
+            monkeypatch.setenv("VADE_TRANSCRIPT_RESULT_PEER",
+                               "com.example.evolve#evo-1@" + identity.fingerprint)
+    if mode == "limits":
+        identity = load_or_create(tmp_path / "subscriber")
+        options.update({"evolve.enabled": True, "evolve.allow_transcript": True,
+                        "evolve.allowlist": ["com.example.memory:" + identity.fp8]})
+        selector = "com.example.memory#main@" + identity.fingerprint
+        monkeypatch.setenv("VADE_MEMORY_RECALL_PEER", selector)
+        monkeypatch.setenv("VADE_MEMORY_POLICY_PEER", selector)
+        monkeypatch.setenv("VADE_MEMORY_BUDGET_POLICY", "1")
+    config = load_config(cli=options)
     app = App(config)
     asyncio.run(app.startup())
     installed = install_components(app, strict=False)
@@ -107,6 +132,7 @@ def live_core(tmp_path):
 
     core_app = CoreApp(
         config=config,
+        connections=app.transport["connections"],
         identity=app.identity,
         registry=app.registry,
         pairing=app.pairing,
@@ -115,6 +141,12 @@ def live_core(tmp_path):
         on_rpc=make_rpc_handler(app),
         audit=app.audit,
     )
+    tls = {}
+    if mode in ("wss", "evidence", "without-selector", "limits", "governed"):
+        from vade.identity.tls import ensure_certificates
+
+        cert, key = ensure_certificates(None, None, tmp_path)
+        tls = {"ssl_certfile": cert, "ssl_keyfile": key}
     server = uvicorn.Server(
         uvicorn.Config(
             core_app,
@@ -123,9 +155,14 @@ def live_core(tmp_path):
             log_level="error",
             lifespan="off",
             proxy_headers=False,
+            **tls,
         )
     )
-    thread = threading.Thread(target=server.run, daemon=True)
+    async def data_loop():
+        app._test_data_loop = asyncio.get_running_loop()
+        await server.serve()
+
+    thread = threading.Thread(target=lambda: asyncio.run(data_loop()), daemon=True)
     thread.start()
     deadline = time.time() + 10
     while not server.started:
@@ -135,7 +172,8 @@ def live_core(tmp_path):
     port = server.servers[0].sockets[0].getsockname()[1]
     app._test_core_app = core_app  # type: ignore[attr-defined]
     try:
-        yield app, f"http://127.0.0.1:{port}", f"ws://127.0.0.1:{port}/ws", tmp_path
+        suffix = "s" if tls else ""
+        yield app, f"http{suffix}://127.0.0.1:{port}", f"ws{suffix}://127.0.0.1:{port}/ws", tmp_path
     finally:
         server.should_exit = True
         thread.join(timeout=10)
@@ -214,7 +252,7 @@ def test_ui_modules_over_a_real_browser_socket(live_core):
     assert "ui/modules" in app.session_handlers
 
 
-def test_noise_heartbeat_and_peer_close_are_visible_in_registry_and_audit(live_core):
+def test_noise_heartbeat_and_peer_close_are_visible_in_registry_and_audit(live_core, monkeypatch):
     app, _, ws_url, tmp_path = live_core
     fake = _load_fake_module()
     identity_path = tmp_path / "module.key"
@@ -223,9 +261,13 @@ def test_noise_heartbeat_and_peer_close_are_visible_in_registry_and_audit(live_c
     with fake.FakeModule(ws_url, _hex_pub(app.identity), identity_path=identity_path) as client:
         assert client.register(MANIFEST)["result"]["accepted"]
         before = app.registry.get(MODULE_ID, INSTANCE_ID)
+        # Windows monotonic can return the same tick for two adjacent
+        # frames. Advance only the registry clock, not the socket/test clock.
+        next_tick = before.last_frame_at + 0.25
+        monkeypatch.setattr(app.registry, "_clock", lambda: next_tick)
         reply = client.call("module/heartbeat", {"load": 0.0, "inflight": 0})
         assert reply["result"]["ok"] and reply["result"]["server_time"].endswith("Z")
-        assert app.registry.get(MODULE_ID, INSTANCE_ID).last_frame_at > before.last_frame_at
+        assert app.registry.get(MODULE_ID, INSTANCE_ID).last_frame_at == next_tick
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and app.registry.get(MODULE_ID, INSTANCE_ID).connection_id:
         time.sleep(0.01)
@@ -284,3 +326,218 @@ def test_paired_quote_opt_in_and_legacy_readback_across_real_sockets(live_core):
         old_reply = [r for r in legacy_rows if r["role"] == "user"][-1]
         assert current_reply["parts"] == parts and current_reply["id"] == old_reply["id"]
         assert old_reply["content"] == "> 原文🙂\n回复" and "parts" not in old_reply
+
+
+@pytest.mark.parametrize("live_core", ["wss"], indirect=True)
+@pytest.mark.asyncio
+async def test_sdk_wss_uses_independent_certificate_and_noise_pins(live_core, monkeypatch):
+    """Trusted private root, real TLS, IK, registration and node-only status."""
+    import hashlib
+    import ssl
+    from vade.admin.views import to_public_view
+
+    monkeypatch.syspath_prepend(str(ROOT / "sdk" / "python"))
+    from vade_sdk import ModuleApp
+    from vade_sdk.transport import Client, TransportError, load_or_create_key
+
+    app, _, url, base = live_core
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    cert = base / "tls" / "server.crt"
+    der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
+    certificate = hashlib.sha256(der).hexdigest()
+    core_key = _hex_pub(app.identity)
+    noise = hashlib.sha256(core_key).hexdigest()
+    assert certificate[:16] != noise[:16]
+    monkeypatch.setenv("CORE_TLS_CA_FILE", str(cert))
+    monkeypatch.setenv("CORE_FINGERPRINT", certificate[:16])
+    monkeypatch.setenv("CORE_TLS_FINGERPRINT", certificate)
+    monkeypatch.setenv("CORE_NOISE_FINGERPRINT", noise)
+    seed, pub = load_or_create_key(base / "sdk" / "module.key")
+    app.whitelist.add(MODULE_ID, INSTANCE_ID, _fp(pub), public_key=pub)
+    module = ModuleApp(MODULE_ID, "1.0.0", instance_id=INSTANCE_ID)
+    client = await Client.connect(module, url, seed, core_key)
+    try:
+        registered = await client.request("module/register", MANIFEST, timeout=5)
+        assert registered["accepted"]
+        for status, expected in (("offline", "offline"), ("ok", "online")):
+            beat = await client.request("module/heartbeat", {
+                "load": 0, "inflight": 0, "service_health": status,
+            }, timeout=5)
+            assert beat["ok"]
+            node = app.registry.get(MODULE_ID, INSTANCE_ID)
+            assert to_public_view(node)["state"] == expected
+            assert node.connection_id and node.health.value == "online"
+    finally:
+        await client.close()
+
+    monkeypatch.delenv("CORE_FINGERPRINT")
+    monkeypatch.setenv("CORE_TLS_FINGERPRINT", noise)
+    with pytest.raises(TransportError, match="TLS certificate"):
+        await Client.connect(module, url, seed, core_key)
+    monkeypatch.setenv("CORE_TLS_FINGERPRINT", certificate)
+    monkeypatch.setenv("CORE_NOISE_FINGERPRINT", certificate)
+    with pytest.raises(TransportError, match="Noise static key"):
+        await Client.connect(module, url, seed, core_key)
+
+
+def test_ac10_two_independently_paired_devices_get_the_user_row_before_completion(live_core):
+    """Normal pairing, UI RPC and live event. No model, polling or second attach."""
+    from websockets.sync.client import connect
+    from vade.loop.engine import TurnOutcome
+
+    app, http, ws, _ = live_core
+    finish = threading.Event()
+
+    async def paused(turn, content):
+        await asyncio.to_thread(finish.wait, 5)
+        return TurnOutcome(assistant_text="done", stopped_reason="stop")
+
+    app.session.set_executor(paused)
+
+    def device():
+        pair = httpx.post(http + "/ui/session", headers={"Origin": http},
+                          json={"pair_code": app.pairing.create(Purpose.BROWSER)}, timeout=5)
+        assert pair.status_code == 200
+        headers = {"Cookie": "__Host-ac_ui=" + pair.cookies["__Host-ac_ui"]}
+        return connect(ws, origin=http, additional_headers=headers), pair.cookies["__Host-ac_csrf"]
+
+    def send(sock, n, method, **params):
+        sock.send(json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params},
+                             ensure_ascii=False, separators=(",", ":")))
+
+    author, csrf = device()
+    with author:
+        other, _ = device()
+        with other:
+            send(author, 1, "ui/attach", session_id=None, csrf=csrf)
+            created = _recv_reply(author, 1)["result"]
+            assert "queued_user_v1" not in created
+            sid = created["session_id"]
+            send(other, 2, "ui/attach", session_id=sid, queued_user_v1=True)
+            assert _recv_reply(other, 2)["result"]["queued_user_v1"] is True
+            try:
+                started = time.monotonic()
+                send(author, 3, "ui/submit", session_id=sid, csrf=csrf, client_msg_id="local",
+                     content=[{"type": "text", "text": "看见这条消息了吗？ 🌊"}])
+                while True:
+                    frame = json.loads(other.recv(timeout=max(0.01, 0.5 - (time.monotonic() - started))))
+                    elapsed = time.monotonic() - started
+                    assert elapsed < 0.5, f"AC-10: {elapsed:.3f}s"
+                    event = frame["params"]
+                    assert event["type"] != "turn.completed"
+                    if event["type"] == "turn.queued":
+                        break
+                row = event["payload"]["user_message"]
+                assert row["session_id"] == sid == event["session_id"]
+                assert row["id"] == event["payload"]["user_message_id"]
+                assert row["role"] == "user" and row["content"] == "看见这条消息了吗？ 🌊"
+                assert row["turn_id"] == _recv_reply(author, 3)["result"]["turn_id"]
+                fixture = json.loads((ROOT / "docs/rfc/fixtures/RFC-0022-turn.queued.json")
+                                     .read_text(encoding="utf-8"))
+                # Match every field, normalizing only runtime identities,
+                # message timestamp and the session's monotonic cursor.
+                for old, new in ((sid, "1" * 32), (row["turn_id"], "2" * 32), (row["id"], "3" * 32)):
+                    frame = json.loads(json.dumps(frame).replace(old, new))
+                frame["params"]["seq"] = 3
+                frame["params"]["payload"]["user_message"].update(seq=3, created_at=1797200000000)
+                assert frame == fixture
+                print(f"AC-10 paired loopback: {elapsed * 1000:.1f} ms")
+            finally:
+                finish.set()
+
+
+@pytest.mark.parametrize("live_core", ["wss"], indirect=True)
+@pytest.mark.asyncio
+async def test_first_module_pairing_then_new_ik_registration_and_restart(live_core, monkeypatch):
+    """Real admin challenge, trusted first WSS + C-01 XXpsk3, then fresh IK."""
+    import os
+
+    from ..admin.conftest import PASSWORD, bearer, client_for, login_with_device, new_device
+    from vade.admin.app import create_admin_app
+    from vade.identity.whitelist import Whitelist
+
+    monkeypatch.syspath_prepend(str(ROOT / "sdk" / "python"))
+    from vade_sdk import ModuleApp, ToolSpec
+    from vade_sdk.transport import TransportError, load_or_create_key, serve
+
+    app, _, url, base = live_core
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    data = base / "client-data"
+    key = data / "module.key"
+    monkeypatch.setenv("VADE_DATA_DIR", str(data))
+    monkeypatch.setenv("MODULE_KEY_PATH", str(key))
+    monkeypatch.setenv("CORE_TLS_CA_FILE", str(base / "tls" / "server.crt"))
+    for name in ("CORE_PUBLIC_KEY", "CORE_NOISE_FINGERPRINT", "CORE_TLS_FINGERPRINT", "CORE_FINGERPRINT"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert not app.whitelist.entries()
+    ctx = app.admin
+    ctx.setup.initialize(password=PASSWORD, loopback=True, ip="127.0.0.1")
+    dev, signing_key = new_device(ctx)
+    async with client_for(create_admin_app(ctx)) as admin:
+        token = (await login_with_device(admin, ctx, dev, signing_key)).json()["access_token"]
+        invited = await admin.post("/admin/api/invites",
+                                   json={"purpose": "module", "module_id": MODULE_ID, "ttl": 600},
+                                   headers=bearer(token))
+        assert invited.status_code == 200
+        invitation = invited.json()
+    code = invitation["pair_code"]
+    assert 0 < invitation["expires_at"] - time.time() <= 180
+    assert code not in repr(ctx._invites)
+
+    def ping():
+        return {"ready": True}
+
+    def fresh():
+        return ModuleApp(MODULE_ID, "1.0.0", instance_id=INSTANCE_ID).add_tool(
+            ToolSpec("ping", ping, "Return a synthetic local status")
+        )
+
+    async def connect_once(pair_code):
+        module = fresh()
+        task = asyncio.create_task(serve(module, url, pair_code=pair_code))
+        try:
+            for _ in range(500):
+                if task.done() or module._transport is not None:
+                    break
+                await asyncio.sleep(.01)
+            assert not task.done() and module._transport is not None
+            node = app.registry.get(MODULE_ID, INSTANCE_ID)
+            assert node.auth_mode == "module_key" and node.connection_id and node.tool_count == 1
+            assert len(app._test_core_app._connections) == 1
+            sock = app._test_core_app._connections[node.connection_id]
+            assert sock.crypto.mode == "ik" and sock.module_only
+            beat = await module._transport.request("module/heartbeat", {"load": 0, "inflight": 0}, timeout=3)
+            assert beat["ok"]
+            with pytest.raises(TransportError) as denied:
+                await module._transport.request("ui/attach", {}, timeout=3)
+            assert denied.value.code == "PERMISSION_DENIED"
+            return node.connection_id
+        finally:
+            if module._stopped:
+                module._stopped.set()
+            if not task.done():
+                await asyncio.wait_for(task, timeout=5)
+
+    first = await connect_once(code)
+    pin = data / "core_pin.json"
+    assert json.loads(pin.read_bytes())["core_public_key"] == app.identity.public_key_hex
+    if os.name != "nt":
+        assert pin.stat().st_mode & 0o777 == 0o600
+    _, public = load_or_create_key(key)
+    stored = Whitelist(base / "identity" / "whitelist.json")
+    assert stored.module_only(_fp(public)) and stored.public_key_for(_fp(public)) == public
+    assert stored.devices_for_fingerprint(_fp(public)) == {f"{MODULE_ID}#{INSTANCE_ID}"}
+    assert await connect_once(None) != first
+    assert await asyncio.wait_for(serve(fresh(), url, pair_code=code), 5) == 2
+    assert len(app.whitelist.entries()) == 1
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        notes = app.audit_reader.query(kind="module.pair")["items"]
+        if len(notes) == 2:
+            break
+        await asyncio.sleep(.02)
+    assert {row["status"] for row in notes} == {"ok", "denied"}
+    assert code not in json.dumps(notes, ensure_ascii=False)

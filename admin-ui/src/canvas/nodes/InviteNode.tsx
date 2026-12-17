@@ -4,7 +4,7 @@
  * 编码：虚线框 + 低透明度 + 中心「+」。它不是一个已经连上的模块，
  * 所以既没有锁标也没有地址 —— 这两样一旦画上去就等于在骗人。
  *
- * 配对码弹窗（T6）与 `POST /invites` 属于下一批；这里只画位置。
+ * 配对码只活在 ModuleInvite 弹窗中；这里只画公开的位置与状态。
  */
 
 import type { ReactElement } from 'react';
@@ -22,6 +22,7 @@ export function InviteNode({ data, selected }: NodeProps<TopoFlowNode>): ReactEl
       state={data.state}
       size={data.size}
       handleType="target"
+      targetSide={data.targetSide}
       ariaLabel={`邀请位 ${data.title}，待接入`}
       selected={selected}
     >

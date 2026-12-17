@@ -616,13 +616,17 @@ def test_attach_auto_create_fans_out_added_to_other_devices(tmp_path):
 
 def test_events_schema_declares_both_metadata_events():
     data = json.loads(SCHEMA_EVENTS.read_text(encoding="utf-8"))
-    assert data["version"] == "2.0.0"  # §6: no enum bump, top-level untouched
+    assert data["version"] == "2.4.0"  # optional fields, no further enum bump
     updated = data["events"]["session.updated"]
     changed = data["events"]["session.list_changed"]
     assert updated["required"] == ["session_id", "by"]
     assert changed["required"] == ["session_id", "change", "by"]
     for spec in (updated, changed):
-        assert "state" not in spec["payload"]  # metadata edge, not a turn state
+        assert "state" not in spec["required"]  # metadata edge, not a turn state
+        if spec is updated:
+            assert spec["payload"]["state"] == "open|closed"
+        else:
+            assert "state" not in spec["payload"]
         assert (spec.get("x-vade") or {}).get("push") is None  # not a C-14 topic
     assert updated["payload"]["pinned_at"] == "int|null (unix ms)"
     assert changed["payload"]["change"] == "added|removed"
@@ -636,10 +640,10 @@ def test_rpc_schema_and_handlers_agree_on_the_ten_methods():
     # RFC-0012 (subagent/list|get) owned 1.4.0; RFC-0014 (session/search)
     # owned 1.5.0; RFC-0015 (ui/modules) owned 1.6.0; RFC-0016 (ui/blob.token)
     # owned 1.7.0; 0.0.3 (model/discover) owned 1.8.0; RFC-0018 (module/config)
-    # owns 1.9.0; f15 deliberately does not bump it (no field removed, no method
+    # owned 1.9.0; f15 deliberately does not bump it (no field removed, no method
     # added). The TEN_METHODS assertions below are the real subject of this test
     # and did not move.
-    assert rpc_data["version"] == "1.9.0"
+    assert rpc_data["version"] == "1.16.0"  # C-05 head; existing append versions pinned separately
     ui = rpc_data["directions"]["ui_to_core"]
     registered = set(SessionRPC(None).handlers())
     for name in TEN_METHODS:

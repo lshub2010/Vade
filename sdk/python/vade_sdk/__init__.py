@@ -20,5 +20,5 @@ from .spec import ToolSpec
 
 __all__ = ["ModuleApp", "ToolSpec", "ToolError", "run", "current_call_context"]
 
-#: SDK version. Modules pin `vade-sdk==0.1.*`; a breaking change needs 0.2.
+#: Source placeholder. Stamped with the matching release by tools/stamp_sdk_version.py.
 __version__ = "0.1.0"

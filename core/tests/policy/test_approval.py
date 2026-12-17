@@ -345,3 +345,53 @@ def test_a_cancelled_waiter_is_handed_off_unresolved_and_closed_denied(tmp_path)
         writer.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["disable", "capabilities", "risk", "revoke", "new_manifest"])
+def test_session_approval_does_not_survive_a_change_to_this_module(change):
+    """Normal policy install; changing a different module or a heartbeat is harmless."""
+    from types import SimpleNamespace
+
+    from tests.registry.test_table import manifest
+    from vade.policy import install
+    from vade.registry.table import Registry
+
+    async def scenario():
+        app = SimpleNamespace(config={})
+        install(app)  # registry may be installed later
+        registry = app.registry = Registry()
+        registry.register(manifest(), fingerprint="a" * 16, connection_id="c1")
+        manager = app.approvals
+        pending, _ = await manager.open_request(_request())
+        await manager.decide(pending.request_id, "allow", actor_kind="device_key", scope="session")
+        registry.touch("com.example.fs", "fs-01")
+        registry.register(manifest(module="com.example.b", tool="other"), fingerprint="b" * 16,
+                          connection_id="c2")
+        registry.set_enabled("com.example.b", "fs-01", False)
+        assert (await manager.request(_request())).cached and manager.grants()
+        waiting, _ = await manager.open_request(_request(args={"path": "new"}))
+
+        if change == "disable":
+            registry.set_enabled("com.example.fs", "fs-01", False)
+            registry.set_enabled("com.example.fs", "fs-01", True)
+        elif change == "capabilities":
+            registry.update_capabilities(manifest(), fingerprint="a" * 16)
+        elif change == "risk":
+            registry.set_risk_override("com.example.fs", "read_file", "high")
+        elif change == "new_manifest":
+            registry.mark_disconnected("com.example.fs", "fs-01")
+            registry.register(manifest(risk="medium"), fingerprint="a" * 16, connection_id="c3")
+        else:
+            registry.revoke_fingerprint("a" * 16)
+            with pytest.raises(VadeError, match="revoked"):
+                registry.set_enabled("com.example.fs", "fs-01", True)
+        assert not manager.grants()
+        with pytest.raises(VadeError, match="module policy changed"):
+            await manager.decide(waiting.request_id, "allow", actor_kind="device_key", scope="session")
+        assert waiting.future.result()[0] is False and manager.pending_count == 0
+        assert manager.decision_of(waiting.request_id) == "denied"
+        new, _ = await manager.open_request(_request())
+        assert new and new.request_id != pending.request_id
+        await manager.on_session_end("s1")
+
+    asyncio.run(scenario())

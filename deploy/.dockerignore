@@ -1,0 +1,7 @@
+# This directory is the build context, never the checkout or runtime directory.
+**
+!Dockerfile
+!container_health.py
+!container_verify.py
+!dist/container/vade-core.tar.gz
+!dist/container/wheels/*.whl

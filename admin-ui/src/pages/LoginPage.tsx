@@ -4,14 +4,12 @@ import { describeError } from '../app/api';
 import { useAuth } from '../app/auth';
 import { formatFingerprint } from '../app/format';
 import { Link } from '../app/Shell';
-import { nativeBridge } from '../app/nativeBridge';
 
 export function LoginPage(): ReactElement {
-  const { mode, fp8, deviceLabel, readOnly, loginWithPassword, loginWithDevice } = useAuth();
+  const { mode, fp8, deviceLabel, readOnly, loginWithPassword } = useAuth();
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const bridgeReady = nativeBridge() !== null;
 
   const submitPassword = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
@@ -24,23 +22,6 @@ export function LoginPage(): ReactElement {
       // 不区分「密码错 / 设备未登记 / 签名错」；只有网络与限流错误如实另说。
       setError(describeError(cause));
       setPassword('');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const submitDevice = async (): Promise<void> => {
-    if (busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      await loginWithDevice();
-    } catch (cause) {
-      const message =
-        cause instanceof Error && cause.message === 'NATIVE_BRIDGE_UNAVAILABLE'
-          ? '原生桥尚未就绪，请从 App 的登录入口进入'
-          : describeError(cause);
-      setError(message);
     } finally {
       setBusy(false);
     }
@@ -60,19 +41,25 @@ export function LoginPage(): ReactElement {
         <p className="auth-lede">
           {readOnly
             ? '这是系统浏览器的只读会话：可以查看节点与审计，不能修改任何配置。'
-            : '已绑定设备在此确认身份后可以管理模块与配置。'}
+            : '请回到 App 原生界面验证身份，然后重新打开管理页。'}
         </p>
 
-        <div className="fingerprint" aria-label="core 身份指纹">
-          <div className="fingerprint-label">core 身份指纹</div>
-          <div className="fingerprint-value">
-            <code>{formatFingerprint(fp8)}</code>
+        {readOnly ? (
+          <div className="fingerprint" aria-label="管理面身份指纹（Admin fp8）">
+            <div className="fingerprint-label">管理面身份指纹（Admin fp8）</div>
+            <div className="fingerprint-value">
+              <code>{formatFingerprint(fp8)}</code>
+            </div>
+            <p className="fingerprint-hint">
+              {fp8
+                ? '请与可信启动终端的 Admin fp8 逐组核对。一致后再输入密码。'
+                : '指纹缺失，请勿输入密码。请在 Core 所在机器用受信任的 HTTPS 回环地址直接打开管理页。'}
+              也可在服务端指定该实例的已有数据目录，用
+              <code>python -m vade admin print-fingerprint --data-dir …</code> 核对。
+              管理面没有端到端加密，密码只靠 TLS 保护。
+            </p>
           </div>
-          <p className="fingerprint-hint">
-            与二维码 / <code>core --print-fingerprint</code> 一致才输入密码。管理面没有端到端加密，密码只靠
-            TLS 保护。
-          </p>
-        </div>
+        ) : null}
 
         {readOnly ? (
           <div className="notice notice-readonly" role="status">
@@ -116,27 +103,8 @@ export function LoginPage(): ReactElement {
               </p>
             ) : null}
 
-            <button
-              type="button"
-              className="Button Button-primary Button-block"
-              onClick={() => void submitDevice()}
-              disabled={busy || !bridgeReady}
-            >
-              {busy ? '等待 App 确认…' : '用本机设备登录'}
-            </button>
-
-            {bridgeReady ? null : (
-              <p className="hint">
-                原生桥尚未提供 <code>login()</code>。请在 App 的登录入口完成一次登录后重新打开本页。
-              </p>
-            )}
-
-            <div className="form-error" role="alert" aria-live="assertive">
-              {error}
-            </div>
-
             <p className="hint">
-              页面只持有内存中的 access token；refresh token 留在 App 钥匙串，刷新由原生代发。
+              本页不能发起登录、确认指纹或续期，也不会改用浏览器登录。
             </p>
           </div>
         )}
@@ -145,7 +113,7 @@ export function LoginPage(): ReactElement {
           <span>
             形态 <code>{mode}</code>
           </span>
-          <Link to="/setup">首次配置</Link>
+          {readOnly ? <Link to="/setup">首次配置</Link> : null}
         </footer>
       </section>
     </div>

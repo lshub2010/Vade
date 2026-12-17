@@ -72,6 +72,7 @@ class CoreTool:
     discovered_fn: Callable[[Mapping[str, Any]], Iterable[str]] | None = None
     requires_fn: Callable[[Mapping[str, Any]], Iterable[str]] | None = None
     meta_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None
+    body_budget: _BodyBudgets | None = None
 
     def discovered(self, result: Mapping[str, Any]) -> tuple[str, ...]:
         if self.discovered_fn is None:
@@ -155,25 +156,39 @@ def search_digest(matches: Sequence[Mapping[str, Any]]) -> str:
 
 # ------------------------------------------------------------------ skill_load
 class _BodyBudgets:
-    """Per-(session, turn) cumulative body budget (§4.2.3 table row 4).
+    """Charge both @mention envelopes and tool bodies to the same turn.
 
-    Keyed by turn so a session's next turn starts fresh; the map is pruned to
-    the last N turns, so it can never grow with history.
+    Live turns are not LRU-evicted while parked at an approval. Direct
+    stand-alone calls (without the engine lifecycle) use a bounded fallback.
     """
 
     def __init__(self, total: int) -> None:
         self.total = max(0, int(total))
-        self._used: "OrderedDict[tuple[str, str], int]" = OrderedDict()
+        self._active: dict[tuple[str, str], tuple[int, int]] = {}
+        self._direct: OrderedDict[tuple[str, str], tuple[int, int]] = OrderedDict()
 
-    def remaining(self, session_id: str, turn_id: str) -> int:
-        return self.total - self._used.get((session_id, turn_id), 0)
+    def start(self, session_id: str, turn_id: str, prompt: str) -> None:
+        self._active[session_id, turn_id] = (len(prompt), len(prompt.encode("utf-8")))
 
-    def spend(self, session_id: str, turn_id: str, chars: int) -> None:
+    def finish(self, session_id: str, turn_id: str) -> None:
+        self._active.pop((session_id, turn_id), None)
+
+    def remaining(self, session_id: str, turn_id: str) -> tuple[int, int]:
+        from ..skill.render import BODY_BUDGET_BYTES
+
         key = (session_id, turn_id)
-        self._used[key] = self._used.get(key, 0) + max(0, int(chars))
-        self._used.move_to_end(key)
-        while len(self._used) > _BUDGET_TURNS_KEPT:
-            self._used.popitem(last=False)
+        chars, size = self._active.get(key, self._direct.get(key, (0, 0)))
+        return self.total - chars, BODY_BUDGET_BYTES - size
+
+    def spend(self, session_id: str, turn_id: str, text: str) -> None:
+        key = (session_id, turn_id)
+        table = self._active if key in self._active else self._direct
+        chars, size = table.get(key, (0, 0))
+        table[key] = chars + len(text), size + len(text.encode("utf-8"))
+        if table is self._direct:
+            self._direct.move_to_end(key)
+            while len(self._direct) > _BUDGET_TURNS_KEPT:
+                self._direct.popitem(last=False)
 
 
 def _error(code: str, message: str) -> dict[str, Any]:
@@ -220,8 +235,8 @@ def build_core_tools(loader_source: Any = None, *, body_budget_chars: int = BODY
         name = str((args or {}).get("name") or "").strip()
         if not name:
             return _error("INVALID_ARGUMENT", "skill_load requires `name` (an exact catalog name)")
-        remaining = budgets.remaining(session_id, turn_id)
-        if remaining <= 0:
+        remaining, remaining_bytes = budgets.remaining(session_id, turn_id)
+        if min(remaining, remaining_bytes) <= 0:
             return _error("BUDGET_EXCEEDED",
                           "the per-turn skill body budget is spent; ask for another skill next turn")
         try:
@@ -229,7 +244,14 @@ def build_core_tools(loader_source: Any = None, *, body_budget_chars: int = BODY
         except Exception as exc:
             code = getattr(exc, "code", None) or "UNAVAILABLE"
             return _error(code, f"skill_load failed for {name!r}: {exc}")
-        budgets.spend(session_id, turn_id, len(body))
+        from ..skill.render import fit_body
+
+        fitted = fit_body(body, remaining, remaining_bytes)
+        if fitted is None:
+            return _error("BUDGET_EXCEEDED", "not enough room for another skill body this turn")
+        truncated = truncated or fitted != body
+        body = fitted
+        budgets.spend(session_id, turn_id, body)
         requires = tuple(loader.requires_for((name,)))
         return _ok({
             "skill": name,
@@ -278,6 +300,7 @@ def build_core_tools(loader_source: Any = None, *, body_budget_chars: int = BODY
                 "required": ["name"],
             },
             handler=skill_load_handler,
+            body_budget=budgets,
             requires_fn=_load_requires,
         ),
         TOOLS_SEARCH_NAME: CoreTool(

@@ -12,6 +12,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactElement } from 'react';
 import { useAuth } from '../app/auth';
+import { ModuleInvite } from './ModuleInvite';
+import { RegistryList } from './RegistryList';
+import { preferList } from './state/topologyLimit';
 import { FlowCanvas } from './FlowCanvas';
 import { stateLabel } from './format';
 import { NodePanel } from './panel/NodePanel';
@@ -58,7 +61,10 @@ export function TopologyPage(): ReactElement {
 
   const layout = useLayout({ onNotice: ({ tone, text }) => notify(tone, text) });
   const topo = useTopology();
-  const canEditLayout = !readOnly && layout.status === 'ready';
+  const [forceCanvas, setForceCanvas] = useState(false);
+  const large = preferList(topo.items.length);
+  const useList = large && !forceCanvas;
+  const canEditLayout = !readOnly && layout.status === 'ready' && !useList;
 
   useEffect(() => {
     if (!toast) return;
@@ -115,6 +121,9 @@ export function TopologyPage(): ReactElement {
                 ? '布局不可用'
                 : '布局加载中…'}
           </span>
+          {!readOnly && topo.governanceV2 && (
+            <ModuleInvite nodes={topo.byId} refreshNode={topo.refreshNode} />
+          )}
           {!readOnly ? (
             <button
               type="button"
@@ -185,7 +194,17 @@ export function TopologyPage(): ReactElement {
 
       {topo.status === 'ready' ? (
         <>
-          {topo.items.length === 0 ? (
+          {large && (
+            <div className="notice topo-limit" role="status">
+              <span>{useList
+                ? '超过 200 个节点，已切换为分页列表。实时状态和节点管理仍可使用。'
+                : '正在显示大型画布。此选择仅在本次打开拓扑时有效。'}</span>
+              <button type="button" className="Button Button-sm" onClick={() => setForceCanvas(!forceCanvas)}>
+                {useList ? '仍要渲染' : '返回列表'}
+              </button>
+            </div>
+          )}
+          {useList ? null : topo.items.length === 0 ? (
             <p className="muted topo-hint">
               还没有模块接入，画布上只有 core。模块启动并完成配对后会出现在这里。
             </p>
@@ -197,19 +216,26 @@ export function TopologyPage(): ReactElement {
             </p>
           )}
           <div className={selected ? 'topo-body topo-body-panel' : 'topo-body'}>
-            <FlowCanvas
-              items={topo.items}
-              positions={layout.status === 'ready' ? layout.positions : undefined}
-              edgeStates={topo.edgeStates}
-              canEditLayout={canEditLayout}
-              onMoveNode={layout.savePosition}
-              onOpenNode={setSelectedId}
-            />
+            {useList ? (
+              <RegistryList items={topo.items} selectedId={selectedId}
+                enabledById={topo.enabledById} onOpenNode={setSelectedId} />
+            ) : (
+              <FlowCanvas
+                items={topo.items}
+                positions={layout.status === 'ready' ? layout.positions : undefined}
+                edgeStates={topo.edgeStates}
+                canEditLayout={canEditLayout}
+                onMoveNode={layout.savePosition}
+                onOpenNode={setSelectedId}
+              />
+            )}
             {selected ? (
               <NodePanel
+                key={selected.id}
                 node={selected}
                 readOnly={readOnly}
-                disabled={topo.disabledIds.has(selected.id)}
+                enabled={topo.enabledById.get(selected.id)}
+                governanceV2={topo.governanceV2}
                 onClose={() => setSelectedId(null)}
                 onEnabledChange={topo.markEnabled}
                 onRefreshNode={topo.refreshNode}
@@ -217,7 +243,7 @@ export function TopologyPage(): ReactElement {
               />
             ) : null}
           </div>
-          <Legend />
+          {!useList && <Legend />}
         </>
       ) : null}
 

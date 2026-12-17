@@ -22,7 +22,9 @@ What it proves, in order:
      assistant message, each name resolved from core's frozen snapshot by
      suffix (``echo__echo`` / ``echo__add`` / ``echo__sleep`` / ``echo__boom``)
      — never hard-coded names core did not advertise;
-  4. core runs all four against the real ``com.example.echo`` module over
+  4. the local fixture checks each exact high-risk request under strict
+     C-18 and grants each once (not a test of transport authentication);
+     core runs all four against the real ``com.example.echo`` module over
      Noise, one by one: ``echo`` / ``add`` / ``sleep`` succeed and ``boom``
      returns a structured ``INTERNAL`` failure. A failed tool does not fail the
      turn — core sends all four results back as ``tool`` messages;
@@ -566,15 +568,36 @@ async def main() -> int:
         session = app.session.create_session()
         sink = CollectSink()
         await app.session.attach(session.id, None, sink)
-        await app.session.submit(
+        turn, _position = await app.session.submit(
             session.id,
             [{"type": "text", "text": "Run echo, add, sleep and boom, then summarise."}],
             "t3-msg-1",
         )
+        # C-18: unlisted third-party tools now require approval even when the
+        # manifest declares them low. Exercise the real approval port with a
+        # local fixture, not a policy override or a blanket session grant.
+        async def approve_fixture_calls():
+            for suffix, _call_id, args in CALL_SPECS:
+                while not (pending := app.approval_port.pending(session.id)):
+                    await asyncio.sleep(0.01)
+                (request,) = pending
+                if (request["turn_id"] != turn.id or request["risk"] != "high"
+                        or request["depth"] != 0 or request["tool"] != f"{ECHO_MODULE_ID}/{suffix}"
+                        or request["args"] != args):
+                    raise AssertionError(f"unexpected T3 approval for {request['tool']}")
+                accepted, row = await app.approval_port.decide(
+                    request["request_id"], "approve", "once",
+                    by="t3-fixture", actor_kind="loopback_admin",
+                )
+                check(f"one-shot approval for {suffix}",
+                      accepted and row["scope"] == "once" and row["decision"] == "approve")
+
         try:
-            await app.session.wait_idle(session.id, timeout=45)
+            async with asyncio.timeout(45):
+                await approve_fixture_calls()
+                await app.session.wait_idle(session.id, timeout=45)
         except TimeoutError:
-            check("turn finished", False, "wait_idle timed out")
+            check("turn finished", False, "approval or wait_idle timed out")
 
         events = app.session_store.read_since(session.id, 0)
         terminal = [e for e in events if e.type == "turn.completed"]

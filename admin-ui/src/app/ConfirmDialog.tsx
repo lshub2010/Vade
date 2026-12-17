@@ -22,15 +22,16 @@ export function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps): ReactElement {
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    confirmRef.current?.focus();
+    (danger ? cancelRef : confirmRef).current?.focus();
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') onCancel();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onCancel]);
+  }, [onCancel, danger]);
 
   return (
     <div
@@ -45,7 +46,7 @@ export function ConfirmDialog({
         </h2>
         <div className="modal-body">{children}</div>
         <div className="modal-actions">
-          <button type="button" className="Button Button-ghost" onClick={onCancel} disabled={busy}>
+          <button ref={cancelRef} type="button" className="Button Button-ghost" onClick={onCancel} disabled={busy}>
             取消
           </button>
           <button

@@ -171,6 +171,40 @@ def test_list_rejects_unknown_enum_and_bad_limit(env):
     asyncio.run(scenario())
 
 
+def test_scalar_lineage_and_legacy_staging_are_normalized_on_list_and_get(env):
+    ctx, port, app = env
+    old, mid, new, staged = ["01J0000000000000000000000" + suffix for suffix in "ABCD"]
+    port.rows = [
+        _item(old, supersedes=None, status="superseded"),
+        _item(mid, supersedes=old, status="superseded"),
+        _item(new, supersedes=[mid, mid, None, new, {"text": "not an id"}]),
+        _item(staged, layer="staging", status="staging"),
+    ]
+
+    async def get(mem_id):
+        assert mem_id == mid
+        return port.rows[1], [port.rows[0], port.rows[2]]
+
+    port.admin_get = get
+
+    async def scenario():
+        headers = bearer(await _device_token(app, ctx))
+        async with client_for(app) as client:
+            listing = await client.get("/admin/api/memory", headers=headers)
+            assert listing.status_code == 200
+            items = listing.json()["items"]
+            assert [item["supersedes"] for item in items] == [[], [old], [mid], []]
+            assert items[-1]["layer"] == "global" and items[-1]["status"] == "staging"
+            detail = await client.get("/admin/api/memory/" + mid, headers=headers)
+            assert detail.status_code == 200
+            assert detail.json()["supersedes"] == [old]
+            assert [row["id"] for row in detail.json()["chain"]] == [old, new]
+            assert all(set(row) == {"id", "status", "created_at"} for row in detail.json()["chain"])
+        assert not port.writes
+
+    asyncio.run(scenario())
+
+
 def test_get_returns_the_supersedes_chain_and_a_missing_id_is_404(env):
     ctx, port, app = env
 

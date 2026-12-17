@@ -140,30 +140,47 @@ def test_write_path_never_checkpoints(tmp_path):
     store.close()
 
 
-def test_schedule_checkpoint_returns_without_waiting_for_the_page_copy(tmp_path):
+def test_schedule_checkpoint_returns_without_waiting_for_the_page_copy(tmp_path, monkeypatch):
     """The trigger is a probe: it schedules, it never checkpoints inline."""
     path = tmp_path / "sessions.db"
-    store = SQLiteStore(path, checkpoint_bytes=64 * 1024)
+    store = SQLiteStore(path, checkpoint_bytes=64 * 1024, checkpoint_min_interval_s=0)
     store.create_session(Session(id="s1", created_at=1))
     for i in range(20):  # ~900 KiB of frames: over the 64 KiB threshold
         _append(store, "s1", i)
     assert _wal_bytes(path) > 64 * 1024
 
+    # The real page copy may have *finished* before the main thread resumes.
+    # Hold the worker just before it copies; otherwise the in-flight check
+    # below is a scheduler race, and the cooldown can hide a duplicate worker.
+    entered = threading.Event()
+    release = threading.Event()
+    checkpoint = store.checkpoint_restart
+
+    def gated_checkpoint():
+        entered.set()
+        assert release.wait(5.0)
+        return checkpoint()
+
+    monkeypatch.setattr(store, "checkpoint_restart", gated_checkpoint)
+
     async def scenario() -> None:
-        started = time.perf_counter()
-        assert store.schedule_checkpoint() is True
-        elapsed = time.perf_counter() - started
-        # Scheduling is a stat() + create_task. The copy it hands to a worker
-        # thread is orders of magnitude slower than this bound on any disk.
-        assert elapsed < 0.05, f"schedule_checkpoint blocked for {elapsed * 1000:.1f} ms"
-        assert store._ckpt_inflight is True
-        # Second call while one is in flight: no second task.
-        assert store.schedule_checkpoint() is False
+        try:
+            started = time.perf_counter()
+            assert store.schedule_checkpoint() is True
+            elapsed = time.perf_counter() - started
+            assert elapsed < 0.05, f"schedule_checkpoint blocked for {elapsed * 1000:.1f} ms"
+            assert await asyncio.to_thread(entered.wait, 3.0)
+            assert store._ckpt_inflight is True
+            assert store.schedule_checkpoint() is False
+        finally:
+            release.set()
         await _settle_async(store)
         assert store._ckpt_runs == 1
 
-    asyncio.run(scenario())
-    store.close()
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()
 
 
 # ------------------------------------------------------------------ 2. latency

@@ -11,11 +11,9 @@ lets a module ask for a turn, a session or a skill body.
 
 Two integration facts shape this package:
 
-* **C3 has no per-turn callback.** `SessionLog.emit()` fans out to UI sinks only
-  and `session/` is C3-owned, so `pump()` reads the events C3 already persisted
-  (`read_since`) and advances a watermark. `install()` adds a prompt-hook tick so
-  a live core keeps pumping without an external caller; `app.on_session_end`
-  supplies the closing beat.
+* **A post-commit session hook, not a prompt tick.** A terminal turn wakes
+  only its own session's reader. No second prompt is required, and the
+  network send still runs in the subscriber's bounded worker.
 * **`install_components` is alphabetical, so this package installs before
   `session/`.** The doc's sketch (`app.session_store` at install time) cannot
   hold. The bus therefore resolves its providers lazily, and publishes its RPC
@@ -48,28 +46,6 @@ __all__ = [
 #: Topics the bus serves. Kept here so a typo in a config check fails a test,
 #: not a runtime subscribe.
 HANDLERS: Mapping[str, str] = {"events/subscribe": "on_subscribe"}
-
-
-class _PumpTick:
-    """Prompt-hook adapter: one pump before each turn, no change to the parts.
-
-    A prompt hook is the only per-turn callback C3 exposes to a component. The
-    cost is one `read_since` that usually returns nothing; the benefit is that
-    the channel is live without borrowing a C3 internal.
-    """
-
-    __slots__ = ("bus", "__name__")
-
-    def __init__(self, bus: EventBus) -> None:
-        self.bus = bus
-        self.__name__ = "events_pump_tick"
-
-    def __call__(self, parts: Any) -> Any:
-        try:
-            self.bus.pump()
-        except Exception:  # a push failure must never break a turn
-            pass
-        return parts
 
 
 def wire(app: Any, bus: EventBus | None = None) -> dict[str, Any]:
@@ -120,12 +96,14 @@ def install(app: Any) -> None:
 
     wire(app, bus)
 
-    hooks = getattr(app, "prompt_hooks", None)
-    if hooks is None:
-        hooks = []
-        app.prompt_hooks = hooks
-    if not any(getattr(h, "bus", None) is bus for h in hooks):
-        hooks.append(_PumpTick(bus))
+    for name, callback in (("on_turn_terminal", bus.pump),
+                           ("on_session_delete", bus.forget_session)):
+        hooks = getattr(app, name, None)
+        if hooks is None:
+            hooks = []
+            setattr(app, name, hooks)
+        if callback not in hooks:
+            hooks.append(callback)
 
     on_end = getattr(app, "on_session_end", None)
     if on_end is None:

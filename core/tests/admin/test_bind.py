@@ -22,11 +22,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from vade.admin import bind as bind_service, setup_token
 from vade.admin.app import MAX_BODY_BYTES, create_admin_app
+from vade.admin.auth import run_argon2
 from vade.admin.bind import bind_aad, envelope_key
-from vade.admin import setup_token
+from vade.admin.setup import SetupService
+from vade.audit.reader import AuditReader
 
-from .conftest import ORIGIN, PASSWORD, client_for, make_context
+from .conftest import ORIGIN, PASSWORD, bearer, client_for, login_with_device, make_context, new_device
 
 #: Built by concatenation so this file does not read like a leaked credential.
 NEW_PASSWORD = "fresh" + "-battery-" + "staple-9"
@@ -302,6 +305,124 @@ def test_unsupported_algorithm_is_refused_before_the_ticket_is_consumed(tmp_path
         resp = await post(client, body)
         assert resp.status_code == 200, resp.text
         assert ctx.devices.all()[0].alg == "ed25519"
+
+    run(scenario())
+
+
+# --------------------------------------------------------------- password epoch
+def _assert_stale_bind(ctx, reply, ticket, new_id):
+    assert reply.status_code == 401
+    assert set(reply.json()) == {"code", "message"}
+    assert reply.json()["code"] == "BIND_UNAUTHORIZED"
+    assert "Set-Cookie" not in reply.headers
+    assert not ctx.devices.is_active(new_id)
+    assert ctx.setup.peek_ticket(ticket) is not None
+    assert ctx.sessions.active_count() == 1
+    assert not AuditReader(ctx.audit.path).query(kind="device.bound", limit=10)["items"]
+
+
+async def _enrol_using_new_password(ctx, client, ticket, key, pub, stale_body):
+    denied = await post(client, stale_body)
+    assert denied.status_code == 401 and denied.json()["code"] == "BIND_UNAUTHORIZED"
+    fresh = seal(await hello(client, ticket), ticket, password=NEW_PASSWORD, device_key=key, device_pub=pub)
+    response = await post(client, fresh)
+    assert response.status_code == 200
+    pair = response.json()
+    assert pair["device_id"] == hashlib.sha256(pub).hexdigest()[:16]
+    assert ctx.sessions.resolve(pair["access_token"]).device_id == pair["device_id"]
+    assert ctx.sessions.peek_refresh(pair["refresh_token"])["device_id"] == pair["device_id"]
+    assert ctx.setup.peek_ticket(ticket) is None
+    assert ctx.sessions.active_count() == 2
+    replay = await post(client, fresh)
+    assert replay.status_code == 401
+    assert ctx.sessions.active_count() == 2
+
+
+def test_bind_verification_from_an_old_password_epoch_leaves_ticket_unclaimed(ctx, app, monkeypatch):
+    async def scenario():
+        client = client_for(app)
+        existing, signer = new_device(ctx)
+        initial = await login_with_device(client, ctx, existing, signer)
+        assert initial.status_code == 200
+        existing_token = initial.json()["access_token"]
+        ticket = ctx.setup.create_ticket()["ticket"]
+        key, pub = p256_device()
+        stale_body = seal(await hello(client, ticket), ticket, device_key=key, device_pub=pub)
+        new_id = hashlib.sha256(pub).hexdigest()[:16]
+        assert not ctx.devices.is_active(new_id)
+        reached, release = asyncio.Event(), asyncio.Event()
+        verified = bind_service.verify_password_async
+        consumed = []
+        orig_consume = SetupService.consume_ticket
+
+        async def wait_after_verification(*args):
+            proved = await verified(*args)
+            assert proved
+            reached.set()
+            await release.wait()
+            return True
+
+        def consume(service, value):
+            if service is ctx.setup:
+                consumed.append(value)
+            return orig_consume(service, value)
+
+        monkeypatch.setattr(bind_service, "verify_password_async", wait_after_verification)
+        monkeypatch.setattr(SetupService, "consume_ticket", consume)
+        task = asyncio.create_task(post(client, stale_body))
+        try:
+            await asyncio.wait_for(reached.wait(), 10)
+            changed = await client.post("/admin/api/password", headers=bearer(existing_token),
+                                        json={"old_password": PASSWORD, "new_password": NEW_PASSWORD})
+            assert changed.status_code == 200
+        finally:
+            release.set()
+        _assert_stale_bind(ctx, await task, ticket, new_id)
+        assert not consumed
+        assert ctx.sessions.resolve(existing_token) is None
+        assert ctx.sessions.resolve(changed.json()["access_token"]).device_id == existing.device_id
+        monkeypatch.setattr(bind_service, "verify_password_async", verified)
+        await _enrol_using_new_password(ctx, client, ticket, key, pub, stale_body)
+        assert consumed == [ticket]
+
+    run(scenario())
+
+
+def test_bind_rechecks_epoch_at_commit_even_after_ticket_reservation(ctx, app, monkeypatch):
+    async def scenario():
+        client = client_for(app)
+        existing, signer = new_device(ctx)
+        initial = await login_with_device(client, ctx, existing, signer)
+        assert initial.status_code == 200
+        previous = ctx.setup.password_credential()
+        digest = await run_argon2(ctx.setup.prepare_password_change, PASSWORD, NEW_PASSWORD, previous[0])
+        ticket = ctx.setup.create_ticket()["ticket"]
+        key, pub = p256_device()
+        stale_body = seal(await hello(client, ticket), ticket, device_key=key, device_pub=pub)
+        new_id = hashlib.sha256(pub).hexdigest()[:16]
+        real_lock = bind_service.setup_commit_lock
+        attempts = 0
+
+        def interleave_after_reservation():
+            nonlocal attempts
+            attempts += 1
+            assert not bind_service._BIND_LOCK._is_owned()
+            if attempts == 1:
+                assert ctx.setup.peek_ticket(ticket) is None
+                # Deterministic handoff at the lock boundary, after the
+                # in-memory reservation and before add/mint, no worker sleep.
+                with real_lock():
+                    ctx.setup.commit_password_change(digest, expected=previous)
+                    ctx.sessions.bump_password_version()
+                    ctx.sessions.issue(mode="device", device_id=existing.device_id)
+            return real_lock()
+
+        monkeypatch.setattr(bind_service, "setup_commit_lock", interleave_after_reservation)
+        _assert_stale_bind(ctx, await post(client, stale_body), ticket, new_id)
+        assert ctx.setup.password_version() > previous[1]
+        assert ctx.devices.is_active(existing.device_id)
+        await _enrol_using_new_password(ctx, client, ticket, key, pub, stale_body)
+        assert attempts == 2
 
     run(scenario())
 

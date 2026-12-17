@@ -141,7 +141,7 @@ class FakeConnection:
         self.connection_id = "ui-conn"
         self.read_only = read_only
         self.browser_session = browser_session
-        self.auth_mode = auth_mode or ("browser_session" if browser_session else "device_key")
+        self.auth_mode = auth_mode or ("browser_session" if browser_session else "module_key")
 
     @classmethod
     def browser(cls, *, device_id: str = "ui-0123456789abcdef", read_only: bool = False) -> "FakeConnection":

@@ -22,7 +22,7 @@ from typing import Iterable, Sequence
 
 __all__ = [
     "CatalogEntry", "CatalogInfo", "DESCRIPTION_MAX", "catalog_digest",
-    "catalog_message", "is_catalog_message", "parse_catalog_digest",
+    "catalog_message", "bounded_catalog", "is_catalog_message", "parse_catalog_digest",
 ]
 
 #: Descriptions are clipped to the C-11 maximum before they enter the digest:
@@ -96,12 +96,44 @@ def catalog_message(entries: Sequence[CatalogEntry], digest: str) -> str:
     return "\n".join(lines)
 
 
+def bounded_catalog(entries: Sequence[CatalogEntry], *, priority: Sequence[str] = (),
+                    token_budget: int = 3000) -> CatalogInfo:
+    """Pack whole L0 lines, including the envelope, against a UTF-8 upper bound.
+
+    Use caller priority (matches, then hit counts), then name. The canonical order and digest
+    describe the actual visible entries, not every skill installed on disk.
+    A transient [match] is signage, not a change to a skill's status.
+    """
+    limit = max(128, int(token_budget))  # C-18 minimum
+    sample = CatalogEntry("sample")
+    overhead = len(catalog_message([sample], "0" * 64).encode()) - len(entry_line(sample).encode())
+    rank = {name: i for i, name in enumerate(priority)}
+    kept: list[CatalogEntry] = []
+    used = overhead
+    for entry in sorted(entries, key=lambda item: (rank.get(item.name, len(rank)), item.name)):
+        cost = len(entry_line(entry).encode("utf-8")) + int(bool(kept))
+        if used + cost <= limit:
+            kept.append(entry)
+            used += cost
+    kept.sort(key=lambda e: e.name)
+    digest = catalog_digest(
+        CatalogEntry(e.name, e.description) if e.marker == "[match]" else e for e in kept
+    )
+    text = catalog_message(kept, digest)
+    if not kept and len(text.encode("utf-8")) > limit:
+        # The normal empty envelope itself is bigger than a small custom
+        # budget. Still retire stale entries with a recognized digest.
+        text = f"{MARKER}\ndigest: {digest}\nRetire skills.\n</system-reminder>"
+    return CatalogInfo(text=text, digest=digest, names=tuple(e.name for e in kept), empty=not kept)
+
+
 def is_catalog_message(content: object) -> bool:
     """True for messages THIS module built. Deliberately narrow: a user who
     literally types `<system-reminder>` does not produce a parseable digest
     line, so the legacy filter (§7) cannot swallow their words."""
     text = str(content or "")
-    return text.startswith(MARKER) and "<available_skills>" in text and bool(_DIGEST_LINE.search(text))
+    return (text.startswith(MARKER) and bool(_DIGEST_LINE.search(text))
+            and ("<available_skills>" in text or text.endswith("\nRetire skills.\n</system-reminder>")))
 
 
 def parse_catalog_digest(content: object) -> str | None:

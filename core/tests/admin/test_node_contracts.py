@@ -298,6 +298,39 @@ def test_a_disable_that_flips_health_still_publishes_complete_views(ctx, app):
     asyncio.run(scenario())
 
 
+def test_opt_in_governance_keeps_the_frozen_node_and_separates_offline(ctx, app):
+    async def scenario():
+        _registry(ctx)
+        async with client_for(app) as client:
+            headers = bearer(await _token(client, ctx))
+
+            async def listing(query=""):
+                result = await client.get("/admin/api/nodes" + query, headers=headers)
+                assert result.status_code == 200
+                return result.json()
+
+            for malformed in ("false", 0, 1, None, [], {}):
+                response = await client.patch(NODE_PATH, json={"enabled": malformed}, headers=headers)
+                assert response.status_code == 400
+                assert ctx.registry.get("com.example.fs", "fs-01").enabled is True
+            assert set(await listing()) == {"items"}
+            for query in ["?governance_v1=true", "?governance_v1=0", "?governance_v1=1&governance_v1=1"]:
+                assert set(await listing(query)) == {"items"}
+            assert (await listing("?governance_v1=1"))["disabled_ids"] == []
+            for enabled in (False, True):
+                result = await client.patch(NODE_PATH, json={"enabled": enabled}, headers=headers)
+                assert result.status_code == 200
+                assert result.json()["impact"]["changes"] == {"enabled": enabled}
+                opted = await listing("?governance_v1=1")
+                assert opted["disabled_ids"] == ([] if enabled else [NODE_ID])
+                assert (await listing()) == {"items": opted["items"]}
+                [node] = opted["items"]
+                assert node["state"] == "offline"
+                assert set(node) == set(NODE_FIELDS)
+
+    asyncio.run(scenario())
+
+
 def test_heartbeat_restore_publishes_exactly_one_upsert(ctx):
     async def scenario():
         registry = _registry(ctx)

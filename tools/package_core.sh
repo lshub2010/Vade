@@ -30,19 +30,69 @@ cp -a schema "${STAGE}/schema"
 cp -a sdk/python "${STAGE}/sdk/python"
 find "${STAGE}/sdk" -type d -name __pycache__ -prune -exec rm -rf {} +
 
+# Release staging only: do not change a source checkout or a legacy tarball.
+if [ "$VERSION" = 0.8.0-beta ]; then
+  python3 - "$STAGE" <<'PYTHON'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for rel, before, after in (
+    ("core/vade/__init__.py", "0.2.0-beta.1", "0.8.0-beta"),
+    ("sdk/python/vade_sdk/__init__.py", "0.8.0+b00", "0.8.0+b00"),
+):
+    path = root / rel
+    if not path.is_file() or path.resolve() != root.resolve() / rel:
+        raise SystemExit(f"Missing or symlinked runtime version source: {rel}")
+    content = path.read_text(encoding="utf-8")
+    marker = f'__version__ = "{before}"'
+    if re.findall(r"^__version__\s*=.*$", content, re.M) != [marker]:
+        raise SystemExit(f"Unexpected runtime version in {rel}")
+    if before != after:
+        path.write_text(content.replace(marker, f'__version__ = "{after}"'), encoding="utf-8")
+PYTHON
+fi
+
 # The admin plane serves this prebuilt bundle; no Node.js on the target.
+if [ "$VERSION" = 0.8.0-beta ] && [ ! -s admin-ui/dist/index.html ]; then
+  echo "package_core: 0.8.0-beta requires a built admin UI" >&2
+  exit 1
+fi
 if [ -d admin-ui/dist ]; then
   cp -a admin-ui/dist "${STAGE}/admin-ui/dist"
 else
   echo "package_core: admin-ui/dist missing; admin UI will be unavailable" >&2
 fi
 
-cp -a requirements.txt LICENSE NOTICE README.md README.zh-CN.md "${STAGE}/" 2>/dev/null || true
-mkdir -p "${STAGE}/docs"
-for f in DEPLOYMENT.md DEPLOYMENT.zh-CN.md PAIRING.md; do
-  [ -f "docs/${f}" ] && cp -a "docs/${f}" "${STAGE}/docs/"
+# Archive readers need runtime instructions, not source-only links or build commands.
+# A missing legal notice, dependency list or linked guide makes this bundle incomplete.
+copy_public() {
+  local src="$1" dest="${2:-$1}"
+  if [ ! -f "$src" ] || [ -L "$src" ] || [[ "$src" == docs/* && -L docs ]] ||
+     [[ "$src" == docs/rfc/* && -L docs/rfc ]]; then
+    echo "package_core: missing or symlinked required file: $src" >&2
+    exit 1
+  fi
+  install -D -m 0644 "$src" "${STAGE}/$dest"
+}
+for f in requirements.txt LICENSE NOTICE docs/DEPLOYMENT.md docs/DEPLOYMENT.zh-CN.md \
+         docs/PAIRING.md docs/QUICKSTART.md docs/rfc/RFC-0031-local-module-install.md; do
+  copy_public "$f"
 done
-[ -d deploy ] && cp -a deploy "${STAGE}/deploy"
+copy_public README.linux.md README.md
+copy_public README.linux.zh-CN.md README.zh-CN.md
+# Never copy deploy/ recursively: local archives, env files and TLS keys may
+# exist next to the templates. Only ship reviewed, regular source files.
+if [ -L deploy ] || [ -L deploy/systemd ]; then
+  echo "package_core: refused symlinked deployment directory" >&2
+  exit 1
+fi
+for sample in .dockerignore Caddyfile Dockerfile README.md container.toml.example \
+              container_health.py container_verify.py start_local.py local-cp312-x64.txt core.toml.example docker-compose.yml env.example \
+              docker-compose.modules.yml modules.env.example nginx.conf systemd/vade-core.service; do
+  copy_public "deploy/${sample}"
+done
 
 cat > "${STAGE}/install.sh" <<'INSTALL'
 #!/usr/bin/env bash
@@ -52,9 +102,9 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/pip install -r requirements.txt
 cat <<'EOF'
-Installed. Start with:
-  PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --config core.toml
-Copy deploy/core.toml.example to core.toml and edit it first.
+Python environment installed; Core has not started.
+  PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --help
+Review README.md or README.zh-CN.md before choosing a model and starting Core.
 EOF
 INSTALL
 chmod +x "${STAGE}/install.sh"

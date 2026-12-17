@@ -431,6 +431,18 @@ a:hover {
 
 /* ------------------------------------------------------------------ 节点列表 */
 
+.registry-toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.registry-toolbar .input {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
 .node-list {
   display: grid;
   gap: 12px;
@@ -3074,4 +3086,48 @@ a:hover {
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* Shared by the node list and topology drawer. */
+.node-control-slot { display: grid; justify-items: start; gap: 12px; }
+.topo-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.topo-impact-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 11.5px;
+}
+
+.topo-controls,
+.topo-review {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+
+.topo-controls summary {
+  cursor: pointer;
+  padding-block: 6px;
+  font-weight: 600;
+}
+
+.topo-controls p { margin: 6px 0 10px; }
+.topo-review { max-height: 56dvh; overflow-y: auto; }
+.topo-review p { margin: 0; }
+.topo-review .topo-impact-tools { margin: 0; padding-left: 18px; }
+.topo-review code, .topo-risk code { white-space: normal; overflow-wrap: anywhere; }
+.topo-risk {
+  display: grid;
+  gap: 6px;
+  padding-block: 10px;
+  border-top: 1px solid var(--border);
 }

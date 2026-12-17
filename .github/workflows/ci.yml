@@ -6,17 +6,24 @@ on:
   pull_request:
     branches: [dev_gingshan, debug, main]
   workflow_dispatch:
+    inputs:
+      module_shas:
+        description: "Candidate only: JSON mapping seven module names to reviewed full commit IDs. Blank = legacy."
+        type: string
+        required: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# 模块仓的发布 tag，全 workflow 唯一定义点。
-# 之前 t3-e2e 与 modules-contract 各写一份字面量，靠人记「同步 bump」——漏一处就
-# 是「一半 job 测旧 tag、一半测新 tag」的静默错位。提到这里后两处自动同源。
-# 发版时随 7 个模块仓的 tag 一起改这一行；tag 不存在 job 就直接失败，不静默退 main。
+# Ordinary CI proves backward compatibility only. Manual candidate runs use
+# the same complete seven-commit map for T3 and the module matrix below.
 env:
   MODULE_REF: v0.2.0-beta.1
+  MODULE_SHAS: ${{ inputs.module_shas }}
 
 jobs:
   core:
@@ -39,7 +46,7 @@ jobs:
       - name: Build protocol core (.so)
         run: |
           cd protocol/core
-          CARGO_PROFILE_DEV_DEBUG=0 cargo build --features uniffi --lib -j 2
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --features uniffi --lib -j 2
           cp target/debug/libvade_protocol.so python/
 
       - name: pytest
@@ -100,6 +107,10 @@ jobs:
             fi
           done
 
+      - name: Release tooling and packaging gates
+        env:
+          PYTHONPATH: core:sdk/python:protocol/core/python
+        run: python -m pytest tools -q
       - name: Contract gates
         env:
           PYTHONPATH: core:protocol/core/python
@@ -112,9 +123,6 @@ jobs:
   # tool_calls → core 逐个执行 → 结果回传 → 回合完成」。以前只能手动跑，
   # sdk/python/tests/t3_model_tools_e2e.py 文件名不以 test_ 开头，pytest 不收。
   #
-  # MODULE_REF 是 workflow 级 env（见文件顶部），固定到发布 tag：模块协议必须与
-  # core 同代。这里不再单独声明，bump 只改顶部那一行；tag 不存在就失败（顺序错了
-  # 要立刻知道，不要静默退 main）。
   t3-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -135,15 +143,13 @@ jobs:
       - name: Build protocol core (.so)
         run: |
           cd protocol/core
-          CARGO_PROFILE_DEV_DEBUG=0 cargo build --features uniffi --lib -j 2
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --features uniffi --lib -j 2
           cp target/debug/libvade_protocol.so python/
 
-      - name: Check out the two real modules
+      - name: Check out the two reviewed modules (or legacy compatibility tag)
         run: |
-          git clone --depth 1 --branch "$MODULE_REF" \
-            https://github.com/lshub2010/Vade-module-model.git ../Vade-module-model
-          git clone --depth 1 --branch "$MODULE_REF" \
-            https://github.com/lshub2010/Vade-module-echo.git ../Vade-module-echo
+          python tools/checkout_ci_module.py vade-module-model ../Vade-module-model
+          python tools/checkout_ci_module.py vade-module-echo ../Vade-module-echo
 
       - name: T3 real-module e2e
         env:
@@ -192,13 +198,8 @@ jobs:
   # 而不是 PyPI 上发布的 vade-sdk —— 主仓对 SDK / manifest 契约的改动，会在
   # 这批真实模块上立刻显形（这是 76 条 SDK 测试之外的集成面）。
   #
-  # 只跑 release tag，不跟各仓 main：主仓 CI 不该被外部仓的 HEAD 拖红。抓
-  # 「未发布的坏改动」是模块仓自己 CI 的责任。MODULE_REF 取 workflow 级 env
-  # （顶部唯一定义点，与 t3-e2e 同一个值），tag 不存在就直接失败，不静默退 main。
-  #
-  # 已知缺口（留给下一批）：模块仓自己的 CI 只装 pytest 不装 SDK，导致 689 条
-  # 里约 125 条（memory 的 evolve/embed 等，靠 pytest.importorskip("vade_sdk")
-  # 保护）长期 skip。这个 job 在主仓侧把它们跑起来了，但模块仓 CI 的 skip 仍在。
+  # Include Core + its pinned dependencies: Memory's AMEND-19 checks
+  # must exercise the live serializer, not skip it in an SDK-only job.
   modules-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -223,26 +224,15 @@ jobs:
       # 不装 sdk/python（不起 hatchling 构建、也不拉 PyPI 的 vade-sdk），
       # 直接用源码树 + PYTHONPATH：测的就是主仓这一刻的 SDK。
       - name: Install test deps
-        # jsonschema：memory 仓 tests/test_contracts.py 的 test_c12 直接 `import jsonschema`，
-        # 未在 pyproject 里声明。缺它则该仓 1 条契约测试必红（干净 runner 实测）。
-        #
-        # 版本钉死，与 requirements-dev.txt 同步（改那边记得改这边）：模块仓测试
-        # 不该被上游新版本拖红。此前这里是 `-U pip pytest pytest-asyncio jsonschema`
-        # 不带版本，pytest 10 一发布这 7 个 matrix job 会同时红，而红的原因不在主仓
-        # 代码里；同一批测试在两个 job 里跑不同 pytest 版本也是行为分歧的来源。
-        # 不用 `-r requirements-dev.txt`：它会 `-r requirements.txt` 把 uvicorn /
-        # starlette 等运行时依赖带进来，这个 job 只测模块仓，不该跟主仓运行时依赖耦合。
-        run: python -m pip install -U pip pytest==9.2.0 pytest-asyncio==1.4.1.post1 jsonschema==4.26.0
+        run: python -m pip install -r requirements-dev.txt
 
-      - name: Check out ${{ matrix.module.repo }} at ${{ env.MODULE_REF }}
-        run: |
-          git clone --depth 1 --branch "$MODULE_REF" \
-            "https://github.com/lshub2010/${{ matrix.module.repo }}.git" .module-under-test
+      - name: Check out pinned module
+        run: python tools/checkout_ci_module.py "${{ matrix.module.repo }}" .module-under-test
 
       - name: pytest (module)
         working-directory: .module-under-test
         env:
-          PYTHONPATH: ${{ github.workspace }}/sdk/python
+          PYTHONPATH: ${{ github.workspace }}/sdk/python:${{ github.workspace }}/core
           # model 的 builtin 对等测试默认找 `../Vade/core`，CI 里没有这个布局；
           # 指给它，别让「与 core 内置适配器对等」这条静默 skip 掉。
           VADE_CORE_PATH: ${{ github.workspace }}/core
@@ -292,7 +282,7 @@ jobs:
       - name: Build protocol core (.dll)
         run: |
           cd protocol/core
-          cargo build --features uniffi --lib -j 2
+          cargo build --locked --features uniffi --lib -j 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/debug/vade_protocol.dll python/vade_protocol.dll
           # 原生绑定能 import 才算构建成功（缺 dll 时约 22 条用例会成批假红）。
@@ -335,3 +325,25 @@ jobs:
           python tools/check_ledger.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+
+  candidate:
+    needs: [core, admin-ui, windows, t3-e2e, modules-contract]
+    if: github.event_name == 'workflow_dispatch' && inputs.module_shas != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bind passing CI to this Core and these seven commits
+        run: |
+          test "$GITHUB_REPOSITORY" = lshub2010/Vade
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python tools/checkout_ci_module.py --receipt > module-shas.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-module-shas
+          path: module-shas.json
+          if-no-files-found: error

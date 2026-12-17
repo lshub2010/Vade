@@ -60,6 +60,8 @@ class SkillState:
     hardware: str | None = None
     sha256: str = ""
     sections: tuple[str, ...] = ()
+    # RFC-0033 private intake fingerprint, never part of the C-11 wire model.
+    zip_stamp: str = ""
 
     # ------------------------------------------------------------- delegating
     @property
@@ -163,6 +165,8 @@ class SkillSummary:
     fail_count: int = 0
     derived_from: str | None = None
     hardware: str | None = None
+    # Only an internal visibility bit, not part of C-11 summary responses.
+    native_review_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

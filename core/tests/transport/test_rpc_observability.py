@@ -125,3 +125,58 @@ async def test_heartbeat_shape_and_routing_are_bound_to_registered_connection():
         assert isinstance(error, RpcError) and error.code == "INVALID_ARGUMENT"
     await handler(SimpleNamespace(connection_id="not-registered"), beat)
     assert seen == [(("org.example.notes", "main"), {"connection_id": "live"})]
+
+
+@pytest.mark.asyncio
+async def test_service_report_is_per_authenticated_instance_and_never_changes_routing():
+    """AC-21: one service may be unavailable while all sockets stay usable."""
+    from vade.admin.views import to_public_view
+    from vade.registry.table import Registry
+    from tests.registry.test_table import manifest
+
+    registry = Registry()
+    handler = make_rpc_handler(SimpleNamespace(registry=registry))
+    changed = []
+    peers = []
+    for i, name in enumerate(("one", "two")):
+        spec = manifest(name, module="org.example." + name, tool="lookup_" + name)
+        registry.register(spec, fingerprint=str(i + 1) * 16, connection_id=name)
+        peers.append(SimpleNamespace(connection_id=name, registered_node=(spec.module_id, name),
+                                     auth_mode="module_key", browser_session=False))
+    registry.add_listener(changed.append)
+    a, b = peers
+    rev = registry.revision()
+    before = registry.tools()
+
+    async def report(peer, value):
+        return await handler(peer, {"method": "module/heartbeat", "params": {
+            "load": 0.25, "inflight": 1, "service_health": value,
+            "module_id": b.registered_node[0], "instance_id": b.connection_id,
+        }})
+
+    for bad in ("", "dead", 1, None, [], {"status": "offline"}):
+        refusal = await report(a, bad)
+        assert isinstance(refusal, RpcError) and refusal.code == "INVALID_ARGUMENT"
+    for denied in (SimpleNamespace(connection_id="new", auth_mode="module_key"),
+                   SimpleNamespace(**{**vars(a), "auth_mode": "browser_session"})):
+        assert (await report(denied, "offline")).code == "PERMISSION_DENIED"
+    assert not changed
+    assert (await report(a, "offline"))["ok"]
+    assert (await report(a, "offline"))["ok"]  # unchanged beats are silent
+    assert len(changed) == 1 and changed[0]["online"] is True
+    assert to_public_view(registry.get(*a.registered_node))["state"] == "offline"
+    assert to_public_view(registry.get(*b.registered_node))["state"] == "online"
+    assert registry.get(*a.registered_node).health.value == "online"
+    assert registry.tools() == before and registry.revision() == rev
+    for status, expected in (("unknown", "degraded"), ("degraded", "degraded"), ("ok", "online")):
+        await report(a, status)
+        assert to_public_view(registry.get(*a.registered_node))["state"] == expected
+
+    registry.register(manifest("one", module="org.example.one", tool="lookup_one"),
+                      fingerprint="1" * 16, connection_id="replacement")
+    await report(a, "offline")
+    assert registry.get(*a.registered_node).service_health is None
+    assert to_public_view(registry.get(*a.registered_node))["state"] == "online"
+    registry.revoke_fingerprint("1" * 16)
+    await report(a, "ok")
+    assert to_public_view(registry.get(*a.registered_node))["state"] == "rejected"

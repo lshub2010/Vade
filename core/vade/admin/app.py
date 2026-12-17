@@ -26,8 +26,10 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
@@ -40,22 +42,25 @@ from starlette.responses import JSONResponse, RedirectResponse, Response, Stream
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .. import __version__
 from ..config import (
-    ENV_NESTING, ENV_PREFIX, SCHEMA_PATH, looks_like_secret_value, valid_compaction_ratios,
+    Config, ENV_NESTING, ENV_PREFIX, SCHEMA_PATH, looks_like_secret_value, valid_compaction_ratios,
 )
 from ..errors import VadeError, http_status
-from ..identity.pairing import Purpose
+from ..identity.pairing import Purpose, TTL_DEFAULT, valid_instance_id, valid_module_id
 from ..logging import get_logger
+from ..registry.limit_delivery import MODULE_LIMITS, dispatch_limit
 from . import bind as bind_service, setup_token
 from .auth import (
-    ChallengeStore, PasswordPolicyError, SessionStore, hash_password, is_loopback,
+    ChallengeStore, PasswordPolicyError, Session, SessionStore, hash_password, is_loopback,
     normalize_pubkey, origin_allowed, run_argon2, validate_password,
     verify_password_async,
 )
 from .devices import DeviceStore
 from .identity import CoreIdentity, load_or_create
+from .governance import precondition as node_precondition, preview as node_preview
 from .memory import build_routes as memory_routes
-from .setup import SetupService
+from .setup import SetupService, setup_commit_lock
 from .skills import build_routes as skill_routes
 from .stream import EventStream
 from .views import ModulePeers, public_layout, to_public_view
@@ -123,8 +128,39 @@ COMPACTION_EDITOR = {
 }
 
 
+CATALOG_LIMIT = "skills.l0_token_budget"
+LIMIT_EDITOR = {name: (lo, hi) for name, (_, lo, hi) in MODULE_LIMITS.items()}
+LIMIT_EDITOR[CATALOG_LIMIT] = (1_000, 8_000)
+EVOLVE_CONTROLS = frozenset({"evolve.enabled", "evolve.nudge_interval"})
+
+
+# FR-9.68: expose these C-18 leaves for inspection only. In particular, adding a
+# row to GET must not silently grant devices a new override-writing capability.
+# global_capacity / ttl_days retain their existing API for older device clients.
+RESTART_INSPECTION = (
+    "memory.embedding_model", "memory.embedding_dim", "compaction.tail_mode",
+    "skills.body_max_chars", "skills.active_limit",
+)
+RESTART_LEGACY_WRITES = ("memory.global_capacity", "memory.ttl_days")
+RESTART_DISPLAY = (*RESTART_LEGACY_WRITES, *RESTART_INSPECTION)
+
+
+def _restart_value(key: str, value: Any, leaf: Mapping[str, Any]) -> Any:
+    """Only project known scalar shapes. Unknown/missing is not the default."""
+    if key == "memory.embedding_model":
+        # C-18 allows arbitrary strings here, not just public model IDs. Never
+        # send a model path, user text or a URL from this field to either UI.
+        if not isinstance(value, str):
+            return None
+        return "[redacted]" if value else ""
+    if key == "compaction.tail_mode":
+        return value if value in ("lean", "full") else None
+    return value if type(value) is int and value >= leaf["minimum"] else None
+
+
 #: §7.9 whitelist: the ONLY config keys the admin plane lists or writes.
 #:
+#: The editor narrows a few ranges relative to historical file loading.
 #: Every name here must be a real leaf of `schema/config.schema.json`. That is
 #: not cosmetic — `load_config()` rejects an unknown key in `overrides.json`
 #: with UNKNOWN_CONFIG_KEY, so a whitelist entry that is not a config key turns
@@ -138,12 +174,12 @@ COMPACTION_EDITOR = {
 #: used to sit here had already drifted (`evolve.enabled` default `True` while
 #: the schema says `False`), and nothing could catch it.
 CONFIG_ITEMS: dict[str, dict[str, Any]] = {
+    **{key: {} for key in LIMIT_EDITOR},
     "evolve.enabled": {"danger": "off"},
     "evolve.daily_token_budget": {"danger": "zero"},
     "evolve.nudge_interval": {"danger": "low"},
     MEMORY_INJECT: {},
-    "memory.global_capacity": {},
-    "memory.ttl_days": {},
+    **{key: {} for key in RESTART_DISPLAY},
     "policy.approval_timeout_s": {},
     "audit.retention_days": {},
     "core.log_level": {},
@@ -250,7 +286,7 @@ class AdminConfig:
     refresh_ttl_s: int = 30 * 86_400
     challenge_ttl_s: int = 60
     unlock_ttl_s: int = 600
-    version: str = "1.0.0"
+    version: str = __version__
     e2e_enabled: bool = False
     allow_remote_readonly: bool = True
     remote_writes_require_device: bool = True
@@ -269,7 +305,7 @@ class AdminConfig:
             data_dir=data_dir, admin_host=admin_host, allowed_hosts=frozenset(hosts),
             access_ttl_s=int(app.config.get("admin.access_ttl_s", 900)),
             refresh_ttl_s=int(app.config.get("admin.refresh_ttl_s", 30 * 86_400)),
-            version=str(app.config.get("core.version", "1.0.0")),
+            version=__version__,  # mirror the packaged data listener, not a schema placeholder
             e2e_enabled=bool(app.config.get("e2e.enabled", False)),
             # 远端策略。两个键此前**从未被读过**：`allow_remote_readonly` 恒为
             # dataclass 默认值 True，`remote_writes_require_device` 更是全仓零
@@ -316,7 +352,7 @@ class AdminContext:
     #: it used to echo for every key (`source: "default"` forever, even when
     #: core.toml or overrides said otherwise).
     app_config: Any = None
-    version: str = "1.0.0"
+    version: str = __version__
     e2e_enabled: bool = False
     allow_remote_readonly: bool = True
     #: The assembled `App`, kept only so `bind_ports()` can resolve components
@@ -328,9 +364,14 @@ class AdminContext:
     _bind_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     _invites: dict[str, str] = field(default_factory=dict)
     _config_overrides: dict[str, Any] = field(default_factory=dict)
+    # In hand-built contexts without a loaded Config, preserve the two
+    # legacy scalar rows' pre-write projection instead of echoing staged data.
+    _restart_fallback: dict[str, tuple[Any, str]] = field(default_factory=dict)
     # An ABA-safe version for the whole dependency group, not a credential.
     _compaction_revision: str = field(default_factory=lambda: secrets.token_hex(16))
     _injection_revision: str = field(default_factory=lambda: secrets.token_hex(16))
+    _limit_revisions: dict[str, str] = field(default_factory=dict)
+    _node_tag_key: bytes = field(default_factory=lambda: secrets.token_bytes(32), repr=False)
     _layout: dict[str, Any] = field(default_factory=lambda: {"rev": 0, "nodes": []})
     #: Per-IP window for unauthenticated `admin.rejected` rows (see
     #: `write_rejected`). Process-local: the budget is about load shedding, not
@@ -350,6 +391,7 @@ class AdminContext:
     #: The registry listener that turns health flips into `node.upsert`; kept so
     #: the attachment is idempotent when `create_admin_app` runs twice in tests.
     _registry_listener: Any = None
+    local_modules: Any = None
     _module_peers: ModulePeers = field(default_factory=ModulePeers, repr=False)
     _limits: dict[str, list[float]] = field(default_factory=dict)
     _global_failures: list[float] = field(default_factory=list)
@@ -616,10 +658,31 @@ class AdminContext:
             return "env"
         if has_dotted(self._config_overrides, key):
             return "overrides"
+        # A file can explicitly set the schema default. Do not mislabel it
+        # as absent; retain the value-based fallback for older Config objects.
+        if key in getattr(self.app_config, "toml_keys", ()):
+            return "core.toml"
         default = schema_leaf(key).get("default")
         if self.app_config is not None and self.live_value(key, default) != default:
             return "core.toml"
         return "default"
+
+    def restart_snapshot(self, key: str, default: Any) -> tuple[Any, str]:
+        """The running FR-9.68 row, not a setting just saved for the next boot."""
+        cfg = self.app_config
+        if isinstance(cfg, Config):
+            # Use the exact startup layers. The process environment and the
+            # writable file may have changed since load_config() picked a winner.
+            for source, keys in (
+                ("cli", cfg.cli_keys), ("env", cfg.env_keys),
+                ("overrides", cfg.loaded_override_keys), ("core.toml", cfg.toml_keys),
+            ):
+                if key in keys:
+                    return cfg.get(key), source
+            return cfg.get(key), "default"
+        if key in self._restart_fallback:
+            return self._restart_fallback[key]
+        return self.live_value(key, default if cfg is None else None), self.source_of(key)
 
     def set_live(self, key: str, value: Any) -> None:
         """Write the value into `app.config` so live readers see it at once.
@@ -796,7 +859,7 @@ def _error(exc: VadeError, status: int | None = None) -> JSONResponse:
     )
 
 
-async def _json(request: Request, *, required: bool = True) -> dict[str, Any]:
+async def _json(request: Request, *, required: bool = True, unique: bool = False) -> dict[str, Any]:
     """Parse a JSON object body, refusing anything over `MAX_BODY_BYTES`.
 
     The `Content-Length` check happens before reading, and the streaming cap
@@ -817,9 +880,16 @@ async def _json(request: Request, *, required: bool = True) -> dict[str, Any]:
         if required:
             raise VadeError("INVALID_ARGUMENT", "request body must be a JSON object")
         return {}
+
+    def distinct(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
+        data = json.loads(raw, object_pairs_hook=distinct if unique else None)
+    except (ValueError, RecursionError):
         raise VadeError("INVALID_ARGUMENT", "request body is not valid JSON") from None
     if not isinstance(data, dict):
         raise VadeError("INVALID_ARGUMENT", "request body must be a JSON object")
@@ -1271,23 +1341,32 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         challenge_id = str(body.get("challenge_id") or "")
         challenge_raw = ctx.challenges.consume(challenge_id, ip, ctx.devices.version)
         challenge_b64 = base64.b64encode(challenge_raw).decode()
-        password = str(body.get("password") or "")
-        stored = ctx.setup.password_hash()
-        # Off the loop: an Argon2id digest is 64 MiB of CPU, and four logins in
-        # parallel used to freeze every other request for the duration.
-        if not await verify_password_async(password, stored):
-            limiter.hit(f"pw:{ip}", 300)
-            limiter.password_failure(ip)
-            ctx.write_audit(kind="admin.login", status="denied", code="AUTH_FAILED", actor=None,
-                            extra={"ip": ip, "reason": "password"}, )
-            raise VadeError("AUTH_FAILED", "password or device is incorrect")
-        # The password is proven, so legacy scrypt material (or Argon2id with
-        # weaker parameters) can be replaced in place. No offline migration.
-        # A re-hash is another 64 MiB digest, so it goes through the same
-        # worker-thread channel (and shares its two slots).
-        if await run_argon2(ctx.setup.rehash_password, password, stored):
-            ctx.write_audit(kind="admin.password_rehashed", status="ok", actor=None,
-                            extra={"ip": ip, "to": "argon2id"})
+        password = str(body.pop("password", "") or "")
+        stored, epoch = ctx.setup.password_credential()
+        try:
+            if not await verify_password_async(password, stored):
+                limiter.hit(f"pw:{ip}", 300)
+                limiter.password_failure(ip)
+                ctx.write_audit(kind="admin.login", status="denied", code="AUTH_FAILED", actor=None,
+                                extra={"ip": ip, "reason": "password"})
+                raise VadeError("AUTH_FAILED", "password or device is incorrect")
+            # A second digest for legacy credentials stays on the same worker lane.
+            if await run_argon2(ctx.setup.rehash_password, password, stored):
+                ctx.write_audit(kind="admin.password_rehashed", status="ok", actor=None,
+                                extra={"ip": ip, "to": "argon2id"})
+        finally:
+            del password
+
+        def issue_login(mode: str, device_id: str | None = None) -> dict[str, Any]:
+            with setup_commit_lock():
+                # A genuine verification or rehash from an earlier epoch may
+                # finish now, but it cannot mint credentials for a new password.
+                if ctx.setup.password_version() != epoch or (
+                        device_id is not None and not ctx.devices.is_active(device_id)):
+                    raise VadeError("AUTH_FAILED", "password or device is incorrect")
+                if device_id is not None:
+                    ctx.devices.mark_used(device_id)
+                return ctx.sessions.issue(mode=mode, device_id=device_id, ip=ip)
 
         device_id = body.get("device_id")
         signature = body.get("signature")
@@ -1301,8 +1380,7 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
                 ctx.write_audit(kind="admin.login", status="denied", code="AUTH_FAILED",
                                 actor=device_id, extra={"ip": ip, "reason": "signature"})
                 raise VadeError("AUTH_FAILED", "password or device is incorrect")
-            ctx.devices.mark_used(device_id)
-            tokens = ctx.sessions.issue(mode="device", device_id=device_id, ip=ip)
+            tokens = issue_login("device", device_id)
             ctx.write_audit(kind="admin.login", status="ok", code=None, actor=device_id,
                             extra={"ip": ip, "mode": "device"})
             return JSONResponse(tokens)
@@ -1310,13 +1388,13 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         loopback = _loopback(request)
         wants_cli = (request.headers.get("x-ac-client", "").lower() == "cli")
         if loopback and wants_cli:
-            tokens = ctx.sessions.issue(mode="device", ip=ip)
+            tokens = issue_login("device")
             ctx.write_audit(kind="admin.login", status="ok", code=None, actor="loopback_admin",
                             extra={"ip": ip, "mode": "device-cli"})
             return JSONResponse(tokens)
         if not loopback and not ctx.allow_remote_readonly:
             raise VadeError("AUTH_FAILED", "password or device is incorrect")
-        tokens = ctx.sessions.issue(mode="browser", ip=ip)
+        tokens = issue_login("browser")
         ctx.write_audit(kind="admin.login", status="ok", code=None, actor="browser",
                         extra={"ip": ip, "mode": "browser", "loopback": loopback})
         # Bearer never goes into a cookie; a browser session never receives a
@@ -1364,11 +1442,19 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         response.delete_cookie(COOKIE_NAME, path="/", secure=True, httponly=True, samesite="strict")
         return response
 
-    async def logout_all(request: Request) -> Response:
-        # Destructive: one stolen browser cookie must not be able to kick every
-        # enrolled device offline (a DoS, not an escalation). Device-only.
+    def account_session(request: Request) -> Session:
         session = guard(request)
-        count = ctx.sessions.revoke_all()
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if session.mode != "device" or scheme.lower() != "bearer" or token.strip() != session.token:
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        return session
+
+    async def logout_all(request: Request) -> Response:
+        # Use the native device bearer, never a browser cookie. There is no
+        # suspension between authorization and revocation on this listener.
+        with setup_commit_lock():
+            session = account_session(request)
+            count = ctx.sessions.revoke_all()
         ctx.write_audit(kind="admin.logout_all", status="ok", actor=actor_of(session),
                         extra={"sessions": count})
         response = JSONResponse({"ok": True, "revoked": count})
@@ -1376,48 +1462,42 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         return response
 
     async def change_password(request: Request) -> Response:
-        # Device-only: the design gives the browser no second factor, so a
-        # password change must come from the App. `guard()` 403s a browser
-        # session here, which also means the browser never receives tokens.
-        session = guard(request)
+        session = account_session(request)
         body = await _json(request)
-        old = str(body.get("old_password") or "")
-        new = str(body.get("new_password") or "")
-        # Verify (64 MiB) + hash (64 MiB): both on the worker channel, so the
-        # loop keeps serving while a password changes.
+        if account_session(request) is not session:
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        expected = ctx.setup.password_credential()
+        if expected[1] != session.password_version:
+            raise VadeError("AUTH_FAILED", "authentication failed")
         ip = _client(request)
         limiter.check_ip(ip)
+        old = str(body.pop("old_password", "") or "")
+        new = str(body.pop("new_password", "") or "")
+        body.clear()
         try:
-            await run_argon2(ctx.setup.change_password, old, new)
+            # The worker does not write. In particular it cannot commit after
+            # cancellation, a logout, re-login, refresh or device revocation.
+            digest = await run_argon2(ctx.setup.prepare_password_change, old, new, expected[0])
         except VadeError as exc:
             if exc.code == "AUTH_FAILED":
-                # A wrong old password is a password guess: same budget, same
-                # audit trail as login (review P1-6).
                 limiter.hit(f"pw:{ip}", 300)
                 limiter.password_failure(ip)
                 ctx.write_audit(kind="admin.step_up", status="denied", code="AUTH_FAILED",
                                 actor=actor_of(session), extra={"ip": ip, "action": "password"})
             raise
-        # Keep the caller signed in, invalidate everyone else by version.
-        mode, device_id = session.mode, session.device_id
-        ctx.sessions.bump_password_version()
-        tokens = ctx.sessions.issue(mode=mode, device_id=device_id, ip=ip)
+        finally:
+            del old, new
+
+        # One event-loop owner and no await across this commit. The shared
+        # document lock also excludes password rehashes finishing on workers.
+        with setup_commit_lock():
+            if account_session(request) is not session:
+                raise VadeError("AUTH_FAILED", "authentication failed")
+            ctx.setup.commit_password_change(digest, expected=expected)
+            ctx.sessions.bump_password_version()
+            tokens = ctx.sessions.issue(mode="device", device_id=session.device_id, ip=ip)
         ctx.write_audit(kind="admin.password_changed", status="ok", actor=actor_of(session))
-        payload: dict[str, Any] = {"ok": True, "expires_in": tokens["expires_in"], "mode": mode}
-        response = JSONResponse(payload)
-        if mode == "browser":
-            # Unreachable through `guard()`, but the invariant is load-bearing:
-            # a browser response body never carries a token (XSS can read a
-            # body; HttpOnly keeps a cookie out of reach). Keep the new cookie
-            # and drop the body tokens rather than trusting the guard forever.
-            response.set_cookie(COOKIE_NAME, tokens["access_token"], max_age=ctx.config.access_ttl_s,
-                                secure=True, httponly=True, samesite="strict", path="/")
-            return response
-        payload["access_token"] = tokens["access_token"]
-        payload["refresh_token"] = tokens["refresh_token"]
-        payload["refresh_jti"] = tokens["refresh_jti"]
-        payload["csrf_token"] = tokens["csrf_token"]
-        return JSONResponse(payload)
+        return JSONResponse({"ok": True, **tokens})
 
     # ------------------------------------------------------------------ devices
     async def list_devices(request: Request) -> Response:
@@ -1472,23 +1552,29 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
 
     # -------------------------------------------------------------------- nodes
     def _view_for(record: Any) -> dict[str, Any]:
+        layout = next((n for n in ctx._layout.get("nodes", [])
+                       if isinstance(n, dict) and n.get("id") == record.node_id), None)
+        if record.health.value == "pending" or (
+                record.health.value == "offline" and record.manifest is None):
+            return {**to_public_view(record, layout=layout), "capabilities": []}
         names = sorted(
             b.spec.name for b in (ctx.registry.tools().values() if ctx.registry is not None else ())
             if b.module_id == record.module_id and b.instance_id == record.instance_id
         )
-        layout = next((n for n in ctx._layout.get("nodes", [])
-                       if isinstance(n, dict) and n.get("id") == record.node_id), None)
         peer = ctx._module_peers.endpoint(ctx._app, record)
         if peer is not None:
             record = replace(record, endpoint=peer)  # transient admin projection only
         return to_public_view(record, tool_names=names, layout=layout,
                               revoked=record.health.value == "rejected")
 
-    def _views() -> list[dict[str, Any]]:
+    def _administrative_records() -> tuple[Any, ...]:
         if ctx.registry is None:
-            return []
+            return ()
         _ensure_status_listener()
-        return [_view_for(record) for record in ctx.registry.snapshot()]
+        return getattr(ctx.registry, "administrative_snapshot", ctx.registry.snapshot)()
+
+    def _views() -> list[dict[str, Any]]:
+        return [_view_for(record) for record in _administrative_records()]
 
     def _publish_node(record: Any, *, changes: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Publish ONE full public view; `changes` is kept for older consumers.
@@ -1529,6 +1615,15 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
 
         add(on_status)
         ctx._registry_listener = on_status
+        if hasattr(registry, "add_slot_listener") and hasattr(ctx.pairing, "add_slot_listener"):
+            def on_slot(record: Any, active: bool) -> None:
+                if active:
+                    _publish_node(record)
+                else:
+                    ctx.stream.publish("node.remove", {"id": record.node_id})
+
+            registry.add_slot_listener(on_slot)
+            ctx.pairing.add_slot_listener(registry.invitation_slot)
 
     def _find(node_id: str) -> Any:
         module_id, instance_id = _node_ids(node_id)
@@ -1547,14 +1642,91 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         return {"tool_count": len(names), "tool_names": names, "sessions_affected": affected,
                 "changes": dict(changes)}
 
+    def local_device(request: Request, session: Any) -> bool:
+        # Mode alone includes a loopback CLI. Even a genuine device token
+        # carried in a cookie is not an explicit native bearer.
+        return bool(request.url.scheme == "https" and session.mode == "device"
+                    and session.device_id and ctx.devices.is_active(session.device_id)
+                    and not request.headers.getlist("cookie")
+                    and len(request.headers.getlist("authorization")) == 1
+                    and request.headers["authorization"].lower().startswith("bearer "))
+
+    async def list_local_modules(request: Request) -> Response:
+        session = guard(request)
+        view = session if local_device(request, session) else None
+        manager = ctx.local_modules
+        rows = [manager.preview(name, view) for name in manager.items] if manager else []
+        return JSONResponse({"items": rows}, headers={"Cache-Control": "no-store"})
+
+    async def install_local_module(request: Request) -> Response:
+        session = guard(request)
+        target = {}
+        try:
+            if not local_device(request, session):
+                raise VadeError("PERMISSION_DENIED", "a registered device bearer over TLS is required")
+            types = request.headers.getlist("content-type")
+            if request.query_params or len(types) != 1 or types[0].split(";")[0].strip().lower() != "application/json":
+                raise VadeError("INVALID_ARGUMENT", "expected a local catalogue selection")
+            body = await _json(request, unique=True)
+            password = body.pop("password", None)
+            if (not isinstance(password, str) or not 1 <= len(password) <= 1024
+                    or any(0xd800 <= ord(c) <= 0xdfff for c in password)
+                    or len(password.encode("utf-8")) > 1024
+                    or set(body) != {"module_id", "instance_id", "sha256"}
+                    or not valid_module_id(body["module_id"]) or not valid_instance_id(body["instance_id"])
+                    or not isinstance(body["sha256"], str) or len(body["sha256"]) != 64):
+                raise VadeError("INVALID_ARGUMENT", "invalid local catalogue selection")
+            manager = ctx.local_modules
+            if not manager or body["module_id"] not in manager.items:
+                raise VadeError("TOOL_CONFLICT", "local module offer is unavailable")
+            selected = manager.items[body["module_id"]]
+            target = {"module_id": selected["module_id"], "instance_id": selected["instance_id"]}
+            try:
+                await step_up(request, password, session, action="local_module.install")
+            except VadeError as exc:
+                if exc.code == "AUTH_FAILED":
+                    raise VadeError("PERMISSION_DENIED", "administrator confirmation failed") from None
+                raise
+            if guard(request) is not session or not local_device(request, session):
+                raise VadeError("AUTH_FAILED", "admin session changed")
+            manager.submit(session, body, request.headers.getlist("if-match"))
+            return JSONResponse({"state": "installing"}, status_code=202, headers={"Cache-Control": "no-store"})
+        except VadeError as exc:
+            ctx.write_audit(kind="local_module.install", actor=actor_of(session), status="denied",
+                            code=exc.code, **target)
+            raise
+
     async def list_nodes(request: Request) -> Response:
-        guard(request)
+        session = guard(request)
+        if request.query_params.getlist("governance_v1") == ["1"]:
+            # One immutable registry snapshot. Do not infer operator intent
+            # from an offline socket or put new keys in the frozen Node.
+            records = _administrative_records()
+            return JSONResponse({
+                **({"governance_v2": True} if request.query_params.getlist("governance_v2") == ["1"]
+                   and session.mode == "device" else {}),
+                "items": [_view_for(record) for record in records],
+                "disabled_ids": [record.node_id for record in records
+                                 if not record.enabled and record.health.value != "rejected"],
+            })
         return JSONResponse({"items": _views()})
 
     async def get_node(request: Request) -> Response:
         guard(request)
-        record = _find(request.path_params["id"])
+        # Never add an invitation fallback to _find: mutations must only
+        # address a real identity, not a placeholder without a key.
+        node_id = request.path_params["id"]
+        record = next((r for r in _administrative_records() if r.node_id == node_id), None)
+        if record is None:
+            raise VadeError("NOT_FOUND", "unknown node")
         return JSONResponse(_view_for(record))
+
+    async def preview_node(request: Request) -> Response:
+        session = guard(request)
+        if session.mode != "device":
+            raise VadeError("READ_ONLY_SESSION", "module control previews require a device session")
+        return JSONResponse(node_preview(ctx, _find(request.path_params["id"])),
+                            headers={"Cache-Control": "no-store"})
 
     async def patch_node(request: Request) -> Response:
         session = guard(request)
@@ -1565,8 +1737,9 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             raise VadeError("INVALID_ARGUMENT", f"unknown fields: {sorted(unknown)}")
         changes: dict[str, Any] = {}
         if "enabled" in body:
-            enabled = bool(body["enabled"])
-            changes["enabled"] = enabled
+            if type(body["enabled"]) is not bool:
+                raise VadeError("INVALID_ARGUMENT", "enabled must be a boolean")
+            changes["enabled"] = body["enabled"]
         if "concurrency" in body:
             changes["concurrency"] = str(body["concurrency"])
         if "risk" in body:
@@ -1578,15 +1751,11 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             changes["label"] = str(body["label"])[:64]
 
         impact = _impact(record, changes=changes)
-        if "enabled" in changes:
-            await ctx.registry_api.set_enabled(record.module_id, record.instance_id, changes["enabled"])
-        if "concurrency" in changes:
-            await ctx.registry_api.set_concurrency_override(record.module_id, changes["concurrency"])
-        if "risk" in changes:
-            for tool, risk in changes["risk"].items():
-                # Raises RISK_DOWNGRADE_FORBIDDEN; a partial change is possible
-                # only if the caller sends several tools, so fail on the first.
-                await ctx.registry_api.set_risk_override(record.module_id, str(tool), str(risk))
+        check = node_precondition(ctx, request, record)
+        if check is not None and "label" in changes:
+            # Layout has a separate revision and persistence boundary.
+            raise VadeError("INVALID_ARGUMENT", "use the versioned layout editor for labels")
+        await ctx.registry_api.patch_governance(record.module_id, record.instance_id, changes, guard=check)
         if "label" in changes:
             # L1 alias. Merge into the existing layout row instead of replacing
             # it: the old one-line replacement dropped x/y and group_id, so
@@ -1618,7 +1787,8 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         record = _find(request.path_params["id"])
         if ctx.registry is None:
             raise VadeError("NOT_FOUND", "registry is not available")
-        closed = ctx.registry.revoke_fingerprint(record.fingerprint)
+        closed = ctx.registry.revoke_fingerprint(
+            record.fingerprint, guard=node_precondition(ctx, request, record))
         # P1-2: the registry's `_revoked` set is process memory only, so on its
         # own this revoke is forgotten at the next start and the same key
         # handshakes again with the same (still whitelisted) entry. Unbind the
@@ -1635,7 +1805,8 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             method="POST /admin/api/nodes/{id}/revoke",
             extra={"connections_closed": len(closed), "unbound": list(unbound)},
         )
-        ctx.stream.publish("node.remove", {"id": record.node_id})
+        for removed_id in sorted({record.node_id, *unbound}):
+            ctx.stream.publish("node.remove", {"id": removed_id})
         return JSONResponse({"ok": True, "connections_closed": len(closed),
                              "unbound": list(unbound),
                              **_audit_payload(ctx, event)})
@@ -1643,7 +1814,8 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
     async def disconnect_node(request: Request) -> Response:
         session = guard(request)
         record = _find(request.path_params["id"])
-        await ctx.registry_api.disconnect(record.module_id, record.instance_id)
+        await ctx.registry_api.disconnect(record.module_id, record.instance_id,
+                                          guard=node_precondition(ctx, request, record))
         event = ctx.write_audit(
             kind="node.disconnected", status="ok", code=None, actor=actor_of(session),
             module_id=record.module_id, instance_id=record.instance_id,
@@ -1657,34 +1829,51 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         if ctx.pairing is None:
             raise VadeError("UNSUPPORTED", "pairing store is not available")
         body = await _json(request, required=False)
-        purpose = str(body.get("purpose") or "module")
+        purpose = body.get("purpose", "module")
         module_id = body.get("module_id")
-        ttl = int(body.get("ttl") or 600)
-        if purpose == "module" and not module_id:
-            raise VadeError("INVALID_ARGUMENT", "purpose=module requires module_id")
+        instance_id = body.get("instance_id")
+        ttl = body.get("ttl", 600)
+        if ("instance_id" in body and (purpose != "module" or not valid_instance_id(instance_id))
+                or set(body) - {"purpose", "module_id", "instance_id", "ttl"}):
+            raise VadeError("INVALID_ARGUMENT", "invalid invite fields or instance_id")
+        if purpose not in ("module", "browser") or type(ttl) is not int or not 0 < ttl <= 86400:
+            raise VadeError("INVALID_ARGUMENT", "invalid invite purpose or ttl")
+        if purpose == "module":
+            if not valid_module_id(module_id):
+                raise VadeError("INVALID_ARGUMENT", "purpose=module requires a valid module_id")
+            # Older admin clients submit 600 explicitly. Preserve them while
+            # reporting the actual, shorter lifetime of a module invitation.
+            ttl = min(ttl, TTL_DEFAULT)
         # One code, one purpose: a shared code would leak both module identity
         # and browser session at once (31 §T4).
-        code = ctx.pairing.create(Purpose(purpose), module_id=module_id, ttl=ttl) if purpose == "module" \
-            else ctx.pairing.create(Purpose(purpose), ttl=ttl)
+        code = await run_argon2(ctx.pairing.create, Purpose(purpose),
+                                module_id=module_id if purpose == "module" else None,
+                                instance_id=instance_id, ttl=ttl)
+        active = ctx.pairing.active_refs()
+        ref = ctx.pairing.revocation_ref(code)
+        if ref not in active:
+            raise VadeError("CODE_EXPIRED", "invite expired before delivery")
+        ctx._invites = {key: value for key, value in ctx._invites.items() if value in active}
         invite_id = secrets.token_urlsafe(12)
-        ctx._invites[invite_id] = code
-        node_id = f"{module_id}#pending" if module_id else None
+        ctx._invites[invite_id] = ref
+        node_id = f"{module_id}#{instance_id or 'pending'}" if purpose == "module" else None
         ctx.write_audit(kind="invite.created", status="ok", code=None, actor=actor_of(session),
                         extra={"purpose": purpose, "invite_id": invite_id, "node_id": node_id})
-        # Plaintext only here; the store keeps `scrypt(normalize(code))`.
+        # Plaintext only here; the store keeps `argon2id(normalize(code))`.
         return JSONResponse({
             "invite_id": invite_id, "pair_code": code, "purpose": purpose,
-            "node_id": node_id, "expires_at": int(time.time()) + ttl,
+            "node_id": node_id, "expires_at": int(active[ref]),
             "qr_payload": f"vade://pair?c={code}&p={purpose}",
         })
 
     async def delete_invite(request: Request) -> Response:
         session = guard(request)
         invite_id = request.path_params["id"]
-        code = ctx._invites.pop(invite_id, None)
-        if code is None or ctx.pairing is None:
+        ref = ctx._invites.pop(invite_id, None)
+        if ref is None or ctx.pairing is None:
             raise VadeError("NOT_FOUND", "unknown invite")
-        ctx.pairing.revoke(code)
+        if not ctx.pairing.revoke_by_ref(ref):
+            raise VadeError("NOT_FOUND", "invite is no longer active")
         ctx.write_audit(kind="invite.revoked", status="ok", code=None, actor=actor_of(session),
                         extra={"invite_id": invite_id})
         return JSONResponse({"ok": True})
@@ -1754,6 +1943,22 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             "min": MEMORY_INJECT_RANGE[0], "max": MEMORY_INJECT_RANGE[1],
         }
 
+    def _policy_version(session: Any, key: str) -> dict[str, Any]:
+        source = ctx.source_of(key)
+        current = ctx.live_value(key, schema_leaf(key)["default"])
+        stamp = ctx._limit_revisions.setdefault(key, secrets.token_hex(16))
+        digest = hashlib.sha256(json.dumps([
+            ctx.identity.public_b64(), stamp, key, current, source,
+        ]).encode()).hexdigest()
+        return {
+            "etag": f'"limit-v1-{digest[:32]}"',
+            "writable": session.mode == "device" and source not in {"env", "cli"},
+        }
+
+    def _limit_options(session: Any, key: str) -> dict[str, Any]:
+        low, high = LIMIT_EDITOR[key]
+        return {"min": low, "max": high, **_policy_version(session, key)}
+
     def _compaction_options(session: Any, key: str) -> dict[str, Any]:
         # A draft of either ratio depends on the other ratio. Pin all three
         # controls to this Core + group + key; unrelated edits do not conflict.
@@ -1780,25 +1985,37 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         for key in CONFIG_ITEMS:
             leaf = schema_leaf(key)
             default = leaf.get("default")
+            # A real loaded Config already contains the C-18 defaults. If a
+            # partial config omits a restart leaf, do not invent its value.
+            if key in RESTART_DISPLAY:
+                loaded, source = ctx.restart_snapshot(key, default)
+                value = _restart_value(key, loaded, leaf)
+                default = _restart_value(key, default, leaf)
+            else:
+                value, source = ctx.live_value(key, default), ctx.source_of(key)
             item: dict[str, Any] = {
                 "key": key,
-                "value": ctx.live_value(key, default),
+                "value": value,
                 "default": default,
-                "source": ctx.source_of(key),
+                "source": source,
                 "mode": item_mode(key),
             }
+            if key in RESTART_INSPECTION:
+                item["writable"] = False
             if "minimum" in leaf:
                 item["min"] = leaf["minimum"]
             if "maximum" in leaf:
                 item["max"] = leaf["maximum"]
             if "enum" in leaf:
                 item["values"] = list(leaf["enum"])
-            if key in {"evolve.enabled", "evolve.nudge_interval"}:
-                item["writable"] = session.mode == "device" and item["source"] not in {"env", "cli"}
+            if key in EVOLVE_CONTROLS:
+                item.update(_policy_version(session, key))
             if key == "evolve.nudge_interval":
                 # The frozen loader accepts historic values >=1. The policy
                 # editor is narrower by design (§7.9.1) and matches Memory.
                 item.update(min=5, max=50)
+            if key in LIMIT_EDITOR:
+                item.update(_limit_options(session, key))
             if key == MEMORY_INJECT:
                 item.update(_injection_options(session))
             if key in COMPACTION_EDITOR:
@@ -1822,8 +2039,22 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             # 400 now is the difference between a rejected write and a core that
             # cannot boot again.
             raise VadeError("UNKNOWN_CONFIG_KEY", f"unknown config key {key!r}")
+        if key in RESTART_INSPECTION:
+            raise VadeError("PERMISSION_DENIED", "this setting is read-only; configure it at startup")
         leaf = schema_leaf(key)
         value = _coerce_item(key, leaf, body.get("value"))
+        if key in LIMIT_EDITOR:
+            options = _limit_options(session, key)
+            if not options["writable"]:
+                raise VadeError("PERMISSION_DENIED", "limit is managed outside this device session")
+            supplied = request.headers.getlist("if-match")
+            # The previously shipped budget editor had no validators. Keep
+            # that one field usable on older clients, but honor every tag supplied.
+            legacy = key == "evolve.daily_token_budget" and not supplied
+            if not legacy and supplied != [options["etag"]]:
+                raise VadeError("TOOL_CONFLICT", "refresh this limit before saving")
+            if not options["min"] <= value <= options["max"]:
+                raise VadeError("INVALID_ARGUMENT", f"{key} is outside its policy range")
         if key == MEMORY_INJECT:
             options = _injection_options(session)
             if not options["writable"]:
@@ -1845,9 +2076,13 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             ratios[key] = value
             if not valid_compaction_ratios(ratios["compaction.threshold"], ratios["compaction.target_ratio"]):
                 raise VadeError("INVALID_ARGUMENT", "target_ratio must be lower than threshold")
-        if key in {"evolve.enabled", "evolve.nudge_interval"}:
-            if session.mode != "device" or ctx.source_of(key) in {"cli", "env"}:
+        if key in EVOLVE_CONTROLS:
+            options = _policy_version(session, key)
+            if not options["writable"]:
                 raise VadeError("PERMISSION_DENIED", "evolve policy is managed outside this session")
+            supplied = request.headers.getlist("if-match")
+            if supplied and supplied != [options["etag"]]:
+                raise VadeError("TOOL_CONFLICT", "refresh the evolve policy before saving")
             if key == "evolve.nudge_interval" and not 5 <= value <= 50:
                 raise VadeError("INVALID_ARGUMENT", "review interval must be 5 to 50 turns")
         if key == "llm.default_model":
@@ -1864,6 +2099,11 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             raise VadeError("CONFIRM_REQUIRED", f"{key}={value!r} needs confirm:true ({danger})")
         # Nested, always: `set_dotted` turns `a.b.c` into {"a": {"b": {"c": …}}}
         # because a flat dotted key is an unknown *section* to `load_config()`.
+        pending_restart = key in RESTART_LEGACY_WRITES
+        fallback = None
+        if pending_restart and not isinstance(ctx.app_config, Config):
+            loaded, source = ctx.restart_snapshot(key, leaf.get("default"))
+            fallback = (_restart_value(key, loaded, leaf), source)
         previous = ctx._config_overrides
         # Deep enough that the revert below really restores nested tables, and
         # cheap because every value here is already JSON-native.
@@ -1875,9 +2115,15 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         except OSError as exc:
             ctx._config_overrides = previous
             raise VadeError("INTERNAL", f"cannot persist {key}: {exc}") from None
-        # The running config follows every accepted write; `needs_restart` is
-        # what says whether the components have actually picked it up.
-        ctx.set_live(key, value)
+        if pending_restart:
+            # Older clients can still write the durable override for next
+            # startup; do not change the loaded value or its provenance.
+            if fallback is not None:
+                ctx._restart_fallback.setdefault(key, fallback)
+        else:
+            ctx.set_live(key, value)
+        if key in LIMIT_EDITOR or key in EVOLVE_CONTROLS:
+            ctx._limit_revisions[key] = secrets.token_hex(16)
         if key == MEMORY_INJECT:
             ctx._injection_revision = secrets.token_hex(16)
         if key in COMPACTION_EDITOR:
@@ -1891,13 +2137,23 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             pushed = await asyncio.gather(*pending, return_exceptions=True)
             wire_key = "evolve_enabled" if key == "evolve.enabled" else "nudge_interval"
             applied = applied and all(isinstance(keys, frozenset) and wire_key in keys for keys in pushed)
+        delivery = {}
+        if key in MODULE_LIMITS:
+            try:
+                applied = applied and await dispatch_limit(ctx._app, key, value)
+            except Exception:
+                # The override is durable. Do not misreport sending it, expose
+                # peer data, retry stale values or fail the saved write.
+                applied = False
+            delivery["delivery"] = "sent_unconfirmed" if applied else "not_sent"
         event = ctx.write_audit(
             kind="config.changed", status="ok", code=None, actor=actor_of(session),
             method="PUT /admin/api/config",
             extra={"key": key, "old": old, "new": value, "mode": mode, "applied": applied,
-                   "source": "overrides"},
+                   "source": "overrides", **delivery},
         )
         return JSONResponse({
+            **delivery,
             "applied": applied,
             "needs_restart": not applied,
             **_audit_payload(ctx, event),
@@ -2004,13 +2260,19 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         return JSONResponse({"ok": True})
 
     async def stream(request: Request) -> Response:
-        guard(request)
+        session = guard(request)
         last = request.headers.get("last-event-id")
         _ensure_status_listener()
 
         async def generator():
-            async for chunk in ctx.stream.events(last):
-                yield chunk
+            # Authentication at open is not a perpetual read grant. Check
+            # before each queued event, replay and heartbeat. Even an idle
+            # connection ends at the next ping after revocation or expiry.
+            async with aclosing(ctx.stream.events(last)) as source:
+                async for chunk in source:
+                    if ctx.sessions.resolve(session.token) is not session:
+                        return
+                    yield chunk
 
         return StreamingResponse(generator(), media_type="text/event-stream", headers={
             "Cache-Control": "no-store", "X-Accel-Buffering": "no", "Connection": "keep-alive",
@@ -2019,7 +2281,23 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
     async def login_page(request: Request) -> Response:
         dist = Path(static_dist) if static_dist else None
         if dist and (dist / "index.html").is_file():
-            return Response((dist / "index.html").read_text(encoding="utf-8"), media_type="text/html")
+            html = (dist / "index.html").read_text(encoding="utf-8")
+            # The same document goes from first-run setup to hash-routed login.
+            # Only a direct, trusted local navigation may receive the public
+            # admin identity. Locked setup, remote clients and static assets
+            # must not acquire an identity channel (FR-9.59).
+            host = request.headers.get("host")
+            fp8 = ctx.identity.fp8
+            if (request.scope.get("scheme") == "https"
+                    and host == ctx.config.admin_host and host in ctx.config.allowed_hosts
+                    and _loopback(request)
+                    and request.headers.get("origin") in (None, f"https://{host}")
+                    and request.headers.get("sec-fetch-site") in {"same-origin", "none"}
+                    and re.fullmatch(r"[0-9a-f]{16}", fp8)
+                    and html.count("</head>") == 1 and "vade-fp8" not in html):
+                tag = f'<meta name="vade-fp8" content="{fp8}" />'
+                html = html.replace("</head>", f"{tag}\n  </head>", 1)
+            return Response(html, media_type="text/html")
         return JSONResponse({
             "login": "POST /admin/api/login", "setup_required": not ctx.setup.initialized(),
             "fp8": ctx.identity.fp8 if _loopback(request) else None,
@@ -2060,8 +2338,11 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         Route("/admin/api/devices", add_device, methods=["POST"]),
         Route("/admin/api/devices/{id}/revoke", revoke_device, methods=["POST"]),
         Route("/admin/api/devices/ticket", device_ticket, methods=["POST"]),
+        Route("/admin/api/local-modules", list_local_modules, methods=["GET"]),
+        Route("/admin/api/local-modules/install", install_local_module, methods=["POST"]),
         Route("/admin/api/nodes", list_nodes, methods=["GET"]),
         Route("/admin/api/nodes/{id}", get_node, methods=["GET"]),
+        Route("/admin/api/nodes/{id}/governance", preview_node, methods=["GET"]),
         Route("/admin/api/nodes/{id}", patch_node, methods=["PATCH"]),
         Route("/admin/api/nodes/{id}/revoke", revoke_node, methods=["POST"]),
         Route("/admin/api/nodes/{id}/disconnect", disconnect_node, methods=["POST"]),
@@ -2078,7 +2359,7 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
     ])
     # Skills are C5b, implemented in `admin/skills.py`; they sit here rather
     # than in the 501 block below so every schema shape resolves to a handler.
-    routes.extend(skill_routes(ctx, guard, _json))
+    routes.extend(skill_routes(ctx, guard, _json, step_up))
     routes.extend([
         Route("/admin/api/stream", stream, methods=["GET"]),
         Route("/login", login_page, methods=["GET"]),
@@ -2181,7 +2462,7 @@ def _danger(key: str, value: Any, old: Any) -> str | None:
     if rule == "off" and value is False:
         return "turning evolution off stops new memories and proposals"
     if rule == "zero" and value == 0:
-        return "a zero budget stops generation for the rest of the day"
+        return "zero removes the Core token cap; local module limits still apply"
     if rule == "low" and value == 5:
         return "reviewing every 5 turns is the highest frequency and may increase cost"
     return None
@@ -2244,6 +2525,27 @@ def _apply_memory_injection(ctx: AdminContext, value: int) -> None:
     builder.apply_memory_limit(value)
 
 
+def _apply_catalog_limit(ctx: AdminContext, value: int) -> None:
+    from ..skill.loader import SkillLoader
+
+    config = getattr(ctx._app, "config", None)
+    loader = getattr(ctx._app, "skill_loader", None)
+    if (config is None or config is not ctx.app_config or config.get(CATALOG_LIMIT) != value
+            or not isinstance(loader, SkillLoader)):
+        raise VadeError("UNSUPPORTED", "no active skill catalog")
+    # Legacy render and the layered catalog both consult this field per turn.
+    loader.l0_token_budget = value
+
+
+def _module_limit_source(key: str) -> Callable[[AdminContext, Any], None]:
+    def require_source(ctx: AdminContext, value: Any) -> None:
+        config = getattr(ctx._app, "config", None)
+        if config is None or config is not ctx.app_config or config.get(key) != value:
+            raise VadeError("UNSUPPORTED", "no active source for this limit")
+
+    return require_source
+
+
 def _apply_compaction(ctx: AdminContext, _value: Any) -> None:
     from ..loop.context import ContextBuilder
 
@@ -2274,6 +2576,8 @@ def _apply_nudge_interval(ctx: AdminContext, value: Any) -> None:
 #: value. Module-owned token budgets still require a live consumer.
 HOT_APPLIERS: dict[str, Callable[["AdminContext", Any], None]] = {
     **{key: _apply_compaction for key in COMPACTION_EDITOR},
+    **{key: _module_limit_source(key) for key in MODULE_LIMITS},
+    CATALOG_LIMIT: _apply_catalog_limit,
     MEMORY_INJECT: _apply_memory_injection,
     "core.log_level": _apply_log_level,
     "evolve.enabled": _apply_evolve_enabled,

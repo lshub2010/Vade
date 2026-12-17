@@ -29,17 +29,35 @@ ARGS = ["--config", "test.toml", "--strict", "--no-pair-banner", "--bind", LOOPB
 # Socket I/O also fails independently of this hook. No remote address is bound.
 BEFORE_LISTEN = 83
 OFFLINE = """
+import asyncio
+from contextlib import ExitStack
 import sys
+from unittest.mock import patch
+
 def no_network(event, args):
     if event in ("socket.bind", "socket.connect", "socket.getaddrinfo"):
         raise AssertionError("offline preflight must not attempt network I/O")
-sys.addaudithook(no_network)
-import uvicorn
-from vade.__main__ import main
+
 def stop(*args, **kwargs):
     raise SystemExit(83)
-uvicorn.Config = stop
-raise SystemExit(main(sys.argv[1:]))
+
+with ExitStack() as stack:
+    if sys.platform == "win32":
+        # Windows implements the stdlib's private event-loop self-pipe over
+        # loopback. Initialize only that pipe before the strict I/O audit;
+        # reuse this loop for startup and cleanup, with no audit exemptions.
+        runner = stack.enter_context(asyncio.Runner())
+        stack.enter_context(patch.object(asyncio, "run", runner.run))
+    sys.addaudithook(no_network)
+    import uvicorn
+    from vade.__main__ import main
+    if sys.platform == "win32":
+        # Only this network-denied child with deliberately unreachable
+        # listener construction tests the post-guard setup state machine.
+        from vade import _startup_security as security
+        stack.enter_context(patch.object(security, "protect_process", return_value=None))
+    stack.enter_context(patch.object(uvicorn, "Config", stop))
+    raise SystemExit(main(sys.argv[1:]))
 """
 
 
@@ -56,6 +74,7 @@ def state(tmp_path):
 
 def _env(state):
     return {
+        **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
         "HOME": str(state),
         "PYTHONPATH": os.pathsep.join([str(ROOT / "core"), str(ROOT / "protocol/core/python")]),
         "PYTHONIOENCODING": "utf-8",
@@ -68,7 +87,7 @@ def _offline(state, host="0.0.0.0", *, pin=None):
         env["VADE_SETUP_TOKEN"] = pin
     proc = subprocess.run(
         [sys.executable, "-B", "-c", OFFLINE, *ARGS, "--admin-bind", host],
-        cwd=state, env=env, capture_output=True, text=True, timeout=30,
+        cwd=state, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
     )
     assert "Traceback" not in proc.stderr and "listeners up" not in proc.stdout
     if re.search(r"acs_[A-Za-z0-9_-]{43}", proc.stdout + proc.stderr):
@@ -79,7 +98,7 @@ def _offline(state, host="0.0.0.0", *, pin=None):
 def _rescue(state, *args, password=None):
     result = subprocess.run(
         [sys.executable, "-B", "-m", "vade", "admin", *args, "--data-dir", "./data"],
-        cwd=state, env=_env(state), input=password, capture_output=True, text=True, timeout=30,
+        cwd=state, env=_env(state), input=password, capture_output=True, text=True, encoding="utf-8", timeout=30,
     )
     assert result.returncode == 0
     return result.stdout

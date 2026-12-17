@@ -3,7 +3,7 @@
 The behaviours pinned here are the ones a reviewer cannot see by reading a
 single happy-path test:
 
-* a lookup must NOT run scrypt over the whole table (CPU/memory amplifier on an
+* a lookup must NOT run a KDF over the whole table (CPU/memory amplifier on an
   unauthenticated endpoint);
 * the pepper file is 0600 and survives a restart (index stability);
 * expired rows are removed by create/consume, and unbounded outstanding codes
@@ -59,7 +59,7 @@ def _valid_unknown(store: PairingStore) -> str:
 
 
 # ------------------------------------------------------------------ O(1) lookup
-def test_unknown_code_costs_zero_scrypt_and_known_code_costs_one(tmp_path, monkeypatch):
+def test_unknown_code_costs_zero_verifications_and_known_code_costs_one(tmp_path, monkeypatch):
     calls: list[str] = []
     real = pairing_module._verify
 
@@ -76,10 +76,10 @@ def test_unknown_code_costs_zero_scrypt_and_known_code_costs_one(tmp_path, monke
         with pytest.raises(VadeError) as miss:
             store.consume(_valid_unknown(store), Purpose.BROWSER, ip="127.0.0.1")
         assert miss.value.code == "CODE_INVALID"
-        assert calls == [], "a miss must be an index miss, not 8 scrypt runs"
+        assert calls == [], "a miss must be an index miss, not 8 KDF runs"
 
         assert store.consume(codes[3], Purpose.BROWSER, ip="127.0.0.1").purpose is Purpose.BROWSER
-        assert len(calls) == 1, "the hit gets exactly one scrypt confirmation"
+        assert len(calls) == 1, "the hit gets exactly one KDF confirmation"
     finally:
         store.close()
 

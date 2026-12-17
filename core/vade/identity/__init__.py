@@ -39,5 +39,6 @@ def install(app: Any) -> None:
     )
     app.pairing = PairingStore(
         data_dir / "pairing.sqlite3",
-        existing_fingerprint=lambda module_id, instance_id: app.whitelist.fingerprint_for(module_id, instance_id or "*"),
+        existing_fingerprint=app.whitelist.fingerprint_for,
+        core_public_key=app.identity.public_key,
     )

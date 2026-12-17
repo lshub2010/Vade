@@ -348,6 +348,8 @@ class Config:
     # Equal-valued overrides still win over the administrator's writable layer.
     env_keys: frozenset[str] = frozenset()
     cli_keys: frozenset[str] = frozenset()
+    toml_keys: frozenset[str] = frozenset()
+    loaded_override_keys: frozenset[str] = frozenset()
 
     # ---------------------------------------------------------------- access
     def get(self, dotted: str, default: Any = None) -> Any:
@@ -653,9 +655,42 @@ def _merge_plain(base: dict[str, Any], overlay: Mapping[str, Any]) -> None:
             base[key] = value
 
 
+def _override_path(
+    explicit: Path | str | None,
+    defaults_and_toml: Mapping[str, Any],
+    env: Mapping[str, Any],
+    cli: Mapping[str, Any],
+) -> Path:
+    """Pick the one admin file before merging its contents, not before knowing its root."""
+    if explicit is not None:
+        return Path(explicit)
+    for layer in (cli, env, defaults_and_toml):
+        core = layer.get("core")
+        if isinstance(core, Mapping) and "data_dir" in core:
+            root = core["data_dir"]
+            if not isinstance(root, str) or not root.strip():
+                raise ConfigError("core.data_dir", "expected a non-empty path", code="INVALID_ARGUMENT")
+            return Path(root) / "config.overrides.json"
+    raise ConfigError("core.data_dir", "missing data directory", code="INVALID_ARGUMENT")
+
+
+def _read_overrides(target: Path) -> Mapping[str, Any]:
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}  # First launch. Never try a lower-priority data directory.
+    except (OSError, ValueError):
+        # Do not disclose paths or configuration values in the startup error.
+        raise ConfigError("overrides", "cannot read configuration as UTF-8 JSON", code="INVALID_ARGUMENT") from None
+    if not isinstance(data, Mapping):
+        raise ConfigError("overrides", "root must be an object", code="INVALID_ARGUMENT")
+    return data
+
+
 def load_config(
     *,
     toml_path: Path | str | None = None,
+    require_toml: bool = False,
     overrides_path: Path | str | None = None,
     cli: Mapping[str, Any] | None = None,
     environ: Mapping[str, str] | None = None,
@@ -664,15 +699,32 @@ def load_config(
     schema = json.loads(Path(schema_path or SCHEMA_PATH).read_text(encoding="utf-8"))
     merged = _defaults(schema)
 
-    if toml_path is not None and Path(toml_path).exists():
+    # Maintenance with an explicit --config must open this exact file. Do
+    # not ignore a missing or unreadable path and initialize the default root.
+    if require_toml and toml_path is None:
+        raise ConfigError("core.toml", "configuration path required", code="INVALID_ARGUMENT")
+    toml: Mapping[str, Any] = {}
+    if toml_path is not None and (require_toml or Path(toml_path).exists()):
         with open(toml_path, "rb") as fh:
-            _deep_merge(merged, tomllib.load(fh), source="core.toml", schema=schema)
+            toml = tomllib.load(fh)
+            _deep_merge(merged, toml, source="core.toml", schema=schema)
 
-    overrides_target = Path(overrides_path or merged["core"]["data_dir"] + "/config.overrides.json")
-    if overrides_target.exists():
-        data = json.loads(overrides_target.read_text(encoding="utf-8"))
-        if not isinstance(data, Mapping):
-            raise ConfigError("overrides", "root must be an object", code="INVALID_ARGUMENT")
+    # Resolve the directory in C-18 order *without* merging env/CLI values
+    # early. Otherwise a moved instance reads a different directory's limits
+    # at startup than the admin plane writes to on the next management edit.
+    env_overlay = _from_env(schema, environ if environ is not None else os.environ)
+    overlay: dict[str, Any] = {}
+    for dotted, value in (cli or {}).items():
+        if value is None:
+            continue
+        node: MutableMapping[str, Any] = overlay
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})  # type: ignore[assignment]
+        node[parts[-1]] = value
+
+    data = _read_overrides(_override_path(overrides_path, merged, env_overlay, overlay))
+    if data:
         # Older admin builds wrote flat dotted keys (`policy.approval_timeout_s`).
         # Expand them HERE, before `_deep_merge` walks the schema: otherwise a
         # data dir written by that build can never start again (the merge
@@ -680,20 +732,10 @@ def load_config(
         data = _expand_dotted_overrides(data)
         _deep_merge(merged, data, source="overrides.json", schema=schema)
 
-    env_overlay = _from_env(schema, environ if environ is not None else os.environ)
     if env_overlay:
         _deep_merge(merged, env_overlay, source="env", schema=schema)
 
-    overlay: dict[str, Any] = {}
-    if cli:
-        for dotted, value in cli.items():
-            if value is None:
-                continue
-            node: MutableMapping[str, Any] = overlay
-            parts = dotted.split(".")
-            for part in parts[:-1]:
-                node = node.setdefault(part, {})  # type: ignore[assignment]
-            node[parts[-1]] = value
+    if overlay:
         _deep_merge(merged, overlay, source="cli", schema=schema)
 
     _check_secrets(merged, schema)
@@ -708,7 +750,10 @@ def load_config(
         _flatten(layer, "", names)
         return frozenset(names)
 
-    cfg = Config(values=merged, schema=schema, env_keys=keys_of(env_overlay), cli_keys=keys_of(overlay))
+    cfg = Config(
+        values=merged, schema=schema, env_keys=keys_of(env_overlay),
+        cli_keys=keys_of(overlay), toml_keys=keys_of(toml), loaded_override_keys=keys_of(data),
+    )
     _check_origins(cfg)
     # Schema bounds on individual numbers cannot express this relationship
     # and comparisons against NaN alone are not a finite-number check.

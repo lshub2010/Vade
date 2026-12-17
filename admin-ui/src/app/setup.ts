@@ -11,7 +11,8 @@
  * 误报成「连不上 core」。所以探测单独走 `redirect: 'manual'`。
  */
 
-import { ApiError, api, describeError } from './api';
+import { ApiError, api, describeError } from './api.ts';
+import { documentMode, unsupportedDocument } from './host.ts';
 import type { SetupInitializeResponse, SetupState, SetupUnlockResponse } from './types';
 
 /** `acs_` + base64url(32B) = 47 字符（core/vade/admin/setup_token.py）。 */
@@ -61,7 +62,9 @@ function messageOf(payload: unknown): string | null {
  * 调用方必须跳登录页 —— 已初始化的管理面不该留任何 setup 入口。
  */
 export async function probeSetup(signal?: AbortSignal): Promise<SetupProbe> {
+  if (unsupportedDocument || documentMode !== 'browser') throw new Error('请用系统浏览器进行首次配置。');
   const response = await fetch('/admin/setup', {
+    mode: 'same-origin',
     method: 'GET',
     headers: { Accept: 'application/json' },
     credentials: 'same-origin',

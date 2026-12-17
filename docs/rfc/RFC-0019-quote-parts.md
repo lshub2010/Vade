@@ -1,15 +1,22 @@
 ---
+rfc: RFC-0019
+number: RFC-0019
+title: Bounded quote replies
 status: proposed
-stage: opt-in working-tree preview; not approved, not registered as a frozen contract
+date: 2026-12-14
+owner: C2/C3
+stage: Implemented as a local candidate, not approved or published
+implements_contracts:
+  - schema/rpc.json@1.10.0
 ---
 
-# RFC-0019 draft: bounded quote replies (FR-8.30)
+# RFC-0019 · Bounded quote replies (FR-8.30)
 
-This is a reversible preview of the part deferred by RFC-0006 N6. **Not
-approved.** C-05 1.9.0, C-06 2.0.0 and their ledger are unchanged. If adopted,
-register an additive C-05 append (candidate 1.10.0) for the two optional attach
-fields and the new submit part. Do not reinterpret the existing four choices,
-grant new write access, or add a new JSON-RPC method.
+The optional part deferred by RFC-0006 N6 is registered in C-05 append 15.
+The four original choices remain the default. Only a successful per-sink
+handshake adds the leading part described in
+`ui/submit.params.content.x-vade.quote_v1` before validating the remaining
+ordinary parts. No new method or permission. **Not approved.**
 
 ## Negotiation and compatibility
 
@@ -59,15 +66,25 @@ Example content:
   Existing tail-only edit/regenerate rules still apply. In particular there is
   no new arbitrary history edit, branch or fetching of hidden messages.
 - The quote remains user-role data during model projection. No new C-06 event
-  is generated. A remote device uses the existing `turn.queued` pointer and a
-  fresh attach to obtain structured parts. A replay-only attach is not a
-  history snapshot. Drafts are local and must not be mixed across sessions.
+  is generated. A remote device without RFC-0022 uses the existing
+  `turn.queued` pointer and a fresh attach to obtain structured parts.
+  A replay-only attach is not a history snapshot. Drafts are local and must not be mixed across sessions.
 
 ## Evidence and release gate
 
 Tests: `core/tests/session/test_quote_after_edit.py` and
 `core/tests/e2e/test_ui_modules_ws.py` (isolated local socket). A published
-contract still needs approval, ledger registration, client compatibility and
+contract still needs approval, client compatibility and
 platform interaction checks. Removing the preview code after persisting
 messages requires a read-only projection for mixed attachments on old servers;
 do not downgrade such a store without preserving its quote snapshots.
+
+Quoted words are data, never invocation, suppression or skill-match signals.
+The same applies to attachment names. Only the text authored for this turn
+can activate or disable a skill; editing and regeneration preserve the boundary.
+
+| Acceptance | Local evidence |
+|---|---|
+| A1 Negotiation, exact snapshot, edit and legacy projection | `core/tests/session/test_quote_after_edit.py` |
+| A2 Socket interoperability | `core/tests/e2e/test_ui_modules_ws.py` |
+| A3 Skill isolation | `core/tests/integration/test_quote_skill_isolation.py` |

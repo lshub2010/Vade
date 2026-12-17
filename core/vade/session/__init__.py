@@ -247,6 +247,7 @@ def install(app: Any) -> Any:
         blob_store=BlobStore(data_dir / "blobs"),
         core_tools=core_tools,
         catalog=catalog_port,
+        result_observer=getattr(getattr(app, "event_bus", None), "evidence", None),
     )
     engine.context.apply_memory_limit(
         cfg.get("memory.session_inject_char_limit", engine.context.memory_budget.char_limit)
@@ -272,6 +273,8 @@ def install(app: Any) -> Any:
         hooks = []
         app.on_session_end = hooks
     log.set_session_end_hooks(hooks)
+    log.set_lifecycle_hooks(on_terminal=getattr(app, "on_turn_terminal", ()),
+                            on_delete=getattr(app, "on_session_delete", ()))
 
     rpc = SessionRPC(log, approval=lambda: getattr(app, "approval_port", None),
                      input_port=lambda: getattr(app, "input_port", None))

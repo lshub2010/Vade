@@ -28,7 +28,8 @@ import hashlib
 import json
 import os
 import time
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -53,6 +54,12 @@ class Entry:
     #: Raw X25519 public key, lowercase hex. `None` only for records written
     #: before this field existed (they can be revoked, not used for IK).
     public_key: str | None = None
+    #: New PSK-paired keys can only act as modules, never as UI principals.
+    #: Existing out-of-band enrollments retain their prior routing.
+    module_only: bool = False
+    #: Operator intent for this exact module instance. A disable is not a
+    #: revocation, and must survive a Core restart without starting a process.
+    module_disabled: bool = False
 
 
 def fp8_hex(public_key: bytes) -> str:
@@ -86,6 +93,18 @@ def _stored_key_is_consistent(public_key: str, fingerprint: str) -> bool:
     return _key_proves_fingerprint(raw, fingerprint)
 
 
+def _valid_ui_key(key: bytes) -> bool:
+    """A canonical, usable X25519 public key. Reject aliases and low order points."""
+    if not isinstance(key, bytes) or len(key) != PUBLIC_KEY_LEN or int.from_bytes(key, "little") >= 2**255 - 19:
+        return False
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    try:
+        X25519PrivateKey.generate().exchange(X25519PublicKey.from_public_bytes(key))
+    except ValueError:
+        return False
+    return True
+
+
 class Whitelist:
     def __init__(
         self,
@@ -96,6 +115,11 @@ class Whitelist:
         self._path = Path(path)
         self._on_revoke = on_revoke
         self._entries: dict[tuple[str, str], Entry] = {}
+        # Separate namespace: no UI key is ever a module/instance membership.
+        self._ui_keys: dict[str, bytes] = {}
+        # Disk precedes in-memory publication. Reads use immutable snapshots;
+        # admin revocation and data-loop pairing share the same write lock.
+        self._write_lock = threading.Lock()
         self._load()
 
     # ------------------------------------------------------------------ io
@@ -112,21 +136,38 @@ class Whitelist:
                 # handshake can ever authenticate. Never rewrite the pair —
                 # re-pairing is the only way back in.
                 continue
+            if type(item.get("module_only", False)) is not bool or type(item.get("module_disabled", False)) is not bool:
+                continue
             entry = Entry(
                 module_id=item["module_id"],
                 instance_id=item["instance_id"],
                 fingerprint=fingerprint,
                 added_at=float(item.get("added_at", 0)),
                 public_key=public_key,
+                module_only=item.get("module_only", False),
+                module_disabled=item.get("module_disabled", False),
             )
             self._entries[(entry.module_id, entry.instance_id)] = entry
+        ui = data.get("ui_devices")
+        if isinstance(ui, dict):
+            for fp, key in ui.items():
+                try:
+                    raw = bytes.fromhex(key)
+                except (TypeError, ValueError):
+                    continue
+                if (key == raw.hex() and _key_proves_fingerprint(raw, fp)
+                        and not self.devices_for_fingerprint(fp) and _valid_ui_key(raw)):
+                    self._ui_keys[fp] = raw
         try:
             os.chmod(self._path, 0o600)
         except OSError:  # pragma: no cover
             pass
 
-    def _flush(self) -> None:
+    def _flush(self, entries: dict[tuple[str, str], Entry], *, ui_keys: dict[str, bytes] | None = None) -> None:
+        if ui_keys is None:
+            ui_keys = self._ui_keys
         payload = {
+            **({"ui_devices": {fp: key.hex() for fp, key in sorted(ui_keys.items())}} if ui_keys else {}),
             "version": 1,
             "entries": [
                 {
@@ -135,8 +176,10 @@ class Whitelist:
                     "fingerprint": e.fingerprint,
                     "public_key": e.public_key,
                     "added_at": e.added_at,
+                    **({"module_only": True} if e.module_only else {}),
+                    **({"module_disabled": True} if e.module_disabled else {}),
                 }
-                for e in sorted(self._entries.values(), key=lambda x: (x.module_id, x.instance_id))
+                for e in sorted(entries.values(), key=lambda x: (x.module_id, x.instance_id))
             ],
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,10 +196,21 @@ class Whitelist:
             except OSError:  # pragma: no cover
                 pass
         os.replace(tmp, self._path)
+        self._entries = entries
+        self._ui_keys = ui_keys
 
     # ------------------------------------------------------------------ queries
     def allows(self, fingerprint: str) -> bool:
-        return any(e.fingerprint == fingerprint for e in self._entries.values())
+        return fingerprint in self._ui_keys or any(e.fingerprint == fingerprint for e in self._entries.values())
+
+    def ui_device_for_key(self, public_key: bytes | None) -> str | None:
+        if not isinstance(public_key, bytes):
+            return None
+        fp = fp8_hex(public_key)
+        return f"ui-{fp}" if self._ui_keys.get(fp) == public_key else None
+
+    def module_only(self, fingerprint: str) -> bool:
+        return any(e.module_only and e.fingerprint == fingerprint for e in self._entries.values())
 
     def devices_for_fingerprint(self, fingerprint: str) -> frozenset[str]:
         """Every `module#instance` this key is paired to (possibly empty).
@@ -186,6 +240,8 @@ class Whitelist:
         claims. `None` means "no pairing or no single answer" — callers must
         fail closed rather than invent an identity.
         """
+        if fingerprint in self._ui_keys:
+            return f"ui-{fingerprint}"
         names = self.devices_for_fingerprint(fingerprint)
         return next(iter(names)) if len(names) == 1 else None
 
@@ -198,13 +254,16 @@ class Whitelist:
         return fingerprints.pop() if len(fingerprints) == 1 else None
 
     def public_key_for(self, fingerprint: str) -> bytes | None:
+        ui_key = self._ui_keys.get(fingerprint)
+        if ui_key is not None:
+            return ui_key
         for entry in self._entries.values():
             if entry.fingerprint == fingerprint and entry.public_key:
                 return bytes.fromhex(entry.public_key)
         return None
 
     def candidate_keys(self) -> tuple[bytes, ...]:
-        """Every usable module public key, de-duplicated, stable order."""
+        """Every usable IK public key, de-duplicated, stable order."""
         keys: list[bytes] = []
         seen: set[str] = set()
         for entry in sorted(self._entries.values(), key=lambda x: (x.module_id, x.instance_id)):
@@ -212,6 +271,7 @@ class Whitelist:
                 continue
             seen.add(entry.public_key)
             keys.append(bytes.fromhex(entry.public_key))
+        keys.extend(sorted(self._ui_keys.values()))
         return tuple(keys)
 
     def entries(self) -> tuple[Entry, ...]:
@@ -225,6 +285,38 @@ class Whitelist:
         fingerprint must be `SHA-256(pub)[:16]` (a caller that passes a
         mismatched pair would otherwise store a key the peer cannot prove).
         """
+        with self._write_lock:
+            return self._add(module_id, instance_id, fingerprint, public_key, module_only=False)
+
+    def enroll_ui(self, public_key: bytes) -> str:
+        """Offline CLI only. No role inference or conversion from a module key."""
+        if not _valid_ui_key(public_key):
+            raise VadeError("INVALID_ARGUMENT", "expected a valid X25519 public key")
+        fp = fp8_hex(public_key)
+        with self._write_lock:
+            if self.devices_for_fingerprint(fp) or self._ui_keys.get(fp, public_key) != public_key:
+                raise VadeError("PERMISSION_DENIED", "key already bound in a different scope")
+            self._flush(self._entries, ui_keys={**self._ui_keys, fp: public_key})
+        return f"ui-{fp}"
+
+    def enroll_module(self, module_id: str, instance_id: str, public_key: bytes) -> Entry:
+        """One exact, non-UI identity. Never convert an existing legacy key."""
+        fingerprint = fp8_hex(public_key)
+        with self._write_lock:
+            return self._add(module_id, instance_id, fingerprint, public_key, module_only=True)
+
+    def _add(self, module_id: str, instance_id: str, fingerprint: str,
+             public_key: bytes | None, *, module_only: bool) -> Entry:
+        if fingerprint in self._ui_keys:
+            raise VadeError("PERMISSION_DENIED", "key belongs to a UI device")
+        for item in self._entries.values():
+            if item.fingerprint == fingerprint and (
+                item.module_only != module_only
+                or (module_only and (item.module_id != module_id or item.public_key != public_key.hex()))
+            ):
+                raise VadeError("PERMISSION_DENIED", "key already bound in a different scope")
+            if module_only and item.module_id == module_id and item.fingerprint != fingerprint:
+                raise VadeError("PERMISSION_DENIED", "module is already paired to another key")
         if public_key is not None:
             raw = bytes(public_key)
             if len(raw) != PUBLIC_KEY_LEN:
@@ -251,10 +343,27 @@ class Whitelist:
             fingerprint=fingerprint,
             added_at=time.time(),
             public_key=public_key.hex() if public_key is not None else (existing.public_key if existing else None),
+            module_only=module_only,
+            module_disabled=existing.module_disabled if existing is not None else False,
         )
-        self._entries[(module_id, instance_id)] = entry
-        self._flush()
+        self._flush({**self._entries, (module_id, instance_id): entry})
         return entry
+
+    def set_module_enabled(self, module_id: str, instance_id: str, fingerprint: str, enabled: bool) -> None:
+        """Persist only an exact existing enrollment. Never add or rebind a key."""
+        if type(enabled) is not bool:
+            raise VadeError("INVALID_ARGUMENT", "enabled must be a boolean")
+        with self._write_lock:
+            key = module_id, instance_id
+            entry = self._entries.get(key)
+            if entry is None or entry.fingerprint != fingerprint:
+                raise VadeError("PERMISSION_DENIED", "module enrollment changed")
+            if entry.module_disabled == (not enabled):
+                return
+            try:
+                self._flush({**self._entries, key: replace(entry, module_disabled=not enabled)})
+            except OSError:
+                raise VadeError("INTERNAL", "cannot persist module governance") from None
 
     def revoke(self, fingerprint: str) -> tuple[str, ...]:
         """Remove every entry with this key and close the live connections.
@@ -266,12 +375,14 @@ class Whitelist:
         `module_id#instance_id` names, the same tuple this method returns, so
         callers and the callback agree on one spelling of the device identity.
         """
-        removed = [key for key, entry in self._entries.items() if entry.fingerprint == fingerprint]
-        for key in removed:
-            del self._entries[key]
-        if removed:
-            self._flush()
-        removed_ids = tuple(f"{m}#{i}" for m, i in removed)
+        with self._write_lock:
+            removed = [key for key, entry in self._entries.items() if entry.fingerprint == fingerprint]
+            removed_ids = tuple(f"{m}#{i}" for m, i in removed)
+            if fingerprint in self._ui_keys:
+                self._flush(self._entries, ui_keys={fp: key for fp, key in self._ui_keys.items() if fp != fingerprint})
+                removed_ids = (f"ui-{fingerprint}",)
+            elif removed:
+                self._flush({k: entry for k, entry in self._entries.items() if entry.fingerprint != fingerprint})
         if self._on_revoke is not None:
             self._on_revoke(fingerprint, removed_ids)
         return removed_ids

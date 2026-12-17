@@ -7,7 +7,7 @@
  * - 可视化编码、边的状态全部来自 graph.ts，不在这里二次判断。
  */
 
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { ReactElement } from 'react';
 import {
   Background,
@@ -123,7 +123,7 @@ function Canvas({
   );
 }
 
-export function FlowCanvas(props: FlowCanvasProps): ReactElement {
+export const FlowCanvas = memo(function FlowCanvas(props: FlowCanvasProps): ReactElement {
   const count = props.items.length;
   return (
     <div className={count > 50 ? 'topo-canvas topo-no-flow' : 'topo-canvas'}>
@@ -132,4 +132,4 @@ export function FlowCanvas(props: FlowCanvasProps): ReactElement {
       </ReactFlowProvider>
     </div>
   );
-}
+});

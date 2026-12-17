@@ -1,6 +1,6 @@
 """`python -m vade admin <cmd>` — local-only recovery and trust commands.
 
-Eleven subcommands per 31-C5a §七之二. None of them make a remote call: they
+Local subcommands per 31-C5a §七之二 and RFC-0030. None of them make a remote call: they
 read/write `data/` directly, which is why they are the only way back in when
 every device is lost.
 
@@ -16,6 +16,7 @@ import base64
 import getpass
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -34,14 +35,23 @@ from ..audit.writer import AuditWriter
 __all__ = ["main", "build_parser"]
 
 
-def _data_dir(args: argparse.Namespace) -> Path:
-    if getattr(args, "data_dir", None):
-        return Path(args.data_dir)
+def _data_dir(args: argparse.Namespace, *, config_path: Path | str | None = None) -> Path:
+    root = getattr(args, "data_dir", None)
+    if root is not None:
+        if not root.strip():
+            raise SystemExit("admin: --data-dir requires a non-empty path")
+        return Path(root)
+    # Resolve the instance before taking a lock, reading stdin or creating
+    # files. A bad config must never turn a maintenance command into a write
+    # to a different instance under the current working directory.
     try:
-        cfg = load_config()
-        return Path(str(cfg.get("core.data_dir", "./data")))
-    except Exception:
-        return Path("./data")
+        cfg = load_config(toml_path=config_path, require_toml=config_path is not None)
+    except (OSError, ValueError, VadeError):
+        raise SystemExit("admin: cannot load Core configuration; check --config or specify --data-dir") from None
+    root = cfg.get("core.data_dir")
+    if not isinstance(root, str) or not root.strip():
+        raise SystemExit("admin: invalid core.data_dir")
+    return Path(root)
 
 
 def _audit(data_dir: Path, **event: Any) -> None:
@@ -81,13 +91,13 @@ def _common(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
     # Accept `--data-dir` both before and after the subcommand: C2's entry point
     # hands us the tokens after `admin`, so the common position is the second one.
     sp.add_argument("--data-dir", default=argparse.SUPPRESS,
-                    help="core data directory (default: core.toml)")
+                    help="explicit core data directory (takes precedence over the selected configuration)")
     return sp
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vade admin", description="Vade admin plane operations (local only)")
-    parser.add_argument("--data-dir", default=None, help="core data directory (default: core.toml)")
+    parser.add_argument("--data-dir", default=None, help="explicit core data directory")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add(name: str, help_text: str) -> argparse.ArgumentParser:
@@ -106,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
     tls.add_argument("--cert", required=True, help="PEM certificate path")
 
     # Rescue tools, not the user path: the App's QR is the normal way in.
+    trust_ui = add("trust-ui", "enrol a native UI Noise public key (offline; not an admin key)")
+    trust_ui.add_argument("--pubkey-file", required=True)
+    revoke_ui = add("revoke-ui", "remove a native UI Noise key while the core is stopped")
+    revoke_ui.add_argument("--id", required=True)
+
     trust = add("trust-key", "add a device key (rescue; normal path is the App's QR)")
     trust.add_argument("--pubkey-file", required=True)
     trust.add_argument("--label", default="rescue")
@@ -133,10 +148,10 @@ def _parse_ttl(text: str) -> int:
     return int(float(text))
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, config_path: Path | str | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
-    data_dir = _data_dir(args)
-    if args.command in {"init", "rotate-setup-token", "reset"}:
+    data_dir = _data_dir(args, config_path=config_path)
+    if args.command in {"init", "rotate-setup-token", "reset", "trust-ui", "revoke-ui"}:
         # Do not release after a probe: a core must not start during an offline mutation.
         with _hold_offline_lock(data_dir):
             return _dispatch(args, data_dir)
@@ -180,6 +195,39 @@ def _dispatch(args: argparse.Namespace, data_dir: Path) -> int:
         token = setup_token.rotate(data_dir)
         _audit(data_dir, kind="setup.token_rotated", status="ok", actor="cli")
         print(setup_token.mask(token))
+        return 0
+
+    if command in {"trust-ui", "revoke-ui"}:
+        from ..identity.whitelist import Whitelist
+
+        allowlist = Whitelist(data_dir / "identity" / "whitelist.json")
+        if command == "trust-ui":
+            with Path(args.pubkey_file).open("rb") as stream:
+                key = stream.read(67)
+            if not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", key):
+                raise SystemExit("admin: expected one lowercase hex X25519 public key")
+            device_id = allowlist.enroll_ui(bytes.fromhex(key.decode("ascii")))
+            kind = "device.added"
+        else:
+            device_id = args.id
+            if (not re.fullmatch(r"ui-[0-9a-f]{16}", device_id)
+                    or allowlist.device_for_fingerprint(device_id[3:]) != device_id):
+                raise SystemExit("admin: unknown native UI device")
+            # Retire tokens first: re-enrolling a removed key must never resurrect them.
+            db = data_dir / "blob.sqlite3"
+            if db.exists():
+                from ..blob.store import BlobStore
+
+                store = BlobStore(db)
+                try:
+                    store.revoke_device_tokens(device_id)
+                finally:
+                    store.close()
+            allowlist.revoke(device_id[3:])
+            kind = "device.revoked"
+        _audit(data_dir, kind=kind, status="ok", actor="cli",
+               extra={"device_id": device_id, "alg": "x25519", "scope": "native_ui"})
+        print(json.dumps({"device_id": device_id}))
         return 0
 
     if command == "trust-key":
@@ -240,26 +288,25 @@ def _dispatch(args: argparse.Namespace, data_dir: Path) -> int:
     if command == "reset-password":
         if not sys.stdin.isatty():
             raise SystemExit("reset-password needs a TTY")
-        _require_not_running(data_dir)
-        path = data_dir / "admin" / "admin.json"
-        if not path.exists():
-            raise SystemExit("not initialised")
-        first = getpass.getpass("new password: ")
-        second = getpass.getpass("repeat: ")
-        if first != second:
-            raise SystemExit("passwords do not match")
-        try:
-            validate_password(first)
-        except PasswordPolicyError as exc:
-            raise SystemExit(str(exc))
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        doc["password"] = hash_password(first)
-        doc["password_changed_at"] = time.time()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        _audit(data_dir, kind="admin.password_changed", status="ok", actor="cli")
+        from .setup import SetupService
+
+        with _hold_offline_lock(data_dir):
+            service = SetupService(data_dir, "127.0.0.1:8444", "")
+            if not service.initialized():
+                raise SystemExit("not initialised")
+            first = getpass.getpass("new password: ")
+            second = getpass.getpass("repeat: ")
+            if first != second:
+                raise SystemExit("passwords do not match")
+            try:
+                validate_password(first)
+            except PasswordPolicyError as exc:
+                raise SystemExit(str(exc))
+            expected = service.password_credential()
+            digest = hash_password(first)
+            del first, second
+            service.commit_password_change(digest, expected=expected)
+            _audit(data_dir, kind="admin.password_changed", status="ok", actor="cli")
         print("password changed; every session is invalid")
         return 0
 

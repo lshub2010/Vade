@@ -14,6 +14,7 @@ export interface ConfigMeta {
   hint?: string;
   unit?: string;
   group: ConfigGroup;
+  restartOnly?: boolean;
 }
 
 export const DEFAULT_MODEL_KEY = 'llm.default_model';
@@ -37,7 +38,7 @@ const META: Record<string, ConfigMeta> = {
   },
   'evolve.daily_token_budget': {
     label: '日 token 预算',
-    hint: '全局令牌桶，复盘 / 会话收尾 / 合并 / 技能进化共享。0 = 不限量（不推荐）。',
+    hint: '复盘、会话收尾与提案共用。0 表示取消内核上限，不会解除模块本地的预算限制。',
     unit: 'token',
     group: 'evolve',
   },
@@ -88,21 +89,30 @@ const META: Record<string, ConfigMeta> = {
     unit: 'token',
     group: 'memory',
   },
-  'memory.global_limit': {
-    label: '全局记忆上限',
-    hint: '容量配额。调小要先跑淘汰到水位并迁移，因此需重启后生效。',
-    unit: '条',
-    group: 'memory',
+  'memory.global_capacity': {
+    label: '全局记忆上限', unit: '条', group: 'memory', restartOnly: true,
   },
-  'memory.staging_ttl_days': {
-    label: 'staging 保留天数',
-    hint: '清理任务按天调度，热改会让已按旧 TTL 标记的行状态漂移，因此需重启。',
-    unit: '天',
-    group: 'memory',
+  'memory.ttl_days': {
+    label: '记忆保留天数', unit: '天', group: 'memory', restartOnly: true,
+  },
+  'memory.embedding_model': {
+    label: '记忆向量模型', group: 'memory', restartOnly: true,
+  },
+  'memory.embedding_dim': {
+    label: '记忆向量维度', group: 'memory', restartOnly: true,
+  },
+  'compaction.tail_mode': {
+    label: '上下文尾部模式', group: 'memory', restartOnly: true,
+  },
+  'skills.body_max_chars': {
+    label: '技能正文上限', unit: '字符', group: 'memory', restartOnly: true,
+  },
+  'skills.active_limit': {
+    label: '启用技能数量上限', unit: '个', group: 'memory', restartOnly: true,
   },
   'skills.l0_token_budget': {
     label: '技能目录预算',
-    hint: '下调立即按激活优先、hit_count 降序裁剪目录。',
+    hint: '下一轮优先保留已激活技能，其余按触发词命中数从高到低保留。不会删除技能。',
     unit: 'token',
     group: 'memory',
   },
@@ -175,7 +185,24 @@ export const READ_ONLY_MIRROR: ReadonlySet<string> = new Set([
 
 // The editor's policy ranges (§7.9) are narrower than older C-18 files.
 // C-16 ConfigItem.min/max are integers; ratio controls need decimal bounds.
+const LIMITS = new Map<string, readonly [number, number]>([
+  ['memory.recall_k_max', [1, 20]],
+  ['memory.recall_token_limit', [200, 2_000]],
+  ['evolve.flush_min_turns', [2, 20]],
+  ['evolve.session_char_limit', [600, 20_000]],
+  ['evolve.daily_token_budget', [0, 1_000_000]],
+  ['evolve.daily_budget_skills', [0, 20]],
+  ['evolve.session_budget_skills', [0, 3]],
+  ['skills.l0_token_budget', [1_000, 8_000]],
+]);
+
+export function isModuleLimit(key: string): boolean {
+  return LIMITS.has(key) && key !== 'skills.l0_token_budget';
+}
+
 export function policyRule(key: string) {
+  const limit = LIMITS.get(key);
+  if (limit) return { min: limit[0], max: limit[1], decimal: false };
   switch (key) {
     case 'memory.session_inject_char_limit': return { min: 600, max: 20_000, decimal: false };
     case 'compaction.threshold': return { min: 0.3, max: 0.9, decimal: true };
@@ -185,9 +212,34 @@ export function policyRule(key: string) {
   }
 }
 
+// FR-9.68: a stale or inconsistent write capability must not move these
+// settings into the editor. Never invent rows not sent by an older Core.
+export function isRestartRow(item: ConfigItem): boolean {
+  return item.mode === 'restart' || META[item.key]?.restartOnly === true;
+}
+
+// Visibility is independent of edit authority. Browser sessions and higher
+// priority overrides can still inspect the actual value and its provenance.
+export function isPolicyRow(item: ConfigItem): boolean {
+  return item.mode === 'hot' && !isRestartRow(item) && item.key !== DEFAULT_MODEL_KEY && !READ_ONLY_MIRROR.has(item.key);
+}
+
+export function isEvolveControl(key: string): boolean {
+  return key === 'evolve.enabled' || key === 'evolve.nudge_interval';
+}
+
 export function isEditable(item: ConfigItem): boolean {
+  if (isRestartRow(item)) return false;
+  if (item.source === 'env' || item.source === 'cli') return false;
+  if (isEvolveControl(item.key)) {
+    return item.mode === 'hot' && item.writable === true &&
+      ['default', 'core.toml', 'overrides'].includes(item.source) &&
+      (item.etag === undefined || (typeof item.etag === 'string' && /^"limit-v1-[0-9a-f]{32}"$/.test(item.etag))) &&
+      (item.key === 'evolve.enabled' ? typeof item.value === 'boolean' : Number.isInteger(item.value));
+  }
   if (policyRule(item.key)) {
-    const tag = item.key === 'memory.session_inject_char_limit'
+    const tag = LIMITS.has(item.key) ? /^"limit-v1-[0-9a-f]{32}"$/ :
+      item.key === 'memory.session_inject_char_limit'
       ? /^"inject-v1-[0-9a-f]{32}"$/ : /^"compact-v1-[0-9a-f]{32}"$/;
     return item.mode === 'hot' && item.writable === true &&
       ['default', 'core.toml', 'overrides'].includes(item.source) &&
@@ -225,7 +277,7 @@ export function sourceLabel(source: ConfigSource | string | undefined): string {
     case 'core.toml':
       return 'core.toml';
     case 'overrides':
-      return '本页覆盖（overrides.json）';
+      return '管理配置（config.overrides.json）';
     case 'env':
       return '环境变量';
     case 'cli':
@@ -234,7 +286,7 @@ export function sourceLabel(source: ConfigSource | string | undefined): string {
     case '':
       return '未提供';
     default:
-      return String(source);
+      return '来源未知';
   }
 }
 
@@ -254,6 +306,17 @@ export function formatConfigValue(item: ConfigItem): string {
   const value = item.value;
   if (item.key === DEFAULT_MODEL_KEY && value === '') return '按模型优先级自动选择';
   const meta = metaOf(item.key);
+  if (meta.restartOnly) {
+    if (item.key === 'memory.embedding_model') {
+      if (value === '') return '未指定';
+      return value === '[redacted]' ? '已配置（名称已隐藏）' : '未能核验';
+    }
+    if (item.key === 'compaction.tail_mode') {
+      return value === 'lean' || value === 'full' ? value : '未能核验';
+    }
+    const min = item.key === 'memory.ttl_days' ? 0 : item.key === 'skills.body_max_chars' ? 256 : 1;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) return '未能核验';
+  }
   if (typeof value === 'boolean') return value ? '开' : '关';
   if (typeof value === 'number') {
     return meta.unit ? `${formatNumber(value)} ${meta.unit}` : formatNumber(value);
@@ -292,13 +355,19 @@ export function validateNumber(item: ConfigItem, raw: string): { value?: number;
 /** An edit is still bound to the policy the operator actually saw. */
 export function policyWrite(
   item: ConfigItem, value: unknown, draftTag: string | undefined, readOnly: boolean,
+  confirmed = false,
 ) {
-  if (
-    readOnly || !policyRule(item.key) || !isEditable(item) ||
-    draftTag !== item.etag || typeof value !== 'number' ||
-    validateNumber(item, String(value)).value !== value
-  ) return null;
-  return { method: 'PUT' as const, ifMatch: draftTag, body: { key: item.key, value } };
+  if (readOnly || (!policyRule(item.key) && !isEvolveControl(item.key)) ||
+    !isEditable(item) || draftTag !== item.etag) return null;
+  if (item.key === 'evolve.enabled') {
+    if (typeof value !== 'boolean') return null;
+  } else if (typeof value !== 'number' || validateNumber(item, String(value)).value !== value) return null;
+  const requiresConfirmation = dangerOf(item.key, value) !== null && value !== item.value;
+  if (requiresConfirmation && !confirmed) return null;
+  return {
+    method: 'PUT' as const, ifMatch: draftTag,
+    body: { key: item.key, value, ...(requiresConfirmation ? { confirm: true } : {}) },
+  };
 }
 
 // ------------------------------------------------------------- 复盘成本估算

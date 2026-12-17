@@ -12,6 +12,7 @@ Rules (31-C5a §T2):
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from ..errors import VadeError
@@ -32,7 +33,7 @@ _GENERIC_TAILS = {"write", "delete", "forget", "exec", "shell"}
 def risk_floor(tool_id: str) -> str:
     bare = tool_id.rsplit("/", 1)[-1]
     tail = bare.rsplit("_", 1)[-1]
-    if bare in HIGH_FLOOR_TOOLS or tail in _GENERIC_TAILS:
+    if bare in HIGH_FLOOR_TOOLS or tail in _GENERIC_TAILS or "forget" in bare.split("_"):
         return "high"
     return "low"
 
@@ -57,22 +58,59 @@ class PolicyEngine:
 
     def __init__(
         self,
-        tool_risk: Mapping[str, str] | None = None,
+        tool_risk: Mapping[str, str | Mapping[str, str]] | None = None,
         *,
         medium_requires_approval: bool = False,
+        require_registration: bool = False,
+        live_risk: Callable[[str], str | None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._overrides: dict[str, str] = {}
+        self._registered: set[str] = set()
+        self._require_registration = require_registration
+        if tool_risk is not None and not isinstance(tool_risk, Mapping):
+            raise VadeError("INVALID_ARGUMENT", "policy.tool_risk must be a table")
         for key, value in (tool_risk or {}).items():
-            if str(value).lower() not in RISK_RANK:
-                raise VadeError("INVALID_ARGUMENT", f"policy.tool_risk[{key!r}] must be low|medium|high")
-            self._overrides[str(key)] = str(value).lower()
+            if isinstance(value, Mapping):
+                # C-18: the dotted module ID is one key, never a path. A
+                # sibling's tool with the same bare name gets no entry here.
+                if not isinstance(key, str) or len(key) > 128 or not re.fullmatch(
+                    r"[a-z][a-z0-9]*(?:\.[a-z][a-z0-9_-]*)+", key
+                ):
+                    raise VadeError("INVALID_ARGUMENT", "invalid policy.tool_risk module")
+                for tool, risk in value.items():
+                    if not isinstance(tool, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", tool):
+                        raise VadeError("INVALID_ARGUMENT", "invalid policy.tool_risk tool")
+                    self._store(f"{key}/{tool}", risk)
+                    self._registered.add(f"{key}/{tool}")
+            else:
+                # Preserve the in-process API used by existing embedders.
+                self._store(str(key), value)
         self.medium_requires_approval = medium_requires_approval
+        self._live_risk = live_risk
         self._clock = clock
 
+    def _store(self, key: str, value: str) -> None:
+        if not isinstance(value, str) or value.lower() not in RISK_RANK:
+            raise VadeError("INVALID_ARGUMENT", f"policy.tool_risk[{key!r}] must be low|medium|high")
+        previous = self._overrides.get(key, "low")
+        self._overrides[key] = max(previous, value.lower(), key=_rank)
+
     # ------------------------------------------------------------------ queries
-    def risk_of(self, tool_id: str, declared: str) -> str:
+    def configured_risk(self, tool_id: str, declared: str) -> str:
+        """Pure configured floor; called while the registry rebuilds its index."""
+        # design §7.9.1: a manifest is a declaration, not the operator's
+        # explicit trust decision. Only exact module/tool rows count. The
+        # built-ins live under reserved 'core/' (never a valid module ID).
+        if self._require_registration and not tool_id.startswith("core/") and tool_id not in self._registered:
+            return "high"
         return effective_risk(declared, tool_id, self._overrides)
+
+    def risk_of(self, tool_id: str, declared: str) -> str:
+        """Recheck the live registration even when a turn holds an older snapshot."""
+        configured = self.configured_risk(tool_id, declared)
+        live = self._live_risk(tool_id) if self._live_risk else None
+        return configured if live is None else max(configured, live, key=_rank)
 
     def requires_approval(self, risk: str) -> bool:
         rank = _rank(risk)

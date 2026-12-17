@@ -11,20 +11,20 @@
  * 3. 按 seq 去重：`<= appliedSeq` 丢弃（浏览器自动重连时服务端会重放 buffer）。
  * 4. 断线不清空画布：items 留着，只切 `live` 状态并显示横幅（T4）。
  *
- * 重连策略：EventSource 自己会重连，但它是固定 ~3s 且我们拿不到退避控制；T4 要求
- * 1s→30s 指数退避，所以 onerror 时主动 close，自己定时重开。代价是新连接不会带
- * `Last-Event-ID`（EventSource 无法设 header），因此每次重开前先做一次全量快照——
- * 这比 replay 更强：没有缺口。seq 去重只用于同一条连接内的重复投递。
+ * 浏览器使用同源 Cookie，WebView 使用登录时的内存 Bearer，不在 URL 中传凭据。
+ * 1s→30s 指数退避，每次开启新流后重取一次完整快照；流内按 seq 去重。
  *
  * 归并逻辑本身在 `./topologyStream`（纯函数、无 React/DOM），这里只负责连接、
  * 退避、副作用触发与 React state。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, api, describeError } from '../../app/api';
+import { readAdminEvents } from './readAdminEvents';
+import { ApiError, api, describeError, getAccessToken } from '../../app/api';
 import type { NodeListResponse, NodeView } from '../../app/types';
 import {
   applySnapshot,
+  applyStreamEvent,
   emptyStreamState,
   ingestStreamEvent,
   whitelistNode,
@@ -48,8 +48,9 @@ export interface TopologyApi {
   live: LiveStatus;
   /** 下一次重连的倒计时（秒）；不在重连中为 null。 */
   retryIn: number | null;
-  /** 启停状态不在 NodeView 白名单里，只能记我们自己操作成功的结果。 */
-  disabledIds: ReadonlySet<string>;
+  /** RFC-0025 独立治理状态。没有信息时保留未知，不从连接状态猜测。 */
+  enabledById: ReadonlyMap<string, boolean>;
+  governanceV2: boolean;
   markEnabled: (id: string, enabled: boolean) => void;
   reload: () => void;
   refreshNode: (id: string) => Promise<void>;
@@ -70,7 +71,9 @@ export function useTopology(): TopologyApi {
   const [error, setError] = useState('');
   const [live, setLive] = useState<LiveStatus>('idle');
   const [nextRetryAt, setNextRetryAt] = useState<number | null>(null);
-  const [disabledIds, setDisabledIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [governanceV2, setGovernanceV2] = useState(false);
+  const [enabledById, setEnabledById] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const localBuffer = useRef<ParsedEvent[] | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   // 倒计时需要一次心跳；只读这个值来触发重渲染。
   const [tick, setTick] = useState(0);
@@ -88,6 +91,7 @@ export function useTopology(): TopologyApi {
     streamRef.current = next;
     setById(next.byId);
     setEdgeStates(next.edgeStates);
+    setEnabledById(next.enabledById ?? new Map());
   }, []);
 
   const refreshNode = useCallback(
@@ -125,13 +129,11 @@ export function useTopology(): TopologyApi {
   );
 
   const markEnabled = useCallback((id: string, enabled: boolean): void => {
-    setDisabledIds((previous) => {
-      const next = new Set(previous);
-      if (enabled) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+    // A successful PATCH can race a GET snapshot even with SSE unavailable.
+    const event = { seq: null, type: 'node.upsert', data: { id, changes: { enabled } } };
+    localBuffer.current?.push(event);
+    commit(applyStreamEvent(streamRef.current, event).state);
+  }, [commit]);
 
   const scheduleRefresh = useCallback(
     (id: string): void => {
@@ -147,11 +149,10 @@ export function useTopology(): TopologyApi {
 
   useEffect(() => {
     let cancelled = false;
-    let source: EventSource | null = null;
+    let source: AbortController | null = null;
     let reconnectTimer: number | null = null;
     let pollTimer: number | null = null;
     let attempts = 0;
-    let openedOnce = false;
     /**
      * 在途快照。`buffered` 收集它发出之后才应用的增量事件——快照落地时要拿它们
      * 重放（P1-E：否则旧全量会把这段增量覆盖掉）。
@@ -177,10 +178,7 @@ export function useTopology(): TopologyApi {
 
     function closeSource(): void {
       if (!source) return;
-      source.onopen = null;
-      source.onmessage = null;
-      source.onerror = null;
-      source.close();
+      source.abort();
       source = null;
     }
 
@@ -198,11 +196,13 @@ export function useTopology(): TopologyApi {
       const buffered: ParsedEvent[] = [];
       const ticket = ++snapshotTicket;
       inFlight = { buffered };
+      localBuffer.current = buffered;
       try {
-        const data = await api<NodeListResponse>('/admin/api/nodes');
+        const data = await api<NodeListResponse>('/admin/api/nodes?governance_v1=1&governance_v2=1');
         if (cancelled) return false;
         // 期间又发了新的快照：以新的为准，这份结果扔掉。
         if (ticket !== snapshotTicket) return true;
+        if (data.governance_v2 === true) setGovernanceV2(true);
         const map: Record<string, NodeView> = {};
         for (const item of Array.isArray(data.items) ? data.items : []) {
           const node = whitelistNode(item);
@@ -210,7 +210,7 @@ export function useTopology(): TopologyApi {
         }
         const current = streamRef.current;
         const during = current.revision === issuedRevision ? [] : buffered;
-        commit(applySnapshot(current, map, during));
+        commit(applySnapshot(current, map, during, data.disabled_ids));
         setStatus('ready');
         setError('');
         return true;
@@ -224,6 +224,7 @@ export function useTopology(): TopologyApi {
         return false;
       } finally {
         if (inFlight !== null && inFlight.buffered === buffered) inFlight = null;
+        if (localBuffer.current === buffered) localBuffer.current = null;
       }
     }
 
@@ -243,9 +244,8 @@ export function useTopology(): TopologyApi {
 
     function scheduleReconnect(): void {
       attempts += 1;
-      // 从没连上过：大概率是 SSE 在这种会话形态下根本不通（webview 用 Bearer，
-      // EventSource 不能加 header），三次之后换轮询，至少画布还能更新。
-      if (!openedOnce && attempts >= POLL_FALLBACK_AFTER) {
+      // 流不可用或连续断开时退回真实快照，不让画布空白。
+      if (attempts >= POLL_FALLBACK_AFTER) {
         startPolling();
         return;
       }
@@ -287,27 +287,41 @@ export function useTopology(): TopologyApi {
       if (cancelled) return;
       closeSource();
       setLive('connecting');
-      const es = new EventSource('/admin/api/stream');
-      source = es;
-      es.onopen = () => {
-        if (cancelled) return;
-        attempts = 0;
-        openedOnce = true;
-        setLive('live');
-        setNextRetryAt(null);
-        // 快照与订阅之间有一个窗口：服务端对新订阅者从 head 起不回放，
-        // 窗口内发生的 node.remove 会静默丢失。订阅建立后再拉一次幂等快照收口。
-        void snapshot();
-      };
-      es.onmessage = (message: MessageEvent<string>) => {
-        if (cancelled) return;
-        handleEvent(message.data, message.lastEventId);
-      };
-      es.onerror = () => {
-        if (cancelled) return;
+      const current = new AbortController();
+      source = current;
+      const token = getAccessToken();
+      const fresh = () => !cancelled && source === current && !current.signal.aborted;
+      let watchdog = window.setTimeout(() => current.abort(), 30_000);
+      function resetWatchdog(): void {
+        window.clearTimeout(watchdog);
+        watchdog = window.setTimeout(() => current.abort(), 60_000);
+      }
+      // A dead peer may never send EOF. Bound both header and heartbeat waits;
+      // the next snapshot also handles expiry via the normal login path.
+      void readAdminEvents(token, current.signal, {
+        open() {
+          if (!fresh() || token !== getAccessToken()) { current.abort(); return; }
+          resetWatchdog();
+          streamRef.current = { ...streamRef.current, appliedSeq: 0 };
+          setLive('live');
+          setNextRetryAt(null);
+          // Capture changes between the initial list and establishing the stream.
+          void snapshot();
+        },
+        activity() {
+          if (!fresh() || token !== getAccessToken()) { current.abort(); return; }
+          attempts = 0;
+          resetWatchdog();
+        },
+        event(data, id) {
+          if (fresh()) handleEvent(data, id);
+        },
+      }).catch(() => undefined).finally(() => {
+        window.clearTimeout(watchdog);
+        if (cancelled || source !== current) return;
         closeSource();
         scheduleReconnect();
-      };
+      });
     }
 
     setStatus((current) => (current === 'ready' ? current : 'loading'));
@@ -320,6 +334,7 @@ export function useTopology(): TopologyApi {
 
     return () => {
       cancelled = true;
+      localBuffer.current = null;
       closeSource();
       clearReconnect();
       clearPoll();
@@ -360,7 +375,8 @@ export function useTopology(): TopologyApi {
     error,
     live,
     retryIn,
-    disabledIds,
+    enabledById,
+    governanceV2,
     markEnabled,
     reload,
     refreshNode,

@@ -165,6 +165,13 @@ def to_public_view(
     names = list(tool_names)
     health = getattr(record, "health", None)
     state = getattr(health, "value", health) or "unknown"
+    # C-08 keeps its existing five-state projection. A service can only
+    # downgrade its own live node, never hide a failed or rejected transport.
+    service = getattr(record, "service_health", None)
+    if state in ("online", "degraded") and service == "offline":
+        state = "offline"
+    elif state == "online" and service in ("degraded", "unknown"):
+        state = "degraded"
     node_id = getattr(record, "node_id", None) or f"{record.module_id}#{record.instance_id}"
     position = _placement(layout or {})
     return {
@@ -173,14 +180,14 @@ def to_public_view(
         "module_id": getattr(record, "module_id", None),
         "instance_id": getattr(record, "instance_id", None),
         "label": position.get("label") or getattr(record, "module_id", None),
-        "capabilities": capability_kinds(record),
+        "capabilities": [] if state == "pending" else capability_kinds(record),
         "state": state,
         "endpoint": sanitize_endpoint(getattr(record, "endpoint", None)),
         "protocol": "vade/v1",
         "version": getattr(getattr(record, "manifest", None), "version", None),
         "auth_mode": getattr(record, "auth_mode", None),
         "rtt_ms": getattr(record, "rtt_ms", None),
-        "last_seen": getattr(record, "last_frame_at", None),
+        "last_seen": getattr(record, "last_seen_epoch", None),
         "x": position.get("x"),
         "y": position.get("y"),
         "revoked": bool(revoked or state == "rejected"),

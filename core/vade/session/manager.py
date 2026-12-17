@@ -27,6 +27,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
+from weakref import WeakValueDictionary
 
 from ..errors import VadeError
 from ..logging import get_logger
@@ -343,6 +344,9 @@ class SessionLog:
         self._queues: dict[str, TurnQueue] = {}
         self._sinks: dict[str, dict[str, SinkWorker]] = {}
         self._emit_locks: dict[str, asyncio.Lock] = {}
+        # Serialize retries of exactly (session, client_msg_id) across any UI
+        # connection. No permanent state per message; active tasks own the lock.
+        self._submitting: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
         self._executor: Callable[[Turn, tuple[dict[str, Any], ...]], Awaitable[Any]] | None = None
         self._cancel_hook: Callable[[str], None] | None = None
         self._cancel_clear_hook: Callable[[str], None] | None = None
@@ -381,6 +385,10 @@ class SessionLog:
         #: only evidence is a socket that vanished.
         self.audit: Any = None
         self._closed = False
+        self._quiescing = False
+        self._end_locks: dict[str, asyncio.Lock] = {}
+        self._terminal_hooks: Sequence[Any] = ()
+        self._delete_hooks: Sequence[Any] = ()
         #: `app.on_session_end` hooks (C3d's `session.closed` beat, C5a's grant
         #: cleanup). Stored by REFERENCE: components append after this install.
         self._session_end_hooks: list[Any] = []
@@ -426,6 +434,22 @@ class SessionLog:
         kept by reference, not copied: `skill`/`subagents` may append later.
         """
         self._session_end_hooks = hooks  # type: ignore[assignment]
+
+    def set_lifecycle_hooks(self, *, on_terminal: Sequence[Any], on_delete: Sequence[Any]) -> None:
+        """Post-commit notifications. Hooks may enqueue work but never do IO here."""
+        self._terminal_hooks = on_terminal
+        self._delete_hooks = on_delete
+
+    @staticmethod
+    def _notify(hooks: Sequence[Any], session_id: str) -> None:
+        for callback in tuple(hooks):
+            try:
+                callback(session_id)
+            except Exception as exc:
+                # A subscriber failure cannot undo a committed turn or delete.
+                log.warning("session notification failed", extra={
+                    "code": "INTERNAL", "session_id": session_id, "msg": type(exc).__name__,
+                })
 
     # ------------------------------------------------------------------ sessions
     def create_session(self, *, session_id: str | None = None, title: str | None = None) -> Session:
@@ -514,6 +538,37 @@ class SessionLog:
         await self._emit_meta_updated(session_id, by)
         return self._require_session(session_id)
 
+    async def _finish_idle(self, session_id: str) -> None:
+        """End an idle session before persisting its close or hard deletion.
+
+        An as-yet unconsumed enqueue claim is a live turn. Mark the end before
+        any hook can yield, so a concurrent writer cannot re-open this queue.
+        """
+        session = self._require_session(session_id)
+        queue = self._queues.get(session_id)
+        if queue is not None and not queue.is_idle():
+            raise VadeError(
+                "INVALID_ARGUMENT", "stop all queued or running turns before ending the session",
+                data={"reason": "turn_active", "turn_id": queue.state().get("running")},
+            )
+        if queue is not None:
+            # For an idle queue this sets _stopped without yielding.
+            await queue.shutdown()
+        if session.state == "open":
+            await self._end_session(session_id)
+
+    async def close_session(self, session_id: str, *, by: str = "user") -> Session:
+        """RFC-0021: explicitly and permanently close; retain searchable history."""
+        self._require_session(session_id)
+        async with self._end_locks.setdefault(session_id, asyncio.Lock()):
+            session = self._require_session(session_id)
+            if session.state == "closed":
+                return session
+            await self._finish_idle(session_id)
+            self.store.close_session(session_id)
+            await self._emit_meta_updated(session_id, by)
+            return self._require_session(session_id)
+
     async def delete_session(self, session_id: str, *, by: str = "user") -> None:
         """`session/delete`: hard-delete (§8.2), refuse while turns are live.
 
@@ -531,22 +586,13 @@ class SessionLog:
         answers `turn_active` instead.
         """
         self._require_session(session_id)
-        queue = self._queues.get(session_id)
-        if queue is not None:
-            if not queue.is_idle():
-                raise VadeError(
-                    "INVALID_ARGUMENT",
-                    "session has queued or running turns; stop them before deleting",
-                    data={"reason": "turn_active", "turn_id": queue.state().get("running")},
-                )
-            # Stop the queue BEFORE the rows go. `shutdown()` is the queue's
-            # terminal path and sets `_stopped` on its first line, so nothing
-            # can announce a `turn.started` into tables that are about to
-            # vanish; for the idle queue the guard just proved, it finalizes
-            # nothing and completes without yielding — which is what keeps
-            # this check-then-delete atomic against a concurrent submit.
-            await queue.shutdown()
-        self.store.delete_session(session_id)
+        async with self._end_locks.setdefault(session_id, asyncio.Lock()):
+            # C3 close hooks need the final turns before the foreign-key cascade.
+            # Invalidate replay immediately after commit, before yielding.
+            await self._finish_idle(session_id)
+            self.store.delete_session(session_id)
+            self._notify(self._delete_hooks, session_id)
+        self._end_locks.pop(session_id, None)
         # Truth first, then the announcement: persist-then-broadcast (§6.2).
         await self._fanout_session_list_changed(session_id, "removed", by=by)
         await self.detach(session_id)
@@ -714,6 +760,7 @@ class SessionLog:
         turns: Sequence[Turn] = (),
         message_updates: Sequence[tuple[str, str | None]] = (),
         coalesce: bool = False,
+        _before_append: Callable[[], None] | None = None,
     ) -> Event | None:
         """Allocate seq, persist (turns + messages + event), replay, broadcast.
 
@@ -724,7 +771,7 @@ class SessionLog:
         """
         events = await self.emit_batch(
             session_id, [(event_type, payload)], messages=messages, turns=turns,
-            message_updates=message_updates, coalesce=coalesce,
+            message_updates=message_updates, coalesce=coalesce, _before_append=_before_append,
         )
         return events[0] if events else None
 
@@ -737,6 +784,7 @@ class SessionLog:
         turns: Sequence[Turn] = (),
         message_updates: Sequence[tuple[str, str | None]] = (),
         coalesce: bool = False,
+        _before_append: Callable[[], None] | None = None,
     ) -> list[Event]:
         """Persist several events (strict seq order) in the SAME transaction.
 
@@ -751,6 +799,11 @@ class SessionLog:
         kept: list[tuple[str, dict[str, Any]]] = []
         for event_type, payload in events:
             body = dict(payload or {})
+            if event_type == "turn.queued":
+                # RFC-0022: a body is a per-sink projection, never a field
+                # an internal emitter may carry into durable or replay rows.
+                body.pop("user_message", None)
+                body.pop("user_message_truncated", None)
             if event_type in TOMBSTONED_EVENTS and body.get("turn_id") in self._terminal:
                 continue  # tombstone: the turn is closed, drop the late write
             kept.append((event_type, body))
@@ -763,6 +816,9 @@ class SessionLog:
             return []
 
         async with self._emit_lock(session_id):
+            # No suspension between current authority and durable store append.
+            if _before_append is not None:
+                _before_append()
             sequenced = getattr(self.store, "append_sequenced", None)
             if sequenced is not None:
                 # One transaction per batch: the store allocates the seqs of
@@ -803,8 +859,25 @@ class SessionLog:
             for event in stamped:
                 self.replay.add(event)
             self._track(stamped)
+            if any(event.type in TERMINAL_EVENT_TYPES for event in stamped):
+                self._notify(self._terminal_hooks, session_id)
             for event in stamped:
-                await self._broadcast(session_id, event)
+                message = None
+                if (event.type == "turn.queued" and
+                        event.payload.get("reason") in (REASON_SUBMIT, REASON_EDIT)):
+                    # Take the exact input from this committed transaction.
+                    # No history scan or second attach is needed. As in
+                    # append_sequenced, the batch's FIRST seq anchors the row.
+                    for candidate in messages:
+                        if (candidate.session_id == session_id and candidate.role == "user"
+                                and candidate.id == event.payload.get("user_message_id")
+                                and candidate.turn_id == event.payload.get("turn_id")
+                                and not candidate.tool_calls and not candidate.partial
+                                and any(t.session_id == session_id and t.id == candidate.turn_id
+                                        and t.user_message_id == candidate.id for t in turns)):
+                            message = replace(candidate, seq=stamped[0].seq)
+                            break
+                await self._broadcast(session_id, event, message=message)
             return stamped
 
     def _track(self, events: Sequence[Event]) -> None:
@@ -831,7 +904,47 @@ class SessionLog:
     def is_terminal(self, turn_id: str) -> bool:
         return turn_id in self._terminal
 
-    async def _broadcast(self, session_id: str, event: Event) -> None:
+    @staticmethod
+    def _queued_user_wire(wire: dict[str, Any], message: Message, *,
+                          quote_v1: bool) -> dict[str, Any]:
+        """RFC-0022: a bounded per-format copy, not an additional durable event."""
+        def size(params: dict[str, Any]) -> int:
+            return _wire_size({"jsonrpc": "2.0", "method": "event", "params": params})
+
+        payload = dict(wire["payload"])
+        out = {**wire, "payload": payload}
+        if size(out) > MAX_REPLY_BYTES:
+            # A legacy caller may use virtually the entire frame for the
+            # optional client id. Never crop it into another idempotency key.
+            payload.pop("client_msg_id", None)
+        row = message.to_snapshot(quote_v1=quote_v1)
+        payload["user_message"] = row
+        if size(out) <= MAX_REPLY_BYTES:
+            return out
+        # No partial file descriptors, quote references or split code points.
+        # A projection is display-only; a fresh snapshot is authoritative.
+        row.pop("parts", None)
+        payload["user_message_truncated"] = True
+        text = row["content"]
+        if size(out) <= MAX_REPLY_BYTES:
+            return out
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            row["content"] = text[:mid]
+            if size(out) <= MAX_REPLY_BYTES:
+                low = mid
+            else:
+                high = mid - 1
+        if low:
+            row["content"] = text[:low]
+        else:
+            payload.pop("user_message")
+            payload.pop("user_message_truncated")
+        return out
+
+    async def _broadcast(self, session_id: str, event: Event, *,
+                         message: Message | None = None) -> None:
         """Fan one committed event out to every sink of THIS session.
 
         `SinkWorker.offer` returning `False` is an outcome, not noise: the
@@ -841,8 +954,17 @@ class SessionLog:
         `_sink_overflowed` has closed its socket with 1013.
         """
         wire = event.to_wire()
+        projections: dict[bool, dict[str, Any]] = {}
         for worker in list(self._sinks.get(session_id, {}).values()):
-            if not worker.offer(wire):
+            outgoing = wire
+            if message is not None and getattr(worker.sink, "queued_user_v1", False) is True:
+                structured = getattr(worker.sink, "quote_v1", False) is True
+                if structured not in projections:
+                    projections[structured] = self._queued_user_wire(
+                        wire, message, quote_v1=structured,
+                    )
+                outgoing = projections[structured]
+            if not worker.offer(outgoing):
                 log.warning("sink refused a frame", extra={
                     "code": None, "msg": f"session={session_id} sink={worker.sink_id[:8]} "
                                           f"overflowed={worker.overflowed}"})
@@ -922,7 +1044,14 @@ class SessionLog:
             # client believed it had caught up and the history was gone for
             # good. A backlog that cannot fit behind live traffic is answered
             # with a snapshot instead — slower, but never lossy.
-            if replay_frames <= self._sink_queue - ATTACH_REPLAY_RESERVE:
+            # The journal deliberately stores pointers only. A peer that
+            # missed a new user input needs an authoritative bounded snapshot,
+            # not a successful cursor replay with a silent hole in history.
+            missed_input = getattr(sink, "queued_user_v1", False) is True and any(
+                event.type == "turn.queued" and event.payload.get("reason") != REASON_REGENERATE
+                for event in replay_events
+            )
+            if not missed_input and replay_frames <= self._sink_queue - ATTACH_REPLAY_RESERVE:
                 worker = self._register_sink(session_id, sink)
                 # Replay first, on the same per-connection queue as live events,
                 # so the sink can never observe `session.attached` before the
@@ -947,7 +1076,7 @@ class SessionLog:
                         {
                             "session_id": session_id,
                             "from_seq": last_seq + 1,
-                            "state": "open",
+                            "state": self._require_session(session_id).state,
                             "snapshot": False,
                             "replay_count": len(replay_events),
                         },
@@ -1621,6 +1750,11 @@ class SessionLog:
         hand the claim back with `queue.release(claim)`, or that slot is lost
         for the life of the queue.
         """
+        # Last check before the durable claim. Submit can yield while
+        # checking usage; a close/delete may have finished in the meantime.
+        if self._quiescing or session_id in self._ended or self._require_session(session_id).state != "open":
+            raise VadeError("READ_ONLY_SESSION", "this session has ended",
+                            data={"reason": "session_closed"})
         queue = self._queue(session_id)
         claim = queue.claim()
         if claim is None:
@@ -1704,6 +1838,7 @@ class SessionLog:
         *,
         device_id: str | None = None,
         quote_v1: bool = False,
+        before_commit: Callable[[], None] | None = None,
     ) -> tuple[Turn, int]:
         """Store a user message and queue its turn (RFC-0004 §6.4, in order).
 
@@ -1721,7 +1856,19 @@ class SessionLog:
                 "INVALID_ARGUMENT", "client_msg_id is required", data={"field": "client_msg_id"}
             )
         blocks = require_shape(content)
+        key = (session_id, client_msg_id)
+        lock = self._submitting.get(key)
+        if lock is None:
+            self._submitting[key] = lock = asyncio.Lock()
+        async with lock:
+            if before_commit is not None:
+                before_commit()  # also guard idempotent replies after waiting
+            return await self._submit(session_id, blocks, client_msg_id, device_id, quote_v1, before_commit)
 
+    async def _submit(
+        self, session_id: str, blocks: Sequence[Mapping[str, Any]], client_msg_id: str,
+        device_id: str | None, quote_v1: bool, before_commit: Callable[[], None] | None,
+    ) -> tuple[Turn, int]:
         # 2. Idempotency BEFORE validation. A retry of the same submit must
         #    return the original turn even if a TTL expired or the effective
         #    model changed in between — otherwise the retry "fixes" itself into
@@ -1738,6 +1885,8 @@ class SessionLog:
             # and the ledger is trustworthy. Already-queued turns are never
             # retracted (the refusal is for NEW submissions only).
             decision = await self.usage.gate(self._require_session(session_id))
+            if before_commit is not None:
+                before_commit()
             if not decision.get("allowed", True):
                 raise VadeError(
                     decision.get("code") or "BUDGET_EXCEEDED",
@@ -1819,6 +1968,7 @@ class SessionLog:
                 # Turn row + user message + event in one transaction: a crash
                 # after `turn.queued` must never lose the message it announced.
                 turns=[turn],
+                **({"_before_append": before_commit} if before_commit is not None else {}),
             )
         except BaseException:
             # The turn never reached the queue, so its claim goes back: a lost
@@ -2331,6 +2481,25 @@ class SessionLog:
         if q is not None:
             await asyncio.wait_for(q.drain(), timeout)
 
+    async def quiesce(self) -> None:
+        """Finish active queues and emit closing beats while transports live.
+
+        A process stop ends the runtime, not the user's persistent history.
+        Only an explicit session/close permanently changes the stored state.
+        """
+        if self._quiescing:
+            return
+        self._quiescing = True
+        session_ids = list(dict.fromkeys([*self._queues, *self._sinks]))
+        for q in list(self._queues.values()):
+            await q.shutdown()
+        for session_id in session_ids:
+            if session_id in self._ended:
+                continue
+            session = self.get_session(session_id)
+            if session is not None and session.state == "open":
+                await self._end_session(session_id)
+
     async def close(self) -> None:
         """End every turn and session this process owns, then stop the machinery.
 
@@ -2359,11 +2528,7 @@ class SessionLog:
         if self._closed:
             return
         self._closed = True
-        session_ids = list(dict.fromkeys([*self._queues, *self._sinks]))
-        for q in list(self._queues.values()):
-            await q.shutdown()
-        for session_id in session_ids:
-            await self._end_session(session_id)
+        await self.quiesce()
         for session_id in list(self._sinks):
             await self.detach(session_id)
         # The store goes last, it is what everything above wrote through. Its

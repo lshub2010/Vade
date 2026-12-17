@@ -40,3 +40,35 @@ def test_all_four_spellings_derive_one_psk():
 def test_bad_code_shape_is_rejected():
     with pytest.raises(ValueError):
         derive_psk("nope", b"\x00" * 32)
+
+
+@pytest.mark.parametrize("url", [
+    "ws://localhost:8443/ws", "wss://name@localhost/ws", "wss://localhost/ws?x=1",
+    "wss://localhost/ws#fragment", "wss://localhost/path", "wss://localhost/ws?",
+])
+def test_first_pairing_requires_direct_wss_only(url):
+    from vade_sdk.transport import _pair_url, TransportError
+    with pytest.raises(TransportError):
+        _pair_url(url)
+    assert _pair_url("wss://localhost:8443/ws") == "wss://localhost:8443/ws/module-pair/v1"
+
+
+def test_first_pairing_does_not_overwrite_configured_or_saved_identity(tmp_path, monkeypatch):
+    from vade_sdk.transport import _matching_pin, save_core_pin, TransportError
+
+    monkeypatch.setenv("VADE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("CORE_PUBLIC_KEY", raising=False)
+    public, other = bytes(range(32)), bytes(range(32, 64))
+    assert not _matching_pin(None, public)
+    save_core_pin(None, public, only_new=True)
+    assert _matching_pin(None, public)
+    with pytest.raises(FileExistsError):
+        save_core_pin(None, other, only_new=True)
+    monkeypatch.setenv("CORE_PUBLIC_KEY", other.hex())
+    for key in (public, other):
+        with pytest.raises(TransportError):
+            _matching_pin(None, key)
+    monkeypatch.delenv("CORE_PUBLIC_KEY")
+    (tmp_path / "core_pin.json").write_text("not-json")
+    with pytest.raises(TransportError):
+        _matching_pin(None, public)

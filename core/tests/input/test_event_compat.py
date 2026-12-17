@@ -111,7 +111,7 @@ def test_a_client_that_validates_states_still_never_disconnects(tmp_path):
 
 def test_schema_and_enum_pin_the_widening():
     data = json.loads(SCHEMA.read_text(encoding="utf-8"))
-    assert data["version"] == "2.0.0"
+    assert data["version"] == "2.4.0"
     assert "waiting_input" in data["turn_states"]
     assert set(data["events"]["turn.state"]["enum"]) == set(data["turn_states"])
     assert {"turn.input_required", "turn.input_resolved"} <= set(data["events"])

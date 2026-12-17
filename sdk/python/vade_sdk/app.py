@@ -22,8 +22,12 @@ import re
 import signal
 import sys
 import traceback
+from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from ._lifecycle import (
+    CALLBACK_LINK, call_slot, callback_mutation, observe_outcome, retire_callbacks, wait_callback_grace,
+)
 from .errors import ToolError
 from .logging import JsonLogger
 from .spec import MAX_TOOLS, RISKS, TIMEOUT_MS_MAX, TIMEOUT_MS_MIN, ToolSpec, validate_args
@@ -58,6 +62,14 @@ _CALL_CONTEXT: contextvars.ContextVar[Mapping[str, Any]] = contextvars.ContextVa
 def current_call_context() -> Mapping[str, Any]:
     """The context core attached to the current tool call, or `{}`."""
     return _CALL_CONTEXT.get()
+
+
+@dataclass(slots=True)
+class _AdmittedCall:
+    owner: asyncio.Task[Any] | None
+    is_async: bool
+    worker: asyncio.Future[Any] | None = None
+    cancelled: bool = False
 
 
 class ModuleApp:
@@ -149,8 +161,8 @@ class ModuleApp:
         self._transport: Any = None  # set by transport.serve()
         self._draining = False
         self._inflight = 0
-        self._cancelled: set[str] = set()
-        self._tasks: dict[str, asyncio.Future[Any]] = {}
+        # Only admitted calls (including semaphore waiters) own a slot here.
+        self._tasks: dict[str | tuple[object, str], _AdmittedCall] = {}
         self._semaphore: asyncio.Semaphore | None = None
         self._exit_code = 0
         self._stopped: asyncio.Event | None = None
@@ -178,8 +190,25 @@ class ModuleApp:
         self._subscribe_lock = asyncio.Lock()
         self._event_enabled = True
         self._subscription_generation = 0
+        # Optional service signal for the next authenticated heartbeat. Never
+        # run a module callback (or an upstream probe) in the heartbeat task.
+        self._service_health: str | None = None
+
+    @callback_mutation
+    def set_service_health(self, status: str) -> "ModuleApp":
+        """Report this instance's service availability without disconnecting.
+
+        The next heartbeat sends just the enum, never exception text or a
+        target instance. Not calling this method preserves the legacy frame.
+        The signal changes the topology display, not grants or tool routing.
+        """
+        if not isinstance(status, str) or status not in {"ok", "degraded", "offline", "unknown"}:
+            raise ValueError("service health must be ok, degraded, offline or unknown")
+        self._service_health = status
+        return self
 
     # ---------------------------------------------------------- private RPC
+    @callback_mutation
     def on_rpc(self, method: str, handler: Callable[[Mapping[str, Any]], Any]) -> "ModuleApp":
         """Register a non-tool RPC handler (for example `memory/read_session`).
 
@@ -196,7 +225,14 @@ class ModuleApp:
 
     async def dispatch_rpc(self, method: str, params: Any = None) -> Any:
         """Dispatch one private RPC or raise `ToolError(NOT_FOUND)`."""
+        self._require_callback_link()
         handler = self._rpc_handlers.get(method)
+        if method in ("state/get", "page/get"):
+            if not self._ui_pages:
+                # Keep the local dispatch contract for unconfigured modules.
+                raise ToolError("NOT_FOUND", "no page declared")
+            from ._pages import dispatch
+            return await dispatch(self._ui_pages, method, params, handler)
         if handler is None:
             raise ToolError("NOT_FOUND", f"module {self.module_id!r} has no private RPC {method!r}")
         payload = params if isinstance(params, Mapping) else {}
@@ -205,6 +241,7 @@ class ModuleApp:
             result = await result
         return result
 
+    @callback_mutation
     def on_config(self, handler: Callable[[int, Mapping[str, Any]], Any]) -> "ModuleApp":
         """Register a `module/config` handler: `handler(revision, values)`.
 
@@ -225,6 +262,10 @@ class ModuleApp:
         unwind into the transport's read loop: it is logged and reported as
         `handler_error`, and the module keeps running on its previous config.
         """
+        try:
+            self._require_callback_link()
+        except ToolError:
+            return {"applied": False, "reason": "connection_closed"}
         payload = dict(values) if isinstance(values, Mapping) else {}
         if self._config_handler is None:
             # RFC-0018 §6 A7: a module without `on_config` must not crash, and the
@@ -233,10 +274,13 @@ class ModuleApp:
             # that a config went nowhere.
             self.log.info("config.ignored", code=None, reason="no_handler", revision=revision)
             return {"applied": False, "reason": "no_handler"}
+        from .transport import _bind_config_callback
+
         try:
-            result = self._config_handler(int(revision), payload)
-            if inspect.isawaitable(result):
-                result = await result
+            with _bind_config_callback(self, revision, values, payload):
+                result = self._config_handler(int(revision), payload)
+                if inspect.isawaitable(result):
+                    result = await result
         except Exception as exc:  # noqa: BLE001 - see the docstring
             self.log.warning(
                 "config handler failed",
@@ -247,6 +291,17 @@ class ModuleApp:
             return {"applied": False, "reason": "handler_error"}
         return {"applied": bool(result)} if result is not None else {"applied": True}
 
+    def _require_callback_link(self) -> None:
+        origin = CALLBACK_LINK.get()
+        if origin is not None:
+            link = origin.client()
+            if (link is None or link._closed.is_set()
+                    or link.app is not self or self._transport not in (None, link)):
+                raise ToolError("UNAVAILABLE", "callback connection closed")
+            if origin.loop is None or origin.loop() is not asyncio.get_running_loop():
+                raise ToolError("UNAVAILABLE", "callback is not on the connection loop")
+
+    @callback_mutation
     def on_event(self, handler: Callable[[str, Any], Any]) -> "ModuleApp":
         """Register an `events/deliver` handler; may be sync or async."""
         if not callable(handler):
@@ -254,6 +309,7 @@ class ModuleApp:
         self._event_handler = handler
         return self
 
+    @callback_mutation
     def subscribe_events(
         self,
         topics: Sequence[str],
@@ -288,6 +344,7 @@ class ModuleApp:
         Used by opted-in subscribers when Core signals a permission change.
         A module that never called subscribe_events remains unsubscribed.
         """
+        self._require_callback_link()
         if not isinstance(enabled, bool):
             raise ValueError("event switch must be a boolean")
         if not self._requested_topics or enabled == self._event_enabled:
@@ -325,7 +382,11 @@ class ModuleApp:
                 return
             self._granted_topics = frozenset(accepted)
             if self._event_background is not None:
-                self._event_task = asyncio.create_task(self._run_event_background())
+                token = CALLBACK_LINK.set(getattr(link, "_callback_link", None))
+                try:
+                    self._event_task = asyncio.create_task(self._run_event_background())
+                finally:
+                    CALLBACK_LINK.reset(token)
         except Exception as exc:
             # A failed optional subscription must not break tools or reconnect.
             self._granted_topics = frozenset()
@@ -342,17 +403,18 @@ class ModuleApp:
         self._subscription_generation += 1
         self._granted_topics = frozenset()
         tasks = set(self._event_calls)
+        self._event_calls.clear()
+        # A listener holding the old lock during cleanup must not serialize a
+        # newly granted connection behind it.
+        self._event_lock = asyncio.Lock()
         if self._event_task is not None:
             tasks.add(self._event_task)
             self._event_task = None
-        tasks.discard(asyncio.current_task())
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await wait_callback_grace(retire_callbacks(tasks, skip=asyncio.current_task()))
 
     async def propose_skill(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Submit a C-13 proposal, never install/approve, never retry."""
+        self._require_callback_link()
         if (self.role != "evolve" or self._transport is None or self.draining
                 or "session.closed" not in self._granted_topics
                 or self._event_calls.get(asyncio.current_task()) != "session.closed"):
@@ -367,6 +429,7 @@ class ModuleApp:
         return dict(reply)
 
     async def dispatch_event(self, topic: str, payload: Any = None) -> Any:
+        self._require_callback_link()
         if self._event_handler is None:
             return {"ok": True}
         if not self._requested_topics:
@@ -376,9 +439,14 @@ class ModuleApp:
         # Preserve event order (the last turn must precede session.closed).
         # These tasks are connection-local; no stale proposal after reconnect.
         current = asyncio.current_task()
+        generation, link = self._subscription_generation, self._transport
         self._event_calls[current] = topic
         try:
             async with self._event_lock:
+                if (generation != self._subscription_generation or self._transport is not link
+                        or topic not in self._granted_topics or not self._event_enabled or self.draining
+                        or (getattr(link, "_closed", None) is not None and link._closed.is_set())):
+                    return {"ok": False, "handled": False}
                 return await self._invoke_event(topic, payload)
         finally:
             self._event_calls.pop(current, None)
@@ -390,6 +458,7 @@ class ModuleApp:
         return result if result is not None else {"ok": True}
 
     # ------------------------------------------------------------------ tools
+    @callback_mutation
     def add_tool(self, spec: ToolSpec) -> "ModuleApp":
         """Add one tool. Only valid before registration — use replace_tools later."""
         if not isinstance(spec, ToolSpec):
@@ -426,16 +495,21 @@ class ModuleApp:
         `ToolError("MANIFEST_INVALID")` and the old table stays routable — the
         SDK must never make the module look healthier than core thinks it is.
         """
+        self._require_callback_link()
+        link = self._transport
         new_tools = self._build_tools(specs)
         manifest = self._manifest_with(new_tools)
-        if self._transport is None:
+        if link is None:
             self._tools = new_tools
             return {"accepted": True, "cap_epoch": 0, "tool_names": list(new_tools)}
         try:
-            result = await self._transport.request("module/capabilities.update", manifest, timeout=15.0)
+            result = await link.request("module/capabilities.update", manifest, timeout=15.0)
         except Exception as exc:  # VadeError from the RPC layer
             code = getattr(exc, "code", "UNAVAILABLE")
             raise ToolError("MANIFEST_INVALID", f"core rejected capabilities.update ({code}): {exc}") from None
+        self._require_callback_link()
+        if self._transport is not link:
+            raise ToolError("UNAVAILABLE", "connection changed before capabilities were installed")
         if not isinstance(result, Mapping) or not result.get("accepted"):
             raise ToolError("MANIFEST_INVALID", f"core rejected capabilities.update: {result!r}")
         self._tools = new_tools
@@ -549,13 +623,22 @@ class ModuleApp:
         if problems:
             return _error_envelope("INVALID_ARGUMENT", "; ".join(problems), started)
 
+        slot = call_slot(call_id)
+        if slot and slot in self._tasks:
+            return _error_envelope("INVALID_ARGUMENT", "call ID is already active", started)
+        state = _AdmittedCall(asyncio.current_task(), spec.is_async)
         if self._semaphore is None:
             self._semaphore = asyncio.Semaphore(self.max_concurrency)
-        self._inflight += 1
         token = _CALL_CONTEXT.set(dict(context or {}))
+        if slot:
+            self._tasks[slot] = state
+        self._inflight += 1
         try:
             async with self._semaphore:
-                result = await self._execute(spec, payload, call_id)
+                self._require_callback_link()
+                if state.cancelled:
+                    return _error_envelope("CANCELLED", "call cancelled before execution", started)
+                result = await self._execute(spec, payload, state)
         except ToolError as exc:
             self.log.info("tool failed", tool=name, duration_ms=_ms(started), code=exc.code)
             return {"ok": False, "error": exc.to_dict(), "duration_ms": _ms(started)}
@@ -574,13 +657,13 @@ class ModuleApp:
         finally:
             _CALL_CONTEXT.reset(token)
             self._inflight -= 1
-            self._tasks.pop(call_id, None)
-            self._cancelled.discard(call_id)
+            if slot:
+                self._tasks.pop(slot, None)
 
         self.log.info("tool ok", tool=name, duration_ms=_ms(started))
         return {"ok": True, "result": result, "truncated": False, "duration_ms": _ms(started)}
 
-    async def _execute(self, spec: ToolSpec, args: Mapping[str, Any], call_id: str) -> Any:
+    async def _execute(self, spec: ToolSpec, args: Mapping[str, Any], state: _AdmittedCall) -> Any:
         loop = asyncio.get_running_loop()
         if spec.is_async:
             task: asyncio.Future[Any] = asyncio.ensure_future(spec.fn(**args))
@@ -590,28 +673,57 @@ class ModuleApp:
             # so `current_call_context()` survives the thread hop.
             ctx = contextvars.copy_context()
             task = loop.run_in_executor(None, ctx.run, functools.partial(spec.fn, **args))
-        if call_id:
-            self._tasks[call_id] = task
+        # A thread cannot be interrupted by cancelling the waiting coroutine.
+        # Keep its slot through disconnect cleanup rather than running twice.
+        if not spec.is_async:
+            task.add_done_callback(observe_outcome)
+        state.worker = task
+        awaitable = task if spec.is_async else asyncio.shield(task)
         try:
-            result = await asyncio.wait_for(task, timeout=spec.timeout_ms / 1000.0)
+            result = await asyncio.wait_for(awaitable, timeout=spec.timeout_ms / 1000.0)
         except asyncio.TimeoutError:
-            raise ToolError("TIMEOUT", f"tool {spec.name!r} exceeded {spec.timeout_ms} ms") from None
+            if not state.cancelled:
+                raise ToolError("TIMEOUT", f"tool {spec.name!r} exceeded {spec.timeout_ms} ms") from None
+            raise ToolError("CANCELLED", "call cancelled") from None
         except asyncio.CancelledError:
+            origin = CALLBACK_LINK.get()
+            link = origin.client() if origin is not None else None
+            if not spec.is_async and link is not None and link._closed.is_set():
+                await asyncio.gather(asyncio.shield(task), return_exceptions=True)
             raise
-        if call_id in self._cancelled:
-            raise ToolError("CANCELLED", f"call {call_id} was cancelled before it returned")
+        if state.cancelled:
+            raise ToolError("CANCELLED", "call cancelled")
         _check_result(spec.name, result)
         return result
 
+    @callback_mutation
     def cancel(self, call_id: str) -> bool:
-        """`tools/cancel`: async tools are really cancelled, sync ones are marked."""
-        self._cancelled.add(call_id)
-        task = self._tasks.get(call_id)
-        if task is not None and not task.done():
-            task.cancel()
-            return True
-        return False
+        """Cancel admitted work; never queue a cancellation for an unknown ID."""
+        slot = call_slot(call_id)
+        if slot == call_id and slot not in self._tasks:
+            # A local call (no wire callback marker) can cancel the current
+            # connection's operation, never one retained from an older link.
+            origin = getattr(self._transport, "_callback_link", None)
+            if origin is not None:
+                slot = (origin.key, call_id)
+        state = self._tasks.get(slot)
+        if state is None or state.cancelled:
+            return False
+        worker = state.worker
+        if worker is not None and worker.done():
+            return False
+        state.cancelled = True
+        if worker is None:
+            if state.owner is not None:
+                state.owner.cancel()  # Return CANCELLED without waiting for a permit.
+        elif state.is_async:
+            worker.cancel()
+        # A synchronous callback already submitted to the executor isn't
+        # interrupted; discard its result without releasing the slot early.
+        # The original per-tool timeout still applies.
+        return True
 
+    @callback_mutation
     def begin_drain(self, grace_ms: int) -> None:
         self._draining = True
         self.log.info("draining", code="MODULE_DRAINING", grace_ms=grace_ms, inflight=self._inflight)
@@ -629,6 +741,7 @@ class ModuleApp:
             return 0.0
         return min(1.0, self._inflight / self.max_concurrency)
 
+    @callback_mutation
     def request_stop(self, code: int = 0) -> None:
         self._exit_code = code
         if self._stopped is not None:
@@ -637,6 +750,8 @@ class ModuleApp:
     # ------------------------------------------------------------------ run
     def run(self, argv: Sequence[str] | None = None) -> int:
         """CLI entry point: `--standalone` OR `--core`, never both."""
+        if CALLBACK_LINK.get() is not None:
+            raise ToolError("UNAVAILABLE", "cannot start the CLI from a connection callback")
         parser = _build_parser(self)
         args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -775,7 +890,7 @@ def _build_parser(app: ModuleApp) -> argparse.ArgumentParser:
     parser.add_argument("--standalone", metavar="TOOL", help="run one tool locally; no core, no transport import")
     parser.add_argument("--args", default="{}", help="JSON object passed to --standalone TOOL")
     parser.add_argument("--core", metavar="URL", help="wss://host:8443 (or VADE_CORE_URL)")
-    parser.add_argument("--pair-code", metavar="CODE", help="pairing code (see PYTHON_SDK.md §5: currently unsupported)")
+    parser.add_argument("--pair-code", metavar="CODE", help="one-time module pairing code (requires trusted wss://; see PYTHON_SDK.md §5)")
     parser.add_argument("--instance-id", metavar="ID", help="instance id (default: VADE_INSTANCE_ID or 'main')")
     parser.add_argument("--version", action="version", version=f"%(prog)s {app.version}")
     return parser

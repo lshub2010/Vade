@@ -50,7 +50,8 @@ _HIGH_FLOOR = {
 
 def _risk_floor(tool_name: str) -> str:
     tail = tool_name.rsplit(".", 1)[-1].rsplit("_", 1)[-1]
-    if tool_name in _HIGH_FLOOR or tail in {"write", "delete", "forget", "exec"}:
+    if (tool_name in _HIGH_FLOOR or tail in {"write", "delete", "forget", "exec", "shell"}
+            or "forget" in tool_name.split("_")):
         return "high"
     return "low"
 
@@ -72,8 +73,8 @@ class NodeRecord:
     kind: str  # "module" | "device"
     auth_mode: str  # "module_key" | "device_key" | "browser_session"
     role: str
-    #: `None` only for a rejected node that was never registered (the topology
-    #: still draws it, so every accessor must tolerate the empty case).
+    #: `None` for a node that was never registered (the topology still draws
+    #: pending invitations, so every accessor must tolerate the empty case).
     manifest: Manifest | None
     enabled: bool = True
     health: HealthState = HealthState.PENDING
@@ -85,6 +86,12 @@ class NodeRecord:
     circuit_open: bool = False
     timeout_rate: float = 0.0
     rejected_reason: str | None = None
+    # Bounded self-report from this exact socket; never a routing/grant input.
+    # A fresh registration starts without a report, not with its predecessor's.
+    service_health: str | None = None
+    # Wall time for human-facing C-08 only. Health and routing must continue
+    # to use the monotonic last_frame_at, even after a wall clock correction.
+    last_seen_epoch: float | None = None
 
     @property
     def node_id(self) -> str:
@@ -111,21 +118,35 @@ class Registry:
         max_global_tools: int = MAX_TOOLS_GLOBAL,
         heartbeat_interval_s: float = 10.0,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        configured_risk: Callable[[str, str], str] | None = None,
         close_connection: Callable[[str], None] | None = None,
         drain_connection: Callable[[str], None] | None = None,
         paired_fingerprint: Callable[[str, str], str | None] | None = None,
+        persist_enabled: Callable[[str, str, str, bool], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._records: dict[tuple[str, str], NodeRecord] = {}
+        # Administrative placeholders are never peers. In particular they
+        # must not reserve concurrency, own a key, emit C-06 or affect tools.
+        self._slots: dict[tuple[str, str], tuple[NodeRecord, float]] = {}
+        self._slot_listeners: list[Callable[[NodeRecord, bool], None]] = []
         self._index: dict[str, ToolBinding] = {}
         self._cap_epoch: dict[str, int] = {}
+        # Local approval generation, never part of module/register or the
+        # protocol's capability epoch. Heartbeats must not expire grants.
+        self._policy_epoch: dict[str, int] = {}
         self._max_global_tools = max_global_tools
         self._heartbeat_interval = heartbeat_interval_s
         self._clock = clock
+        self._wall_clock = wall_clock
+        self._configured_risk = configured_risk
         self._close_connection = close_connection
         self._drain_connection = drain_connection
         self._paired_fingerprint = paired_fingerprint
+        self._persist_enabled = persist_enabled
         self._revoked: set[str] = set()
+        self._concurrency_overrides: dict[str, str] = {}
         self._risk_overrides: dict[tuple[str, str], str] = {}
         #: RFC-0005 §4.4: core-process monotonic counter behind `model/list`'s
         #: `revision`. Bumped by every mutation that can change the model list
@@ -153,6 +174,14 @@ class Registry:
 
     def _bump(self) -> None:
         self._revision += 1
+
+    def _policy_changed(self, module_id: str) -> None:
+        self._policy_epoch[module_id] = self._policy_epoch.get(module_id, 0) + 1
+
+    def approval_epoch(self, module_id: str) -> int:
+        """Invalidate cached grants on capability, risk or lifecycle changes."""
+        with self._lock:
+            return self._cap_epoch.get(module_id, 0) + self._policy_epoch.get(module_id, 0)
 
     def _record_status(self, record: NodeRecord) -> dict[str, Any]:
         return {
@@ -218,7 +247,8 @@ class Registry:
                 # A reconnect (including the SDK's automatic reconnect) is
                 # not an operator's decision to reverse a disabled node.
                 raise VadeError("PERMISSION_DENIED", "module disabled by operator")
-            self._check_concurrency(manifest, existing)
+            first_manifest = existing is None or existing.manifest is None
+            self._check_concurrency(manifest)
             new_index = self._build_index(manifest, exclude_instance=manifest.instance_id if existing else None)
 
             now = self._clock()
@@ -236,32 +266,33 @@ class Registry:
                 endpoint=endpoint,
                 connected_at=now,
                 last_frame_at=now,
+                last_seen_epoch=self._wall_clock(),
             )
             self._records[key] = record
             self._index = new_index
             self._cap_epoch[manifest.module_id] = self._cap_epoch.get(manifest.module_id, 0) + (
-                0 if existing else 1
+                1 if first_manifest else 0
             )
+            if not first_manifest and existing.manifest != manifest:
+                self._policy_changed(manifest.module_id)
             self._bump()
             registration = Registration(accepted=True, session_id=f"{manifest.module_id}#{manifest.instance_id}", tool_names=manifest.tool_names)
         self._publish_status(record)
         return registration
 
-    def _check_concurrency(self, manifest: Manifest, existing: NodeRecord | None) -> None:
-        siblings = [r for r in self._records.values() if r.module_id == manifest.module_id and r.instance_id != manifest.instance_id]
-        if manifest.concurrency == "exclusive" and siblings:
-            raise VadeError(
-                "TOOL_CONFLICT",
-                f"{manifest.module_id} is exclusive; instance {manifest.instance_id} cannot be added "
-                f"(already {siblings[0].instance_id})",
-            )
-        if manifest.concurrency in {"pooled", "mirrored"} and existing is None:
-            if len(siblings) >= manifest.limits.max_concurrency:
-                raise VadeError(
-                    "TOOL_CONFLICT",
-                    f"{manifest.module_id} already has {len(siblings)} instances, "
-                    f"max_concurrency={manifest.limits.max_concurrency}",
-                )
+    def _check_concurrency(self, manifest: Manifest) -> None:
+        siblings = [r for r in self._registered(manifest.module_id)
+                    if r.instance_id != manifest.instance_id]
+        if not siblings:
+            return
+        if (self._concurrency_overrides.get(manifest.module_id) == "exclusive"
+                or manifest.concurrency == "exclusive"
+                or any(row.manifest.concurrency != manifest.concurrency for row in siblings)):
+            raise VadeError("TOOL_CONFLICT", "instance conflicts with the module's admission mode")
+        maximum = min(manifest.limits.max_concurrency,
+                      *(r.manifest.limits.max_concurrency for r in siblings))
+        if len(siblings) >= maximum:
+            raise VadeError("TOOL_CONFLICT", f"module instance limit reached: max_concurrency={maximum}")
 
     def _build_index(self, manifest: Manifest, *, exclude_instance: str | None) -> dict[str, ToolBinding]:
         """Build the next capability index keyed by `module_id/tool@instance_id`.
@@ -278,7 +309,7 @@ class Registry:
         for (module_id, instance_id), record in self._records.items():
             if module_id == manifest.module_id and instance_id == exclude_instance:
                 continue
-            if not record.enabled or record.manifest is None:
+            if not record.enabled or record.manifest is None or record.health is HealthState.REJECTED:
                 continue
             for spec in record.manifest.tools:
                 index[f"{module_id}/{spec.name}@{instance_id}"] = ToolBinding(
@@ -327,7 +358,7 @@ class Registry:
         """Index the current table as-is (skips disabled / manifest-less nodes)."""
         index: dict[str, ToolBinding] = {}
         for (module_id, instance_id), record in self._records.items():
-            if not record.enabled or record.manifest is None:
+            if not record.enabled or record.manifest is None or record.health is HealthState.REJECTED:
                 continue
             for spec in record.manifest.tools:
                 index[f"{module_id}/{spec.name}@{instance_id}"] = ToolBinding(
@@ -340,11 +371,12 @@ class Registry:
         return index
 
     def _effective_risk(self, module_id: str, spec: ToolSpec) -> str:
-        # Without a [policy.tool_risk] table injected, undeclared = high is the
-        # safe default; when a table is installed it may only raise.
         override = self._risk_overrides.get((module_id, spec.name))
         floor = _risk_floor(spec.name)
         rank = max(_RISK_RANK[spec.risk], _RISK_RANK[floor])
+        if self._configured_risk is not None:
+            configured = self._configured_risk(f"{module_id}/{spec.name}", spec.risk)
+            rank = max(rank, _RISK_RANK.get(configured, _RISK_RANK["high"]))
         if override is not None:
             rank = max(rank, _RISK_RANK[override])
         return ("low", "medium", "high")[rank]
@@ -354,20 +386,28 @@ class Registry:
         with self._lock:
             key = (manifest.module_id, manifest.instance_id)
             record = self._records.get(key)
-            if record is None:
+            if record is None or record.manifest is None:
                 raise VadeError("NOT_FOUND", f"{manifest.module_id}#{manifest.instance_id} is not registered")
+            if record.health is HealthState.REJECTED or fingerprint in self._revoked:
+                raise VadeError("PERMISSION_DENIED", "capabilities.update requires a current registration", fatal=True)
             if record.fingerprint != fingerprint:
                 raise VadeError("PERMISSION_DENIED", "capabilities.update from a different fingerprint", fatal=True)
             if not record.enabled:
                 raise VadeError("MODULE_DRAINING", "module is disabled; capabilities.update rejected")
 
             old = record.manifest
+            if old.concurrency != manifest.concurrency:
+                raise VadeError("TOOL_CONFLICT", "admission mode requires a new registration")
+            self._check_concurrency(manifest)
             for pos, spec in enumerate(manifest.tools):
                 previous = old.tool(spec.name)
-                if previous is None:
+                if previous is None or spec.risk == previous.risk:
                     continue
+                # A normal catalog refresh repeats the module's own declaration;
+                # _build_index reapplies all operator and hard floors. An actual
+                # declaration change still must meet the prior effective level.
                 binding = self._index.get(f"{manifest.module_id}/{spec.name}@{manifest.instance_id}")
-                current = binding.effective_risk if binding else previous.risk
+                current = binding.effective_risk if binding else self._effective_risk(manifest.module_id, previous)
                 if _RISK_RANK[spec.risk] < _RISK_RANK[current]:
                     raise VadeError(
                         "RISK_DOWNGRADE_FORBIDDEN",
@@ -417,6 +457,12 @@ class Registry:
         with self._lock:
             return tuple(b for b in self._index.values() if b.spec.name == name)
 
+    def registered_risk(self, tool_id: str) -> str | None:
+        """Resolve an exact tool ID; a pooled tool cannot use a lower sibling."""
+        with self._lock:
+            return max((binding.effective_risk for binding in self._index.values()
+                        if binding.tool_id == tool_id), key=_RISK_RANK.__getitem__, default=None)
+
     def tool_count(self) -> int:
         with self._lock:
             return len({b.tool_id for b in self._index.values()})
@@ -425,9 +471,47 @@ class Registry:
         with self._lock:
             return tuple(sorted(self._records.values(), key=lambda r: (r.module_id, r.instance_id)))
 
+    def add_slot_listener(self, listener: Callable[[NodeRecord, bool], None]) -> None:
+        """Subscribe to C-08 topology changes, not C-06 module status."""
+        with self._lock:
+            if listener not in self._slot_listeners:
+                self._slot_listeners.append(listener)
+
+    def invitation_slot(self, module_id: str, instance_id: str, remaining: float | None) -> None:
+        """Receive authoritative add/retire notices from the local pairing store."""
+        key = module_id, instance_id
+        with self._lock:
+            active = remaining is not None and remaining > 0
+            if active:
+                record = NodeRecord(module_id, instance_id, "", "module", "module_key", "tool", None)
+                self._slots[key] = (record, self._clock() + remaining)
+            else:
+                old = self._slots.pop(key, None)
+                if old is None:
+                    return
+                record = old[0]
+            if key in self._records:
+                return  # an existing real node always wins, including after pairing
+            self._publish_slot(record, active)
+
+    def _publish_slot(self, record: NodeRecord, visible: bool) -> None:
+        for listener in tuple(self._slot_listeners):
+            try:
+                listener(record, visible)
+            except Exception:  # an administrator's view is not a registration gate
+                continue
+
+    def administrative_snapshot(self) -> tuple[NodeRecord, ...]:
+        """Private view for authenticated administration only; no invitation secrets."""
+        with self._lock:
+            now = self._clock()
+            records = {key: slot for key, (slot, deadline) in self._slots.items() if now < deadline}
+            records.update(self._records)
+            return tuple(records[key] for key in sorted(records))
+
     # ------------------------------------------------------------------ health
     def touch(self, module_id: str, instance_id: str, *, rtt_ms: float | None = None,
-              connection_id: str | None = None) -> None:
+              connection_id: str | None = None, service_health: str | None = None) -> None:
         restored = False
         updated: NodeRecord | None = None
         with self._lock:
@@ -440,13 +524,22 @@ class Registry:
                 return
             if connection_id is not None and record.connection_id != connection_id:
                 return
+            if service_health is not None and (
+                not connection_id or record.kind != "module" or record.auth_mode != "module_key"
+                or not isinstance(service_health, str)
+                or service_health not in {"ok", "degraded", "offline", "unknown"}
+            ):
+                return
             restored = record.health is not HealthState.ONLINE
+            changed = service_health != record.service_health
             if restored:
                 self._bump()  # availability flips back on: the list changed
             updated = replace(record, last_frame_at=self._clock(),
-                              rtt_ms=rtt_ms or record.rtt_ms, health=HealthState.ONLINE)
+                              last_seen_epoch=self._wall_clock(),
+                              rtt_ms=rtt_ms or record.rtt_ms, health=HealthState.ONLINE,
+                              service_health=service_health)
             self._records[key] = updated
-        if restored and updated is not None:
+        if (restored or changed) and updated is not None:
             # design §7.3: a heartbeat that brings a node back is a state
             # change and must reach the topology, not only the model catalog.
             self._publish_status(updated)
@@ -456,7 +549,7 @@ class Registry:
         with self._lock:
             key = (module_id, instance_id)
             record = self._records.get(key)
-            if record is None:
+            if record is None or record.health is HealthState.REJECTED:
                 return
             if connection_id is not None and record.connection_id != connection_id:
                 return  # stale close after reconnect, disable or revoke
@@ -478,11 +571,14 @@ class Registry:
                 kind=existing.kind if existing else "module",
                 auth_mode=existing.auth_mode if existing else "module_key",
                 role=existing.role if existing else "tool",
-                manifest=manifest,  # type: ignore[arg-type]
+                manifest=manifest,
+                enabled=existing.enabled if existing else True,
                 health=HealthState.REJECTED,
                 rejected_reason=reason,
             )
             self._records[key] = record
+            self._index = self._rebuild_index()
+            self._policy_changed(module_id)
             self._bump()
         self._publish_status(record)
         return record
@@ -492,6 +588,8 @@ class Registry:
         changed: list[NodeRecord] = []
         with self._lock:
             for key, record in list(self._records.items()):
+                if record.health is HealthState.REJECTED:
+                    continue  # transport liveness cannot restore a governance decision
                 if record.connection_id is None:
                     state = HealthState.OFFLINE
                 else:
@@ -520,50 +618,148 @@ class Registry:
             self._records[key] = replace(record, circuit_open=open_, timeout_rate=timeout_rate)
 
     # ------------------------------------------------------------------ governance
-    def set_enabled(self, module_id: str, instance_id: str, enabled: bool) -> None:
+    def _registered(self, module_id: str) -> list[NodeRecord]:
+        return [row for row in self._records.values() if row.module_id == module_id
+                and row.manifest is not None and row.health is not HealthState.REJECTED]
+
+    def _mode_choices(self, node: NodeRecord) -> tuple[str, ...]:
+        if node.manifest is None:
+            return ()
+        declared = node.manifest.concurrency
+        if declared == "exclusive" or len(self._registered(node.module_id)) > 1:
+            return (declared,)
+        # An operator may restrict admission to a single instance but may
+        # never turn a broadcast-only peer into a tool or widen a declaration.
+        return (declared, "exclusive")
+
+    def _tool_floor(self, module_id: str, tool: str) -> str:
+        # A module-scoped override must never lower even one sibling's risk.
+        levels = [self._effective_risk(module_id, spec) for row in self._registered(module_id)
+                  if (spec := row.manifest.tool(tool)) is not None]
+        if not levels:
+            raise VadeError("NOT_FOUND", "tool is no longer registered")
+        return max(levels, key=_RISK_RANK.__getitem__)
+
+    def governance_snapshot(self, module_id: str, instance_id: str):
+        """One immutable basis for C-08 preflight. Never a grant or a model list."""
         with self._lock:
+            record = self._records.get((module_id, instance_id))
+            if record is None:
+                raise VadeError("NOT_FOUND", "node is not registered")
+            if (record.kind != "module" or record.auth_mode != "module_key" or record.role == "ui"
+                    or record.health is HealthState.REJECTED or not record.fingerprint
+                    or record.fingerprint in self._revoked):
+                raise VadeError("PERMISSION_DENIED", "node is not eligible for module governance")
+            manifest = record.manifest
+            declared = manifest.concurrency if manifest else None
+            admission = {
+                "declared": declared,
+                "effective": self._concurrency_overrides.get(module_id, declared) if declared else None,
+                "options": list(self._mode_choices(record)),
+            }
+            risks = sorted((
+                {"name": spec.name, "declared": spec.risk, "effective": self._tool_floor(module_id, spec.name)}
+                for spec in (manifest.tools if manifest else ())
+            ), key=lambda row: row["name"])
+            peers = tuple(row for row in self._records.values()
+                          if row.fingerprint == record.fingerprint or row.module_id == module_id)
+            return record, peers, admission, risks, self.approval_epoch(module_id)
+
+    def set_enabled(self, module_id: str, instance_id: str, enabled: bool) -> None:
+        self.patch_governance(module_id, instance_id, {"enabled": enabled})
+
+    def patch_governance(self, module_id: str, instance_id: str, changes: Mapping[str, Any],
+                         *, guard: Callable[[], None] | None = None) -> None:
+        """Validate the whole L2 request before publishing any of it.
+
+        Disk writes are restricted to the operator switch. Risk increases and
+        admission caps last for this process, as before. No live mode switch
+        can change the meaning of an existing transport or its in-flight RPCs.
+        """
+        with self._lock:
+            if guard is not None:
+                guard()
             key = (module_id, instance_id)
             record = self._records.get(key)
             if record is None:
-                raise VadeError("NOT_FOUND", f"{module_id}#{instance_id} is not registered")
+                raise VadeError("NOT_FOUND", "node is not registered")
+            if record.health is HealthState.REJECTED or record.fingerprint in self._revoked:
+                raise VadeError("PERMISSION_DENIED", "cannot change a rejected or revoked instance")
+            enabled = changes.get("enabled", record.enabled)
+            if type(enabled) is not bool:
+                raise VadeError("INVALID_ARGUMENT", "enabled must be a boolean")
+            mode = changes.get("concurrency")
+            if "concurrency" in changes:
+                if mode not in ("exclusive", "pooled", "mirrored"):
+                    raise VadeError("INVALID_ARGUMENT", "invalid concurrency mode")
+                if mode not in self._mode_choices(record):
+                    raise VadeError("TOOL_CONFLICT", "mode conflicts with declared or registered peers")
+            risks = changes.get("risk", {})
+            if not isinstance(risks, dict):
+                raise VadeError("INVALID_ARGUMENT", "risk must be a map")
+            higher = {}
+            for tool, risk in risks.items():
+                if not isinstance(tool, str) or not isinstance(risk, str) or risk not in _RISK_RANK:
+                    raise VadeError("INVALID_ARGUMENT", "risk must be low, medium or high")
+                if record.manifest is None or record.manifest.tool(tool) is None:
+                    raise VadeError("NOT_FOUND", "tool is not registered on this node")
+                level = self._tool_floor(module_id, tool)
+                if _RISK_RANK[risk] < _RISK_RANK[level]:
+                    raise VadeError("RISK_DOWNGRADE_FORBIDDEN", "a module risk override can only raise risk")
+                if self._risk_overrides.get((module_id, tool)) != risk:
+                    higher[(module_id, tool)] = risk
+
+            toggle = enabled != record.enabled
+            capped = self._concurrency_overrides.get(module_id)
+            requested = ("exclusive" if mode == "exclusive" and record.manifest is not None
+                         and record.manifest.concurrency != "exclusive" else None)
+            mode_change = mode is not None and requested != capped
+            if not toggle and not higher and not mode_change:
+                return
+            if toggle and enabled and record.manifest is not None:
+                # Check conflicts and the global budget before persistence.
+                self._build_index(record.manifest, exclude_instance=instance_id)
+            if (toggle and self._persist_enabled is not None and record.kind == "module"
+                    and record.auth_mode == "module_key" and self._paired_fingerprint is not None
+                    and self._paired_fingerprint(module_id, instance_id) is not None):
+                self._persist_enabled(module_id, instance_id, record.fingerprint, enabled)
+
+            if mode_change:
+                if requested is None:
+                    self._concurrency_overrides.pop(module_id, None)
+                else:
+                    self._concurrency_overrides[module_id] = requested
+            self._risk_overrides.update(higher)
             updated = replace(record, enabled=enabled)
             if not enabled:
                 updated = replace(updated, health=HealthState.OFFLINE, connection_id=None)
-            if enabled and updated.manifest is not None:
-                # Re-enabling must put the tools back. Rebuilding in place
-                # would skip the conflict/global-budget checks, so build the
-                # next index first (raises TOOL_CONFLICT before any mutation).
-                new_index = self._build_index(updated.manifest, exclude_instance=instance_id)
-                self._records[key] = updated
-            else:
-                # Disabling must drop this instance from routing while keeping
-                # the OTHER instances of a pooled module (review P1-5). The
-                # record has to be written BEFORE the rebuild: `_rebuild_index`
-                # reads `self._records`, so rebuilding first would re-index the
-                # still-enabled snapshot and leave the disabled node routable.
-                self._records[key] = updated
-                new_index = self._rebuild_index()
-            self._index = new_index
+            self._records[key] = updated
+            self._index = self._rebuild_index()
+            self._policy_changed(module_id)
             self._bump()
         self._publish_status(updated)
-        if not enabled and record.connection_id:
-            # Only operator disable gets a grace period. Revoke, disconnect
-            # and non-module devices still take the immediate close path.
+        if toggle and not enabled and record.connection_id:
             stop = self._drain_connection if record.kind == "module" else None
             stop = stop or self._close_connection
             if stop:
                 stop(record.connection_id)
 
-    def disconnect(self, module_id: str, instance_id: str) -> None:
-        record = self.get(module_id, instance_id)
-        self.mark_disconnected(module_id, instance_id)
-        if record and record.connection_id and self._close_connection:
-            self._close_connection(record.connection_id)
+    def disconnect(self, module_id: str, instance_id: str, *, guard: Callable[[], None] | None = None) -> None:
+        with self._lock:
+            if guard is not None:
+                guard()
+            record = self.get(module_id, instance_id)
+        if record and record.connection_id:
+            self.mark_disconnected(module_id, instance_id, connection_id=record.connection_id)
+            if self._close_connection:
+                self._close_connection(record.connection_id)
 
-    def revoke_fingerprint(self, fingerprint: str) -> tuple[str, ...]:
+    def revoke_fingerprint(self, fingerprint: str, *, guard: Callable[[], None] | None = None) -> tuple[str, ...]:
         """Revoke a key: closes live connections NOW, not just future handshakes."""
         changed: list[NodeRecord] = []
         with self._lock:
+            if guard is not None:
+                guard()
             self._revoked.add(fingerprint)
             closed: list[str] = []
             for key, record in list(self._records.items()):
@@ -574,8 +770,10 @@ class Registry:
                         record, connection_id=None, health=HealthState.REJECTED, rejected_reason="fingerprint revoked"
                     )
                     self._records[key] = revoked
+                    self._policy_changed(record.module_id)
                     changed.append(revoked)
             if changed:
+                self._index = self._rebuild_index()
                 self._bump()
         if changed:
             self._publish_status(*changed)
@@ -584,40 +782,47 @@ class Registry:
                 self._close_connection(connection_id)
         return tuple(closed)
 
+    def enroll_if_allowed(self, module_id: str, instance_id: str, fingerprint: str,
+                          install: Callable[[], Any]) -> None:
+        """Do not race admin disable/revocation when installing a new key."""
+        with self._lock:
+            current = self._records.get((module_id, instance_id))
+            if fingerprint in self._revoked or (
+                    current is not None and (not current.enabled or current.fingerprint != fingerprint)):
+                raise VadeError("PERMISSION_DENIED", "node cannot be enrolled")
+            install()
+            self.restore_enrolled_module(module_id, instance_id, fingerprint)
+
+    def restore_enrolled_module(self, module_id: str, instance_id: str, fingerprint: str,
+                                *, enabled: bool = True) -> None:
+        """Show a durably paired module without implying registration or capabilities.
+
+        Only called for module-only or previously disabled module entries.
+        Runtime records always win over a display row.
+        """
+        key = module_id, instance_id
+        with self._lock:
+            if key in self._records or fingerprint in self._revoked:
+                return
+            # Old module-only invitations don't designate an instance.
+            # Retire that alias before exposing the authenticated identity.
+            if instance_id != "pending":
+                self.invitation_slot(module_id, "pending", None)
+            record = NodeRecord(module_id, instance_id, fingerprint, "module", "module_key", "tool",
+                                None, enabled=enabled, health=HealthState.OFFLINE)
+            self._records[key] = record
+            self._publish_slot(record, True)
+
     def is_revoked(self, fingerprint: str) -> bool:
         with self._lock:
             return fingerprint in self._revoked
 
     def set_risk_override(self, module_id: str, tool: str, risk: str) -> None:
-        if risk not in _RISK_RANK:
-            raise VadeError("INVALID_ARGUMENT", f"risk must be low|medium|high, got {risk!r}")
-        with self._lock:
-            bindings = [b for b in self._index.values() if b.module_id == module_id and b.spec.name == tool]
-            if not bindings:
-                raise VadeError("NOT_FOUND", f"{module_id}/{tool} is not registered")
-            current = bindings[0].effective_risk
-            if _RISK_RANK[risk] < _RISK_RANK[current]:
-                raise VadeError(
-                    "RISK_DOWNGRADE_FORBIDDEN",
-                    f"{module_id}/{tool} effective risk is {current}; override to {risk} would lower it "
-                    "(change core.toml and restart instead)",
-                )
-            self._risk_overrides[(module_id, tool)] = risk
-            # Recompute the visible binding so the raised risk takes effect now.
-            self._index = {
-                name: (
-                    ToolBinding(
-                        tool_id=b.tool_id,
-                        module_id=b.module_id,
-                        instance_id=b.instance_id,
-                        spec=b.spec,
-                        effective_risk=self._effective_risk(b.module_id, b.spec),
-                    )
-                    if b.module_id == module_id
-                    else b
-                )
-                for name, b in self._index.items()
-            }
+        node = next((r for r in self.by_module(module_id) if r.manifest is not None
+                     and r.health is not HealthState.REJECTED and r.manifest.tool(tool) is not None), None)
+        if node is None:
+            raise VadeError("NOT_FOUND", "tool is not registered")
+        self.patch_governance(module_id, node.instance_id, {"risk": {tool: risk}})
 
 
 def install(app: Any) -> None:

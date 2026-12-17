@@ -36,3 +36,23 @@ the local module process responds and its SDK manifest checks pass. A draining
 or invalid module reports 503. No tool is invoked and no Core, model or
 upstream connectivity is claimed. This is independent of the one-shot
 `--standalone TOOL` mode; no listener is added to normal launches.
+
+### Disconnect and callback cleanup (FR-5.3)
+
+Transient Core link loss retries a fresh Noise IK connection and registration
+with bounded exponential backoff and jitter. It never retries the one-time
+pairing exchange, an explicit trust or authorization refusal, or a business
+request whose delivery is uncertain.
+
+Closing a link closes its socket, joins the SDK reader and heartbeat, and
+cancels its callbacks. Callback cleanup is given a short grace and remains
+tracked until it finishes, but does not hold up a fresh registration. A
+retired callback cannot send a late reply, reuse a call ID to affect another
+link, or stop, drain, or change the fresh module's SDK state. Synchronous tool
+callbacks preserve their connection origin in worker threads; their SDK
+mutations are checked on the owning connection loop. Explicit owner stop
+and a drain requested by the current Core are still supported. Tool
+cancellation cleanup may still hold tool concurrency slots until completion.
+Module code should keep cancellation cleanup short and avoid blocking the
+event loop; the SDK cannot force an uncooperative Python callback or thread
+to terminate.

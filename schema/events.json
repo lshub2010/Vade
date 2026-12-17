@@ -1,6 +1,6 @@
 {
   "id": "C-06",
-  "version": "2.0.0",
+  "version": "2.4.0",
   "status": "frozen",
   "frozen_at": "2026-11-13",
   "owner": "C3",
@@ -68,6 +68,8 @@
     },
     "turn.queued": {
       "payload": {
+        "user_message": "optional snapshot.messages[] user row: same session_id, turn_id and user_message_id=id. RFC-0022, negotiated live submit/edit only; quote_v1 is independent.",
+        "user_message_truncated": "optional literal true for display-only clipped text or omitted parts; never authoritative for edit/quote",
         "turn_id": "string",
         "state": "turn.state",
         "client_msg_id": "string",
@@ -154,6 +156,7 @@
         "request_id": "string",
         "tool": "string",
         "args": "object (FULL arguments, not a digest)",
+        "args_truncated": "optional literal true only on a UI projection; args={} means withheld, NOT a zero-argument offer; never actionable",
         "risk": "low|medium|high",
         "expires_at": "int (unix ms)",
         "session_id": "string (RFC-0007 §7.1: registered late — already on the wire)",
@@ -169,7 +172,7 @@
         "risk",
         "expires_at"
       ],
-      "notes": "Broadcast to every attached UI. timeout = deny (fail-closed). RFC-0007 §7.1: `session_id` / `task_id` / `task_name` / `depth` are OPTIONAL additions (required is unchanged, old clients ignore them). A subagent's approval is broadcast in the PARENT session's stream: `session_id` is the parent, `turn_id` is the child turn and `task_id` names the task — the child session never has to be attached."
+      "notes": "Broadcast to every attached UI. timeout = deny (fail-closed). RFC-0030: the authoritative Core payload retains FULL args. Only a live enrolled native_approval_v1 UI subscription receives the complete projection; other UI sinks receive args={} and args_truncated=true, including cursor replay. The corresponding snapshot pending_approvals rows may also be size-clipped. Never approve withheld or clipped rows. An absent flag is not authorization. RFC-0007 §7.1: `session_id` / `task_id` / `task_name` / `depth` are OPTIONAL additions (required is unchanged, old clients ignore them). A subagent's approval is broadcast in the PARENT session's stream: `session_id` is the parent, `turn_id` is the child turn and `task_id` names the task — the child session never has to be attached."
     },
     "turn.approval_resolved": {
       "payload": {
@@ -456,7 +459,8 @@
           {
             "tool": "string (LLM-side name)",
             "args_digest": "sha256:hex",
-            "ok": "bool|null (null while the outcome is unknown)"
+            "ok": "bool|null (null while the outcome is unknown)",
+            "result_digest": "optional; RFC-0024 scoped HMAC-SHA256 reference, ^sha256:[0-9a-f]{64}$"
           }
         ]
       },
@@ -483,7 +487,8 @@
               {
                 "tool": "string",
                 "args_digest": "sha256:hex",
-                "ok": "bool|null"
+                "ok": "bool|null",
+                "result_digest": "optional; RFC-0024 scoped HMAC-SHA256 reference, ^sha256:[0-9a-f]{64}$"
               }
             ],
             "negative": "bool",
@@ -572,6 +577,8 @@
     },
     "session.updated": {
       "payload": {
+        "state": "open|closed",
+        "created_at": "int (unix ms)",
         "session_id": "string",
         "title": "string|null (RFC-0010)",
         "icon": "string|null (Tabler whitelist name)",
@@ -587,7 +594,7 @@
         "session_id",
         "by"
       ],
-      "notes": "RFC-0010 append (§6.1). Emitted on the CHANGED session's own stream only, after a successful metadata write (session/rename, session/pin, session/archive, session/group.assign): a client attached to that session updates the row in place. A device that is not attached re-pulls session/list. Metadata edge, NOT a state change: carries no `state`, never reopens a turn. Nullable keys are written with null so the event describes itself."
+      "notes": "RFC-0010 append (§6.1). Emitted on the CHANGED session's own stream only, after a successful metadata write (session/rename, session/pin, session/archive, session/group.assign, session/close): a client attached to that session updates the row in place. A device that is not attached re-pulls session/list. Metadata edge, NOT a turn state change: optional session lifecycle `state` (RFC-0021) never reopens a turn. Nullable keys are written with null so the event describes itself."
     },
     "session.list_changed": {
       "payload": {
@@ -894,6 +901,73 @@
           "turn.approval_required / turn.approval_resolved gained four OPTIONAL payload keys (session_id / task_id / task_name / depth); both `required` lists are unchanged (RFC-0007 §7.1)"
         ],
         "rewrites": "none. Every pre-existing C-06 entry, rule and enum is unchanged. Block version 1.1.0 matches the C-05 1.1.0 that rpc.json carried when RFC-0007 landed and the 1.1.0 its rpc append block still records. This is a RETROSPECTIVE registration: at 404c3f3 events.json was still 1.0.0 with no `appends` array at all (it was a plain string), so the four events and `task_states` were declared without a block; the original sibling registration under `x-vade.append_rfc0007` is kept verbatim as audit history. Top-level `version` stays 2.0.0 (RFC-0008's enum widening owns that bump; this block adds no state)."
+      },
+      {
+        "contract": "C-06",
+        "version": "2.1.0",
+        "owner": "C3",
+        "doc": "docs/rfc/RFC-0021-session-close.md",
+        "adds": [],
+        "fields": {
+          "session.updated": [
+            "state",
+            "created_at"
+          ]
+        },
+        "notes": [
+          "Document the existing optional session lifecycle metadata, not a turn state. No required field, enum, push topic or event name changes."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-06",
+        "version": "2.2.0",
+        "owner": "C3",
+        "doc": "docs/rfc/RFC-0022-queued-user.md",
+        "adds": [],
+        "fields": {
+          "turn.queued": [
+            "user_message",
+            "user_message_truncated"
+          ]
+        },
+        "notes": [
+          "Optional same-session user input on opted-in live sinks only, not persisted or sent to module subscriptions. No new event or required field."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-06",
+        "version": "2.3.0",
+        "owner": "C3",
+        "doc": "docs/rfc/RFC-0024-transcript-result-evidence.md",
+        "adds": [],
+        "fields": {
+          "session.turn": [
+            "tool_calls[].result_digest"
+          ],
+          "session.closed": [
+            "turns[].tool_calls[].result_digest"
+          ]
+        },
+        "notes": [
+          "Optional domain-separated, scoped HMAC reference on actual successful observed calls. Existing grants, both topics and exact recipient selection required. Never a raw result, public assertion, user-interface event or new permission."
+        ],
+        "rewrites": "none"
+      },
+      {
+        "contract": "C-06",
+        "version": "2.4.0",
+        "owner": "C3",
+        "doc": "docs/rfc/RFC-0030-native-approval.md",
+        "adds": [],
+        "fields": {
+          "turn.approval_required": ["args_truncated"]
+        },
+        "notes": [
+          "Optional marker describes the UI wire projection only. No new event, enum, required field, storage format or approval authority."
+        ],
+        "rewrites": "none"
       }
 
     ]

@@ -29,23 +29,35 @@ ARGS = ["--config", "test.toml", "--strict", "--no-pair-banner", "--bind", LOOPB
 # Socket I/O also fails independently of this hook. No remote address is bound.
 BEFORE_LISTEN = 83
 OFFLINE = """
+import asyncio
+from contextlib import ExitStack
 import sys
+from unittest.mock import patch
+
 def no_network(event, args):
     if event in ("socket.bind", "socket.connect", "socket.getaddrinfo"):
         raise AssertionError("offline preflight must not attempt network I/O")
-sys.addaudithook(no_network)
-import uvicorn
-from vade.__main__ import main
-if sys.platform == "win32":
-    # Only this network-denied child with a deliberately unreachable
-    # listener construction tests the post-guard setup state machine.
-    from unittest.mock import Mock
-    from vade import _startup_security as security
-    security.protect_process = Mock(return_value=None)
+
 def stop(*args, **kwargs):
     raise SystemExit(83)
-uvicorn.Config = stop
-raise SystemExit(main(sys.argv[1:]))
+
+with ExitStack() as stack:
+    if sys.platform == "win32":
+        # Windows implements the stdlib's private event-loop self-pipe over
+        # loopback. Initialize only that pipe before the strict I/O audit;
+        # reuse this loop for startup and cleanup, with no audit exemptions.
+        runner = stack.enter_context(asyncio.Runner())
+        stack.enter_context(patch.object(asyncio, "run", runner.run))
+    sys.addaudithook(no_network)
+    import uvicorn
+    from vade.__main__ import main
+    if sys.platform == "win32":
+        # Only this network-denied child with deliberately unreachable
+        # listener construction tests the post-guard setup state machine.
+        from vade import _startup_security as security
+        stack.enter_context(patch.object(security, "protect_process", return_value=None))
+    stack.enter_context(patch.object(uvicorn, "Config", stop))
+    raise SystemExit(main(sys.argv[1:]))
 """
 
 

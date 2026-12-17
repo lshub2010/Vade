@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 
 from ..errors import VadeError
 from ..router.dispatch import Router, ToolCallResult, digest_args
+from ..session.limits import content_text
 from ..session.models import Message, Turn, new_id, now_ms
 from .builtins import BuiltinContext, BuiltinRegistry
 from .catalog import is_catalog_message, parse_catalog_digest
@@ -147,6 +148,7 @@ class LoopEngine:
         core_tools: Mapping[str, Any] | None = None,
         catalog: Any = None,
         builtins: BuiltinRegistry | None = None,
+        result_observer: Any = None,
     ) -> None:
         self.router = router
         self.llm = llm
@@ -169,6 +171,7 @@ class LoopEngine:
         # RFC-0008 §14: core-owned tools (`ask_user`) that need no module. The
         # engine only sees the registry interface — never a concrete name.
         self.builtins = builtins
+        self._result_observer = result_observer
 
     async def run_turn(self, turn: Turn, content: Sequence[Mapping[str, Any]]) -> TurnOutcome:
         """Run one turn, carrying what it was billed onto a failure.
@@ -181,17 +184,30 @@ class LoopEngine:
         persists it as the failed turn's usage.
         """
         meter = _UsageMeter(turn.model_id)
+        recorded: list[dict[str, Any]] = []
         try:
-            return await self._run_turn(turn, content, meter)
+            return await self._run_turn(turn, content, meter, recorded)
         except BaseException as exc:
+            if self._result_observer is not None and recorded and isinstance(exc, Exception):
+                # Failed turns have no TurnOutcome. A prior, fully observed
+                # tool may still be evidence; the error itself never is.
+                try:
+                    self._result_observer.mark_failed(turn, recorded)
+                except Exception:
+                    pass  # never mask the initial failure
             # BaseException, not Exception: the meter is attached regardless of
             # the exception class, so nothing about the accounting depends on
             # what kind of failure ended the turn.
             attach_usage(exc, meter.record())
             raise
+        finally:
+            for tool in self._core_tools.values():
+                budget = getattr(tool, "body_budget", None)
+                if budget is not None:
+                    budget.finish(turn.session_id, turn.id)
 
     async def _run_turn(self, turn: Turn, content: Sequence[Mapping[str, Any]],
-                        meter: _UsageMeter) -> TurnOutcome:
+                        meter: _UsageMeter, recorded: list[dict[str, Any]]) -> TurnOutcome:
         if self.llm is None:
             raise VadeError("UNAVAILABLE", "no LLM provider is configured")
         # A turn can be interrupted before its executor even starts (the queue
@@ -223,15 +239,25 @@ class LoopEngine:
                                usage=_usage_record(turn.model_id, {}, reported=False, steps=0))
 
         memory_text = await self._read_memory(turn.session_id)
+        # Only the author's new text can invoke or disable a skill. The
+        # persisted projection also contains quoted words and filenames;
+        # those belong in history, not in @mentions or catalog matches.
+        # Older in-process executors supplied only Turn.user_text.
+        authored_text = content_text(content) if content else turn.user_text
         parts = PromptParts(
             persona=self.config.persona,
             tool_block=self._tool_block(snapshot),
             session_memory=memory_text,
-            user_message=turn.user_text,
+            user_message=authored_text,
             context=_runtime_facts(turn.model_id) if layered else "",
         )
         initial_block = parts.tool_block
         parts = await apply_hooks(parts, self._prompt_hooks())
+        if layered:
+            for tool in self._core_tools.values():
+                budget = getattr(tool, "body_budget", None)
+                if budget is not None:
+                    budget.start(turn.session_id, turn.id, parts.skill_content or "")
         # RFC-0002 §2: record the hook-activated skill names NOW. `parts` is
         # rebound to the part-index cursor further down, so this is the only
         # point where PromptParts.activated_skills is still reachable.
@@ -253,7 +279,7 @@ class LoopEngine:
 
         history = list(self._history(turn.session_id))
         if layered and self._catalog is not None:
-            history = await self._inject_catalog(turn, history)
+            history = await self._inject_catalog(turn, history, authored_text)
         # RFC-0003 Q5: the catalog reminder is semantically load-bearing, so it
         # must survive fitting; in legacy no catalog message can be in history
         # (the session wiring filters them out), so the predicate stays off and
@@ -271,7 +297,6 @@ class LoopEngine:
         if self.builtins:
             tools.extend(self.builtins.schemas())
 
-        recorded: list[dict[str, Any]] = []
         final_text = ""
         stopped_reason = "stop"
         parts = _PartCursors()
@@ -500,6 +525,16 @@ class LoopEngine:
                     turn, "turn.tool_result", payload, messages=[tool_message],
                 )
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": tool_content})
+                if (self._result_observer is not None and builtin is None and core_tool is None
+                        and result.ok is True and getattr(result, "observed_connection", None)):
+                    try:
+                        self._result_observer.capture(turn, len(recorded), call_id, entry,
+                                                      tool_call_payload["args_digest"], result)
+                    except Exception:
+                        # Optional observation must never block completion,
+                        # expose the result, or cause a retry of the call.
+                        self._audit({"kind": "events.observation_unavailable", "status": "error",
+                                     "session_id": turn.session_id, "turn_id": turn.id})
                 recorded.append({"tool": name, "args_digest": digest_args(args), "ok": result.ok})
                 if layered and core_tool is not None:
                     # Step-boundary expansion (§4.3.3): a discovery or a loaded
@@ -694,7 +729,7 @@ class LoopEngine:
             core_tool,
         )
 
-    async def _inject_catalog(self, turn: Turn, history: list[Message]) -> list[Message]:
+    async def _inject_catalog(self, turn: Turn, history: list[Message], authored_text: str) -> list[Message]:
         """§4.2.2: resend decision against the LOG, not memory.
 
         The baseline is the last visible catalog message in the session log, so
@@ -703,7 +738,7 @@ class LoopEngine:
         send; same digest = send nothing; new digest or empty catalog = one full
         replacement message (user role, persisted with its own seq).
         """
-        info = self._catalog.view(turn.user_text or "")
+        info = self._catalog.view(authored_text or "")
         last: str | None = None
         for message in reversed(history):
             digest = parse_catalog_digest(getattr(message, "content", ""))

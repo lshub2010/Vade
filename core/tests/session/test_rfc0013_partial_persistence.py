@@ -460,7 +460,7 @@ def test_events_json_no_longer_claims_delta_is_the_only_source():
     assert block["adds"] == [] and block["fields"] == {}
     assert any("only from turn.delta" in o for o in block["overrides"])
     # Frozen history untouched.
-    assert data["version"] == "2.0.0"
+    assert data["version"] == "2.4.0"
     rfc0006 = data["x-vade"]["appends"][0]
     assert rfc0006["rewrites"] == "none" and rfc0006["version"] == "1.1.0"
 
@@ -486,5 +486,5 @@ def test_rpc_json_documents_the_partial_field():
     # 1.8.0; RFC-0018 (module/config) owns 1.9.0. Assert against whoever last
     # appended, so this test keeps guarding the real invariant ("RFC-0013 adds
     # no top-level bump") instead of a stale number.
-    assert data["version"] == "1.9.0"
+    assert data["version"] == "1.16.0"  # C-05 head; existing append versions pinned separately
     assert data["x-vade"]["appends"][0]["rewrites"] == "none"

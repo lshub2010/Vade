@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import io
+import os
 import secrets
 import sys
 
@@ -23,15 +24,21 @@ def _held(directory):
     return False
 
 
-@pytest.mark.parametrize("command", ["init", "rotate-setup-token", "reset"])
-def test_offline_admin_commands_refuse_a_running_owner(tmp_path, command):
+@pytest.mark.parametrize("command", ["init", "rotate-setup-token", "reset", "reset-password"])
+def test_offline_admin_commands_refuse_a_running_owner(tmp_path, command, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", type("TTY", (io.StringIO,), {"isatty": lambda self: True})())
     fd = locks.acquire_instance_lock(tmp_path)
     try:
-        original = locks.lock_path(tmp_path).read_bytes()
+        # Windows enforces the first-byte lock even against a second read
+        # handle in this process. Read through the actual owner instead.
+        def read_owner():
+            os.lseek(fd, 0, os.SEEK_SET)
+            return os.read(fd, os.fstat(fd).st_size)
+        original = read_owner()
         with pytest.raises(SystemExit, match="core.lock is held"):
             cli.main([command, "--data-dir", str(tmp_path)])
         assert list(tmp_path.iterdir()) == [locks.lock_path(tmp_path)]
-        assert locks.lock_path(tmp_path).read_bytes() == original
+        assert read_owner() == original
     finally:
         locks.release_instance_lock(fd)
 
@@ -56,6 +63,9 @@ def test_commands_keep_the_lock_from_input_until_audit_is_closed(tmp_path, monke
         monkeypatch.setattr(obj, name, checked)
 
     class SecretInput(io.StringIO):
+        def isatty(self):
+            return True
+
         def readline(self, *args, **kwargs):
             checkpoint("stdin")
             return super().readline(*args, **kwargs)
@@ -68,6 +78,14 @@ def test_commands_keep_the_lock_from_input_until_audit_is_closed(tmp_path, monke
     monkeypatch.setattr("builtins.input", confirm)
     watch(cli, "_audit")
     watch(SetupService, "initialize")
+    watch(SetupService, "commit_password_change")
+    watch(cli, "hash_password")
+
+    def reset_passphrase(_prompt):
+        checkpoint("getpass")
+        return "fresh-fixture-credential-9"
+
+    monkeypatch.setattr(cli.getpass, "getpass", reset_passphrase)
     watch(cli.setup_token, "consume")
     watch(cli.setup_token, "rotate")
     watch(cli.setup_token, "ensure_setup_token")
@@ -76,6 +94,8 @@ def test_commands_keep_the_lock_from_input_until_audit_is_closed(tmp_path, monke
     for command, args, expected in (
         ("rotate-setup-token", [], ["rotate", "rotate.done"]),
         ("init", ["--password-stdin"], ["stdin", "initialize", "consume", "consume.done", "initialize.done"]),
+        ("reset-password", [], ["getpass", "getpass", "hash_password", "hash_password.done",
+                                 "commit_password_change", "commit_password_change.done"]),
         ("reset", [], ["confirm", "move", "move.done", "consume", "consume.done",
                        "ensure_setup_token", "ensure_setup_token.done"]),
     ):

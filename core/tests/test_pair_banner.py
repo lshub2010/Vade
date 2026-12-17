@@ -311,8 +311,8 @@ def test_no_pair_banner_flag_reaches_the_server(monkeypatch, tmp_path):
     calls: list[dict[str, Any]] = []
 
     def fake_serve(app: Any, uvicorn: Any, *, strict: bool, pair_banner: bool = True,
-                   print_setup_token: bool = False) -> int:
-        assert not print_setup_token
+                   print_setup_token: bool = False, admin_allow_cidr=None) -> int:
+        assert not print_setup_token and not admin_allow_cidr
         calls.append({"strict": strict, "pair_banner": pair_banner})
         return 0
 
@@ -378,8 +378,12 @@ def test_read_only_commands_never_mint_a_code(tmp_path, capsys):
 
     load_or_create(tmp_path)  # core.key, so --print-fingerprint can answer
     config = _write_config(tmp_path)
-    assert main(["--config", str(config), "--print-fingerprint"]) == 0
+    code = main(["--config", str(config), "--print-fingerprint"])
     captured = capsys.readouterr()
+    if sys.platform == "win32":
+        assert code == 2 and "UNSUPPORTED" in captured.err and not captured.out
+    else:
+        assert code == 0
     assert "pair_code=" not in captured.out
     assert not (tmp_path / "pairing.sqlite3").exists()
 
@@ -443,7 +447,7 @@ class _CoreProcess:
 
     def healthz(self) -> bool:
         try:
-            return httpx.get(f"http://127.0.0.1:{self.port}/healthz", timeout=2).status_code == 200
+            return httpx.get(f"http://127.0.0.1:{self.port}/healthz", timeout=2, trust_env=False).status_code == 200
         except httpx.HTTPError:
             return False
 
@@ -457,17 +461,30 @@ class _CoreProcess:
                 self.proc.wait(timeout=10)
 
 
+def _assert_native_windows_refusal(core, tmp_path):
+    # No test double for actual command-line startup. NFR-7 excludes a
+    # native Windows server; neither banner choice may load key material.
+    assert core.proc.wait(timeout=15) == 2
+    for reader in core._threads:
+        reader.join(timeout=5)
+    assert not core.lines
+    assert any("UNSUPPORTED" in line and "Linux or macOS" in line for line in core.errors)
+    assert not (tmp_path / "data").exists()
+
+
 def test_python_m_vade_prints_a_code_a_browser_can_redeem(tmp_path):
     port = _free_port()
     core = _CoreProcess(tmp_path, port)
     try:
+        if sys.platform == "win32":
+            return _assert_native_windows_refusal(core, tmp_path)
         line = core.wait_for(
             lambda: next((item for item in core.lines if item.startswith("pair_code=")), None),
             what="the pair banner",
         )
         code = _parse_banner(line).group("code")
         response = httpx.post(
-            f"http://127.0.0.1:{port}/ui/session",
+            f"http://127.0.0.1:{port}/ui/session", trust_env=False,
             json={"pair_code": code, "client_name": "e2e"},
             timeout=10,
         )
@@ -475,7 +492,7 @@ def test_python_m_vade_prints_a_code_a_browser_can_redeem(tmp_path):
         assert "__Host-ac_ui=" in response.headers.get("set-cookie", "")
         # Second redemption of the same code must fail.
         again = httpx.post(
-            f"http://127.0.0.1:{port}/ui/session",
+            f"http://127.0.0.1:{port}/ui/session", trust_env=False,
             json={"pair_code": code},
             timeout=10,
         )
@@ -489,6 +506,8 @@ def test_python_m_vade_no_pair_banner_starts_without_a_code_line(tmp_path):
     port = _free_port()
     core = _CoreProcess(tmp_path, port, "--no-pair-banner")
     try:
+        if sys.platform == "win32":
+            return _assert_native_windows_refusal(core, tmp_path)
         core.wait_for(core.healthz, what="the listener")
         time.sleep(0.3)  # give a (wrong) banner a chance to appear
         assert not [line for line in core.lines if line.startswith("pair_code=")]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -134,12 +135,14 @@ def test_chat_calls_the_router_with_no_session_and_translates_the_reply():
     assert json.loads(call.arguments) == {"a": 2, "b": 1}
     assert call.arguments == '{"a": 2, "b": 1}'
 
+    call_id = router.calls[0]["call_id"]
+    assert call_id.startswith("llm-") and UUID(call_id[4:]).version == 4
     assert router.calls == [{
         "tool_id": "m.chat/chat",
         "args": {"messages": [{"role": "user", "content": "hi"}],
                  "tools": [{"type": "function"}], "temperature": 0.2},
         "session_id": "",
-        "call_id": "llm-m-1",
+        "call_id": call_id,
         "deadline_ms": 4321,
     }]
 

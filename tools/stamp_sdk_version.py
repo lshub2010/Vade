@@ -6,6 +6,20 @@ import sys
 from pathlib import Path
 
 
+# This is a release policy, not a dependency solver. Unknown series fail closed
+# in sdk_version(); a tag alone never authorizes widening an existing pin.
+COORDINATED_BETA = "v0.8.0-beta"
+BETA_SDK = "0.8.0+b00"
+BETA_MODULE = "1.0.0+sdk080b00"
+BASELINE = frozenset({"echo", "fs", "shell", "web", "model", "memory", "mcp-bridge"})
+
+
+def release_pin(tag: str) -> str:
+    pin = "==0.8.*" if tag == COORDINATED_BETA else "==0.2.*"
+    sdk_version(tag, pin)
+    return pin
+
+
 def sdk_version(tag: str, module_pin: str) -> str:
     """Match the release workflow's stable/beta convention; Core needs no pip install."""
     base, _, suffix = tag.removeprefix("v").partition("-")
@@ -46,7 +60,54 @@ def stamp(root: Path, tag: str, module_pin: str) -> str:
     return version
 
 
+def stage_module(root: Path, tag: str, module: str, installed_sdk: str) -> None:
+    """Verify and stamp only the disposable matching-tag clone, never a source repo.
+
+    The seven aggregate modules have one known source shape. Changing either
+    the source policy or release pairing requires an explicit review. Older
+    releases keep their historical metadata and must still install offline.
+    """
+    expected = sdk_version(tag, release_pin(tag))
+    if module not in BASELINE or installed_sdk != expected:
+        raise ValueError("unexpected module or SDK artifact")
+    if tag != COORDINATED_BETA:
+        return
+    import tomllib  # release runner uses Python 3.12
+    path = root / "pyproject.toml"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing regular module metadata file")
+    source = path.read_text(encoding="utf-8")
+    config = tomllib.loads(source)
+    project = config.get("project", {})
+    if (expected != BETA_SDK or project.get("name") != module + "-module"
+            or project.get("version") != "1.0.0"
+            or project.get("dependencies") != ["vade-sdk==0.2.*"]
+            or project.get("optional-dependencies", {}).get("core") != ["vade-sdk[core]"]):
+        raise ValueError("unexpected module metadata, review source before staging")
+    staged = source
+    for key, old, new in (("version", '"1.0.0"', f'"{BETA_MODULE}"'),
+                          ("dependencies", '["vade-sdk==0.2.*"]', f'["vade-sdk=={expected}"]')):
+        staged, count = re.subn(rf"^{key} = {re.escape(old)}$", f"{key} = {new}",
+                                staged, flags=re.MULTILINE)
+        if count != 1:
+            raise ValueError(f"expected one module {key} placeholder")
+    project["version"] = BETA_MODULE
+    project["dependencies"] = [f"vade-sdk=={expected}"]
+    if tomllib.loads(staged) != config:
+        raise ValueError("unrelated metadata changed while staging")
+    path.write_text(staged, encoding="utf-8")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: stamp_sdk_version.py RELEASE_TAG MODULE_PIN")
-    print(stamp(Path.cwd(), sys.argv[1], sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == "--pin":
+        print(release_pin(sys.argv[2]))
+    elif len(sys.argv) == 5 and sys.argv[1] == "--stage-module":
+        import importlib.metadata
+        if sys.argv[4] != "--disposable-clone":
+            raise SystemExit("module staging requires a disposable clone")
+        stage_module(Path.cwd(), sys.argv[2], sys.argv[3], importlib.metadata.version("vade-sdk"))
+    elif len(sys.argv) == 3:
+        print(stamp(Path.cwd(), sys.argv[1], sys.argv[2]))
+    else:
+        raise SystemExit("usage: stamp_sdk_version.py RELEASE_TAG MODULE_PIN | "
+                         "--pin RELEASE_TAG | --stage-module RELEASE_TAG MODULE --disposable-clone")

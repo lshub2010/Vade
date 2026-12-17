@@ -102,3 +102,80 @@ def test_legacy_byte_boundary_and_smaller_character_budget():
     text, _, _ = render_bodies([smaller], ["guide"], budget_chars=800)
     assert len(text) == 800 and "[... truncated" in text
     assert len(text.encode("utf-8")) > 800  # characters and UTF-8 bytes are distinct
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("glyph,size", [("中", 1550), ("🌿", 1130), ("a", 4200)])
+async def test_layered_catalog_and_body_envelopes_with_three_invocations(tmp_path, glyph, size):
+    from vade.loop.catalog import parse_catalog_digest
+
+    for n in range(64):
+        directory = write_skill(tmp_path / "skills", f"guide-{n:02d}", description=glyph * 200,
+                                body_prefix=f"SECTION-{n:02d}", body_suffix=glyph * size)
+        refs = directory / "references"
+        refs.mkdir()
+        (refs / "notes.md").write_text("MUST-NOT-BE-INJECTED", encoding="utf-8")
+    app = App(load_config(cli={"core.data_dir": str(tmp_path), "prompt.injection": "layered"}))
+    await app.startup()
+    try:
+        install_components(app, strict=False)
+        assert len(app.skill_loader.catalog()) == 64
+        app.llm = app.loop.llm = llm = MockLLMProvider([[Delta(text="ok")]])
+        sid = app.session.create_session().id
+        await app.session.submit(sid, [{"type": "text", "text": "@guide-63 @guide-62 @guide-61"}], "a")
+        await app.session.wait_idle(sid)
+        prompt = llm.calls[0]["messages"]
+        users = [m["content"] for m in prompt if m["role"] == "user"]
+        catalog, = [s for s in users if parse_catalog_digest(s)]
+        content, = [s for s in users if s.startswith("<skill_content ")]
+        assert len(catalog.encode()) <= 3000
+        assert all(f"guide-{n}" in catalog for n in (61, 62, 63))
+        assert content.count("<skill_content ") == content.count("</skill_content>") == 3
+        assert 11_990 <= len(content.encode()) <= 12_000 and "truncated" in content
+        assert "�" not in content and "MUST-NOT-BE-INJECTED" not in str(prompt)
+        events = app.session_store.read_since(sid, 0)
+        catalog_event, = [e for e in events if e.type == "turn.skill_catalog"]
+        assert catalog_event.payload["digest"] == parse_catalog_digest(catalog)
+        assert [row.split("`")[1] for row in catalog.splitlines() if row.startswith("- ")] == catalog_event.payload["entries"]
+        completed, = [e for e in events if e.type == "turn.completed"]
+        assert completed.payload["skills"] == ["guide-61", "guide-62", "guide-63"]
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_layered_tool_bodies_and_explicit_mentions_share_one_turn_budget(tmp_path):
+    import json
+    from vade.llm.base import ToolCallDelta
+
+    for name in ("first", "second"):
+        write_skill(tmp_path / "skills", name, body_suffix="原" * 2300)
+    app = App(load_config(cli={"core.data_dir": str(tmp_path), "prompt.injection": "layered"}))
+    await app.startup()
+    try:
+        install_components(app, strict=False)
+        app.llm = app.loop.llm = llm = MockLLMProvider([
+            [Delta(tool_calls=(ToolCallDelta(index=0, id="load1", name="skill_load",
+                                             arguments='{"name":"second"}'),))],
+            [Delta(text="done")],
+        ])
+        sid = app.session.create_session().id
+        await app.session.submit(sid, [{"type": "text", "text": "@first"}], "one")
+        await app.session.wait_idle(sid)
+        second = llm.calls[1]["messages"]
+        prompt, = [m["content"] for m in second if m["content"] and str(m["content"]).startswith("<skill_content ")]
+        result, = [json.loads(m["content"]) for m in second if m["role"] == "tool"]
+        assert result["truncated"] is True
+        assert "�" not in result["body"]
+        assert 11990 <= len(prompt.encode()) + len(result["body"].encode()) <= 12000
+        assert not app.loop._core_tools["skill_load"].body_budget._active
+    finally:
+        await app.shutdown()
+
+
+def test_small_catalog_budget_still_retires_previous_entries():
+    from vade.loop.catalog import CatalogEntry, bounded_catalog, parse_catalog_digest
+
+    view = bounded_catalog([CatalogEntry("one", "中" * 200)], token_budget=128)
+    assert view.empty and not view.names and len(view.text.encode("utf-8")) <= 128
+    assert parse_catalog_digest(view.text) == view.digest

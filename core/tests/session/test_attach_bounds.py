@@ -977,7 +977,7 @@ def test_rpc_json_keeps_the_snapshot_contract_compliant():
     full three-copy row and lost the user message at 7 100 CJK. The legal
     combination is: the CONTRACT keeps every field, the SNAPSHOT sends the
     text once, and `x-vade.dedup` declares the elision + the rebuild fallback.
-    `check_contracts` enforces the same facts. The 1.9.0 in the file today is
+    `check_contracts` enforces the same facts. The earlier 1.9.0 head was
     RFC-0018's `module/config` append on top of 0.0.3's `model/discover` — both
     add methods, neither removes a field.
     """
@@ -985,7 +985,7 @@ def test_rpc_json_keeps_the_snapshot_contract_compliant():
 
     root = Path(__file__).resolve().parents[3]
     rpc = json.loads((root / "schema" / "rpc.json").read_text(encoding="utf-8"))
-    assert rpc["version"] == "1.9.0"
+    assert rpc["version"] == "1.16.0"  # C-05 head; existing append versions pinned separately
     assert not [
         block for block in rpc["x-vade"]["appends"]
         if "f15-snapshot-contract" in str(block.get("doc") or "")

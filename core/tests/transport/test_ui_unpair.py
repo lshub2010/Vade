@@ -301,3 +301,35 @@ async def _wait(predicate, *, timeout: float = 2.0, what: str = "condition") -> 
             return
         await asyncio.sleep(0.01)
     raise AssertionError(f"timed out waiting for {what}")
+
+
+@pytest.mark.asyncio
+async def test_two_tabs_only_revoke_the_proven_cookie_row_when_proof_supplied(tmp_path):
+    writer = AuditWriter(tmp_path / "audit.db", sync=True)
+    app, pairing = _build(tmp_path, audit=writer)
+    try:
+        _, old, first = await _login(app, pairing)
+        _, new, second = await _login(app, pairing)
+        base = {"origin": ORIGIN, "cookie": _cookie(new, second)}
+
+        async def delete(headers):
+            return await _http(app, "DELETE", "/ui/session", headers=headers)
+
+        assert (await delete({"origin": ORIGIN, "x-vade-csrf": first})).status == 401
+        for proofs in ({"x-vade-csrf": first}, {"x-vade-csrf": ""},
+                       {"x-vade-csrf": second, "X-Vade-CSRF": second}):
+            rejected = await delete({**base, **proofs})
+            assert rejected.status == 403 and rejected.json["code"] == "ORIGIN_MISMATCH"
+            assert not rejected.all_headers("Set-Cookie")
+            assert (await _blob_get(app, new, second)).status == 404
+            assert (await _blob_get(app, old, first)).status == 404
+
+        accepted = await delete({**base, "x-vade-csrf": second})
+        assert accepted.status == 204 and len(accepted.all_headers("set-cookie")) == 2
+        assert (await _blob_get(app, old, first)).status == 404
+        assert (await _delete(app, _cookie(old, first))).status == 204
+    finally:
+        writer.close()
+    rows = AuditReader(tmp_path / "audit.db").query(kind="ui.unpaired", limit=30)["items"]
+    assert len(rows) == 6
+    assert all(secret not in json.dumps(rows) for secret in (old, new, first, second))

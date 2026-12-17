@@ -20,7 +20,7 @@ listen     = "127.0.0.1:8443"
 
 # Admin plane. This value is ALSO the Host/Origin this listener accepts, so a
 # reverse proxy under a public hostname gets 403 ORIGIN_MISMATCH. Leave it on
-# loopback and use an SSH tunnel (docs/DEPLOYMENT.md §10.3).
+# loopback. See docs/DEPLOYMENT.md §11.3 for restricted LAN access.
 admin_host = "127.0.0.1:8444"
 
 # Absolute path. A relative one is resolved against the process working
@@ -33,9 +33,9 @@ log_level  = "info"          # debug | info | warning | error
 # TLS
 #
 # Leave this section out when a reverse proxy terminates TLS (recommended).
-# Set BOTH keys to have the core serve https/wss itself; setting only one of
-# them silently produces plaintext. The files must exist or startup fails.
-# There is no certificate auto-generation at startup in 0.0.2 — see
+# For Core-terminated TLS set BOTH keys. A partial or invalid pair fails
+# startup. Only loopback listeners may omit both paths.
+# There is no certificate auto-generation at startup — see
 # docs/DEPLOYMENT.md §6.4.
 # ---------------------------------------------------------------------------
 # [tls]

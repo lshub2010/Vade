@@ -156,6 +156,25 @@ def test_risk_downgrade_is_forbidden():
     assert excinfo.value.code == "RISK_DOWNGRADE_FORBIDDEN"
 
 
+def test_operator_risk_raise_survives_a_normal_capability_refresh():
+    reg = Registry()
+    fp = "a" * 16
+    reg.register(manifest(risk="low"), fingerprint=fp, connection_id="c1")
+    reg.set_risk_override("com.example.fs", "read_file", "high")
+    # The module only knows its own declaration. An unchanged declaration
+    # must not prevent independent, ordinary tool catalog refreshes.
+    for declared in ("low", "high"):
+        reg.update_capabilities(manifest(risk=declared), fingerprint=fp)
+        assert reg.resolve_tool("read_file").effective_risk == "high"
+        assert reg.resolve_tool("read_file").spec.risk == declared
+    # Real manifest downgrades remain forbidden even under the same floor.
+    with pytest.raises(VadeError) as excinfo:
+        reg.update_capabilities(manifest(risk="low"), fingerprint=fp)
+    assert excinfo.value.code == "RISK_DOWNGRADE_FORBIDDEN"
+    assert reg.resolve_tool("read_file").spec.risk == "high"
+    assert reg.resolve_tool("read_file").effective_risk == "high"
+
+
 def test_revoke_closes_live_connections_and_marks_rejected():
     closed: list[str] = []
     reg = Registry(close_connection=closed.append)
@@ -309,3 +328,35 @@ def test_operator_disable_drains_and_reconnect_cannot_self_enable():
     reg.register(node, fingerprint="a" * 16, connection_id="new")
     reg.revoke_fingerprint("a" * 16)
     assert draining == ["old"] and closing == ["new"]
+
+
+def test_health_sweeps_cannot_republish_a_revoked_node_or_its_tools():
+    registry = Registry()
+    fs = manifest()
+    registry.register(fs, fingerprint="a" * 16, connection_id="old")
+    registry.revoke_fingerprint("a" * 16)
+    assert not registry.tools()
+    registry.mark_disconnected(fs.module_id, fs.instance_id)
+    registry.refresh_health()
+    rejected = registry.get(fs.module_id, fs.instance_id)
+    assert rejected.health.value == "rejected"
+    with pytest.raises(VadeError) as exc:
+        registry.update_capabilities(fs, fingerprint="a" * 16)
+    assert exc.value.code == "PERMISSION_DENIED"
+    # Both incremental and full index rebuilds must keep the rejected slot out.
+    second = manifest(module="com.example.other", instance="other", tool="other")
+    registry.register(second, fingerprint="b" * 16, connection_id="new")
+    assert registry.resolve_tool("read_file") is None
+    registry.set_enabled(second.module_id, second.instance_id, False)
+    assert not registry.tools()
+    assert registry.get(fs.module_id, fs.instance_id) is rejected
+
+
+def test_paired_without_manifest_is_not_a_capability_registration():
+    registry = Registry()
+    node = manifest()
+    registry.restore_enrolled_module(node.module_id, node.instance_id, "a" * 16)
+    with pytest.raises(VadeError) as exc:
+        registry.update_capabilities(node, fingerprint="a" * 16)
+    assert exc.value.code == "NOT_FOUND"
+    assert not registry.tools()

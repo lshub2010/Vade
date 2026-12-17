@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -45,7 +46,7 @@ TICKET_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 TICKET_LEN = 26
 TICKET_TTL_S = 600
 
-#: One process-wide lock for every **first-run commit**, whoever the caller is:
+#: One process-wide lock for first-run and credential commits:
 #: `POST /admin/setup` (`initialize`) and the bind path (`initialize_bound` /
 #: `begin_initialize_bound`) both create `admin.json`, and the existence of that
 #: file is the *only* "initialised" flag this plane has. Held across
@@ -57,7 +58,7 @@ _SETUP_COMMIT_LOCK = threading.RLock()
 
 
 def setup_commit_lock() -> threading.RLock:
-    """The shared mutex object (bind holds it through `begin_initialize_bound`)."""
+    """Serialize password document writes and the final management-session commit."""
     return _SETUP_COMMIT_LOCK
 
 
@@ -106,6 +107,9 @@ class SetupService:
     _hash_cache: tuple[tuple[int, int, int], str | None] | None = None
     #: `(stat key, version)` — see `password_version()`.
     _version_cache: tuple[tuple[int, int, int], int] | None = None
+
+    # Set by the listener, not by a request, a UI preference or the Noise identity.
+    tls_pin: str | None = field(default=None, init=False)
 
     # ------------------------------------------------------------------ state
     @property
@@ -177,16 +181,22 @@ class SetupService:
         key = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
         if self._version_cache is not None and self._version_cache[0] == key:
             return self._version_cache[1]
-        doc = self.load_admin()
-        changed = (doc or {}).get("password_changed_at")
-        version = 0
-        if changed is not None:
-            try:
-                version = int(float(changed) * 1000)
-            except (TypeError, ValueError):
-                version = 0
+        version = self._version_of(self.load_admin())
         self._version_cache = (key, version)
         return version
+
+    @staticmethod
+    def _version_of(doc: Mapping[str, Any] | None) -> int:
+        try:
+            return int(float((doc or {}).get("password_changed_at")) * 1000)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    def password_credential(self) -> tuple[str | None, int]:
+        """Read the verifier and epoch from the same atomic document replacement."""
+        doc = self.load_admin()
+        stored = (doc or {}).get("password")
+        return (stored if isinstance(stored, str) else None), self._version_of(doc)
 
     @staticmethod
     def _atomic_write(path: Path, raw: bytes) -> None:
@@ -222,13 +232,10 @@ class SetupService:
         current = stored if stored is not None else self.password_hash()
         if not password_needs_rehash(current):
             return False
-        doc = self.load_admin()
-        if doc is None or doc.get("password") != current:
-            return False
-        doc["password"] = hash_password(password)
-        doc["password_rehashed_at"] = self.wall()
-        self._write_admin(doc)
-        return True
+        # Hash outside the commit lock. A password change during the digest
+        # must win even if we read the old verifier before it began.
+        new_hash = hash_password(password)
+        return self.replace_password_hash(new_hash, expected_current=current)
 
     def replace_password_hash(
         self,
@@ -253,17 +260,18 @@ class SetupService:
 
         if password_needs_rehash(new_hash):
             raise ValueError("refusing to store a hash that is not current Argon2id")
-        doc = self.load_admin()
-        if doc is None or doc.get("password") != expected_current:
-            return False
-        doc["password"] = new_hash
-        doc["password_rehashed_at"] = self.wall()
-        if params is not None:
-            doc["password_params"] = dict(params)
-        if rehashed_from is not None:
-            doc["password_rehashed_from"] = rehashed_from
-        self._write_admin(doc)
-        return True
+        with _SETUP_COMMIT_LOCK:
+            doc = self.load_admin()
+            if doc is None or doc.get("password") != expected_current:
+                return False
+            doc["password"] = new_hash
+            doc["password_rehashed_at"] = self.wall()
+            if params is not None:
+                doc["password_params"] = dict(params)
+            if rehashed_from is not None:
+                doc["password_rehashed_from"] = rehashed_from
+            self._write_admin(doc)
+            return True
 
     def state(self, *, loopback: bool, unlocked: bool) -> dict[str, Any]:
         """The payload of `GET /admin/setup`. Gate first, QR second."""
@@ -292,13 +300,17 @@ class SetupService:
 
     # ----------------------------------------------------------------- ticket
     def create_ticket(self, ttl: int = TICKET_TTL_S) -> dict[str, Any]:
+        pin = self.tls_pin
+        if pin is not None and re.fullmatch(r"[0-9a-f]{16}", pin) is None:
+            raise ValueError("invalid admin TLS invitation pin")
+        suffix = f"&tls={pin}" if pin is not None else ""
         ticket = "".join(secrets.choice(TICKET_ALPHABET) for _ in range(TICKET_LEN))
         expires = self.wall() + ttl
         with self._lock:
             self._tickets[ticket] = {"expires_at": expires, "consumed": False}
         return {
             "ticket": ticket, "expires_at": int(expires),
-            "bind_url": f"vade://bind?h={self.admin_host}&fp={self.fp8}&t={ticket}&v=1",
+            "bind_url": f"vade://bind?h={self.admin_host}&fp={self.fp8}&t={ticket}&v=1{suffix}",
         }
 
     def peek_ticket(self, ticket: str) -> dict[str, Any] | None:
@@ -498,18 +510,32 @@ class SetupService:
             else:
                 self._atomic_write(path, snapshot.admin_doc)
 
-    def change_password(self, old: str, new: str) -> None:
+    @staticmethod
+    def prepare_password_change(old: str, new: str, stored: str | None) -> str:
+        """CPU-only step: verify the old secret, check policy, then return a new digest."""
         from .auth import verify_password
 
-        doc = self.load_admin()
-        if doc is None:
-            raise VadeError("AUTH_FAILED", "authentication failed")
-        if not verify_password(old, doc.get("password")):
+        if not verify_password(old, stored):
             raise VadeError("AUTH_FAILED", "authentication failed")
         try:
             validate_password(new)
         except PasswordPolicyError as exc:
             raise VadeError("INVALID_ARGUMENT", str(exc)) from None
-        doc["password"] = hash_password(new)
-        doc["password_changed_at"] = self.wall()
-        self._write_admin(doc)
+        return hash_password(new)
+
+    def commit_password_change(self, new_hash: str, *, expected: tuple[str | None, int]) -> None:
+        """Fail closed if the proven verifier or its password epoch was replaced."""
+        with _SETUP_COMMIT_LOCK:
+            doc = self.load_admin()
+            if doc is None or (doc.get("password"), self._version_of(doc)) != expected:
+                raise VadeError("AUTH_FAILED", "authentication failed")
+            doc["password"] = new_hash
+            # Do not reuse the version if the clock is frozen or moves backwards.
+            doc["password_changed_at"] = max(self.wall(), (expected[1] + 2) / 1000.0)
+            self._write_admin(doc)
+
+    def change_password(self, old: str, new: str) -> None:
+        """Synchronous helper for callers without a management session."""
+        expected = self.password_credential()
+        digest = self.prepare_password_change(old, new, expected[0])
+        self.commit_password_change(digest, expected=expected)

@@ -66,6 +66,8 @@ Checks (each one has broken at least once in review):
      states, and the append block carries `adds=["model/discover"]` /
      `rewrites: none` / 1.8.0 / `docs/release/0.0.3-discovery.md`.
 
+ 17. RFC-0019..0022: quote opt-in, service health, UI closure and live inputs.
+
 Run:  python3 tools/check_contracts.py      (exit 0 = green)
 """
 
@@ -78,6 +80,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "schema"
+# Exact head pins are shared by every historical gate. Append-block versions
+# remain independently pinned to the RFC that introduced each change.
+RPC_HEAD = "1.16.0"
+EVENTS_HEAD = "2.4.0"
 CONTRACTS = ROOT / "docs" / "agents" / "01-contracts.md"
 ERROR_RS = ROOT / "protocol" / "core" / "src" / "error.rs"
 CORE = ROOT / "core" / "vade"
@@ -581,6 +587,9 @@ def check_ui_api_routes() -> None:
         f"missing={sorted(expected - declared)} extra={sorted(declared - expected)}",
     )
     delete = (paths.get("/ui/session") or {}).get("delete") or {}
+    proof = [row for row in delete.get("parameters", []) if row.get("name") == "x-vade-csrf"]
+    check(len(proof) == 1 and proof[0].get("in") == "header" and proof[0].get("required") is False,
+          "schema/ui-api.yaml: RFC-0027 proof must remain one optional DELETE header")
     codes = {str(code) for code in (delete.get("responses") or {})}
     check(
         {"204", "401"} <= codes,
@@ -775,9 +784,8 @@ def check_model_discover(rpc: dict) -> None:
         check(set(entry.get("errors") or []) == MODEL_DISCOVER_ERRORS,
               "rpc.json model/discover.errors must be exactly {UNAVAILABLE, INTERNAL} "
               "(no new code)")
-    check(rpc.get("version") in ("1.8.0", "1.9.0"),
-          f"rpc.json: version must be 1.8.0 after the model/discover append, or 1.9.0 once "
-          f"RFC-0018 appends on top (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1114,8 +1122,8 @@ def check_prompt_layers(skill: dict, config: dict, rpc: dict, events: dict, decl
                   f"events.json {name}: required must be {required}")
             check("state" not in (spec.get("required") or []),
                   f"events.json {name}: payload-only event must not require `state`")
-    check(events.get("version") == "2.0.0",
-          "events.json: version must stay 2.0.0 (RFC-0003 appends no state)")
+    check(events.get("version") == EVENTS_HEAD,
+          f"events.json: expected {EVENTS_HEAD} (RFC-0003 appends no state)")
 
 
 def check_task_events(events: dict, declared_events: dict, schema_events: set[str]) -> None:
@@ -1282,10 +1290,8 @@ def check_subagent_events(events: dict, declared_events: dict, schema_events: se
         & (set(directions.get("module_to_core") or {}) | set(directions.get("core_to_module") or {}))
     )
     check(not elsewhere, f"rpc.json: RFC-0012 methods must not be module-facing: {elsewhere}")
-    check(rpc.get("version") in ("1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
-          f"rpc.json: version must be 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), "
-          f"1.7.0 (RFC-0016), 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, the current head) "
-          f"(got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0012" in str(b.get("doc") or "")), None)
     check(rblock is not None, "rpc.json: missing the x-vade.appends block for RFC-0012")
@@ -1544,10 +1550,8 @@ def check_session_meta(rpc: dict, events: dict) -> None:
             check(field in entry, f"rpc.json {name}: missing {field}")
         unknown = sorted(set(entry.get("errors") or []) - codes)
         check(not unknown, f"rpc.json {name}: errors not declared in C-04: {unknown}")
-    check(rpc.get("version") in ("1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
-          f"rpc.json: version must be 1.3.0 (RFC-0010), 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), "
-          f"1.6.0 (RFC-0015), 1.7.0 (RFC-0016), 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, "
-          f"the current head) (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0010" in str(b.get("doc") or "")), None)
     check(rblock is not None, "rpc.json: missing the x-vade.appends block for RFC-0010")
@@ -1620,8 +1624,15 @@ def check_session_meta(rpc: dict, events: dict) -> None:
                   f"events.json {name}: a metadata edge must not require `state`")
             check((spec.get("x-vade") or {}).get("push") is None,
                   f"events.json {name}: must not be a C-14 push topic (session event)")
-            check("state" not in (spec.get("payload") or {}),
-                  f"events.json {name}: metadata edge must not carry `state` (§6)")
+            # RFC-0021 registers an existing *session* state on its own
+            # metadata stream; neither event may carry a turn-state enum.
+            payload = spec.get("payload") or {}
+            if name == "session.updated":
+                check(payload.get("state") == "open|closed",
+                      "events.json: session.updated.state is the session lifecycle only")
+            else:
+                check("state" not in payload,
+                      f"events.json {name}: list metadata must not carry `state`")
     appends = (events.get("x-vade") or {}).get("appends") or []
     eblock = next((b for b in appends if "RFC-0010" in str(b.get("doc") or "")), None)
     check(eblock is not None, "events.json: missing the x-vade.appends block for RFC-0010")
@@ -1670,10 +1681,8 @@ def check_session_search(rpc: dict) -> None:
                   f"rpc.json session/search hit-row shape drifted: {sorted(set(rows[0]) ^ SESSION_SEARCH_HIT_KEYS)}")
         else:
             check(False, "rpc.json session/search.result.results: must declare the hit-row shape (one object)")
-    check(rpc.get("version") in ("1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"),
-          f"rpc.json: version must be 1.5.0 (RFC-0014), 1.6.0 (RFC-0015), 1.7.0 (RFC-0016), "
-          f"1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018, the current head) after the "
-          f"RFC-0014 append (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1776,9 +1785,8 @@ def check_blob_token(rpc: dict) -> None:
         check(set(entry.get("errors") or []) == BLOB_TOKEN_ERRORS,
               "rpc.json ui/blob.token.errors must be exactly the four reused C-04 codes (no new code)")
 
-    check(rpc.get("version") in ("1.8.0", "1.9.0"),
-          f"rpc.json: version must be 1.8.0 (0.0.3 model/discover) or 1.9.0 (RFC-0018 on top); "
-          f"the RFC-0016 append block itself stays 1.7.0 (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1848,10 +1856,8 @@ def check_snapshot_contract(rpc: dict) -> None:
     wiring: a schema/gate that describes a marker the code never emits is the
     "test green, feature dead" failure this repo keeps re-learning.
     """
-    check(rpc.get("version") in ("1.8.0", "1.9.0"),
-          f"rpc.json: version must be 1.8.0 or 1.9.0 (the C-05 head after model/discover and "
-          f"RFC-0018; f15 removes no field, adds no method and registers no block) "
-          f"(got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
     blocks = (rpc.get("x-vade") or {}).get("appends") or []
     f15_blocks = [b for b in blocks if isinstance(b, dict)
                   and "f15-snapshot-contract" in str(b.get("doc") or "")]
@@ -2014,6 +2020,109 @@ def check_module_config(rpc: dict, manifest: dict, config: dict) -> None:
               "(a free object would accept a typo'd module id as a silent dead key)")
 
 
+def check_session_lifecycle(rpc: dict, events: dict, codes: set[str]) -> None:
+    """RFC-0019..0024: opt-in additions, no new C-04 code or C-14 topic."""
+    from vade.session.rpc import SessionRPC, WRITE_METHODS
+
+    directions = rpc.get("directions") or {}
+    ui = directions.get("ui_to_core") or {}
+    attach = ui.get("ui/attach") or {}
+    for key in ("params", "result"):
+        check("literal true" in str((attach.get(key) or {}).get("quote_v1", "")),
+              f"rpc.json: ui/attach.{key}.quote_v1 requires explicit opt-in")
+        check("literal true" in str((attach.get(key) or {}).get("queued_user_v1", "")),
+              f"rpc.json: ui/attach.{key}.queued_user_v1 requires explicit opt-in")
+        check("literal true" in str((attach.get(key) or {}).get("native_approval_v1", "")),
+              f"rpc.json: ui/attach.{key}.native_approval_v1 requires explicit opt-in")
+        check("literal true" in str((attach.get(key) or {}).get("text_outbox_v1", "")),
+              f"rpc.json: ui/attach.{key}.text_outbox_v1 requires explicit opt-in")
+    outbox = ui.get("ui/submit") or {}
+    check("literal true" in str((outbox.get("params") or {}).get("text_outbox_v1", ""))
+          and {"PERMISSION_DENIED", "ORIGIN_MISMATCH", "READ_ONLY_SESSION"} <= set(outbox.get("errors") or ()),
+          "rpc.json: ui/submit must guard opt-in outbox writes")
+    native_decide = ui.get("approval/decide") or {}
+    check("approval_lease" in (attach.get("result") or {})
+          and {"session_id", "request_id", "scope", "decision", "approval_lease"}
+          <= set(native_decide.get("params") or {})
+          and native_decide.get("result") == {"ok": True},
+          "rpc.json: missing native attachment proof or invalid decision acknowledgement")
+    prompt = events.get("events", {}).get("turn.approval_required") or {}
+    payload = prompt.get("payload") or {}
+    check(prompt.get("required") == ["turn_id", "request_id", "tool", "args", "risk", "expires_at"]
+          and payload.get("args") == "object (FULL arguments, not a digest)"
+          and "optional literal true" in str(payload.get("args_truncated", "")),
+          "events.json: RFC-0030 UI marker must preserve the complete Core approval contract")
+    queued = events.get("events", {}).get("turn.queued") or {}
+    check(set(queued.get("required") or ()) == {"turn_id", "state"}
+          and {"user_message", "user_message_truncated"} <= set(queued.get("payload") or {}),
+          "events.json: RFC-0022 must preserve turn.queued required fields")
+    content = ((ui.get("ui/submit") or {}).get("params") or {}).get("content") or {}
+    ext = (content.get("x-vade") or {}).get("quote_v1") or {}
+    part = ext.get("part") or {}
+    props = part.get("properties") or {}
+    check(ext.get("index") == 0 and ext.get("maxOccurrences") == 1 and
+          set(part.get("required") or ()) == {"type", "message_id", "text"} and
+          (props.get("type") or {}).get("const") == "quote" and
+          (props.get("message_id") or {}).get("pattern") == "^[0-9a-f]{32}$" and
+          (props.get("text") or {}).get("maxLength") == 120,
+          "rpc.json: malformed or unbounded quote extension")
+    hb = (directions.get("module_to_core") or {}).get("module/heartbeat") or {}
+    from vade.transport.module_pair import LIMIT, PATH, TIMEOUT
+    pair = (directions.get("module_to_core") or {}).get("module/pair.complete") or {}
+    check(pair.get("x-vade") == {"path": PATH, "mode": "xxpsk3", "id": 1,
+                                 "max_bytes": LIMIT, "timeout_s": TIMEOUT}
+          and set(pair.get("params") or ()) == {"module_id", "instance_id"}
+          and set(pair.get("result") or ()) == {"paired", "module_id", "instance_id", "fingerprint"}
+          and pair.get("errors") == []
+          and all("module/pair.complete" not in methods for key, methods in directions.items()
+                  if key != "module_to_core"),
+          "rpc.json: invalid isolated module pairing contract")
+    health = (hb.get("params") or {}).get("service_health") or {}
+    check(health.get("enum") == ["ok", "degraded", "offline", "unknown"] and
+          set(hb.get("errors") or ()) == {"INVALID_ARGUMENT", "PERMISSION_DENIED"},
+          "rpc.json: malformed module heartbeat service availability")
+    for topic, payload in (events.get("events") or {}).items():
+        if topic in ("session.turn", "session.closed"):
+            body = payload.get("payload") or {}
+            if topic == "session.closed":
+                body = (body.get("turns") or [{}])[0]
+            fields = (body.get("tool_calls") or [{}])[0]
+            desc = fields.get("result_digest") or ""
+            check("optional" in desc and "HMAC-SHA256" in desc and "^sha256:[0-9a-f]{64}$" in desc,
+                  f"events.json: {topic} lacks the optional C-14 opaque commitment")
+        else:
+            check("RFC-0024" not in str(payload) and "HMAC-SHA256" not in str(payload), f"events.json: result evidence leaked into {topic}")
+    close = ui.get("session/close") or {}
+    check(close.get("params") == {"session_id": "string"} and
+          close.get("result") == {"ok": True, "state": "closed"} and
+          set(close.get("errors") or ()) == {"INVALID_ARGUMENT", "NOT_FOUND",
+              "PERMISSION_DENIED", "READ_ONLY_SESSION", "ORIGIN_MISMATCH"} <= codes,
+          "rpc.json: session/close must preserve authenticated, idle-only lifecycle")
+    check("session/close" in SessionRPC(None).handlers() and "session/close" in WRITE_METHODS
+          and all("session/close" not in methods for key, methods in directions.items()
+                  if key != "ui_to_core"),
+          "session/close must be a registered UI-only write")
+    for schema, number, version, methods in (
+        (rpc, "RFC-0019", "1.10.0", []),
+        (rpc, "RFC-0020", "1.11.0", []),
+        (rpc, "RFC-0021", "1.12.0", ["session/close"]),
+        (events, "RFC-0021", "2.1.0", []),
+        (rpc, "RFC-0022", "1.13.0", []),
+        (events, "RFC-0022", "2.2.0", []),
+        (rpc, "RFC-0023", "1.14.0", ["module/pair.complete"]),
+        (rpc, "RFC-0030", "1.15.0", []),
+        (rpc, "RFC-0032", "1.16.0", []),
+        (events, "RFC-0024", "2.3.0", []),
+        (events, "RFC-0030", "2.4.0", []),
+    ):
+        blocks = [b for b in schema.get("x-vade", {}).get("appends", ())
+                  if number in b.get("doc", "")]
+        check(len(blocks) == 1 and blocks[0].get("contract") == schema["id"]
+              and blocks[0].get("version") == version and blocks[0].get("adds") == methods
+              and blocks[0].get("rewrites") == "none" and (ROOT / blocks[0]["doc"]).is_file(),
+              f"{schema['id']}: invalid {number} append")
+
+
 def main() -> int:
     manifest = load("manifest.schema.json")
     errors = load("errors.json")
@@ -2104,6 +2213,7 @@ def main() -> int:
 
     # ---------------------------------------------------------------- C-06 events
     events = load("events.json")
+    check_session_lifecycle(rpc, events, actual)
     check(events.get("id") == "C-06", "events.json: id != C-06")
     check(events.get("status") == "frozen", "events.json: status must be frozen")
     declared_events = dict(events.get("events") or {})
@@ -2160,8 +2270,8 @@ def main() -> int:
     # validator on the old side would silently drop the new state's events, so
     # the version is the one place that can warn it. A future RFC that only
     # appends fields must not quietly reuse 2.0.0 — this pins today's value.
-    check(events.get("version") == "2.0.0",
-          f"events.json: version must be 2.0.0 after the RFC-0008 enum widening (got {events.get('version')!r})")
+    check(events.get("version") == EVENTS_HEAD,
+          f"events.json: expected {EVENTS_HEAD} after the RFC-0008 major bump (got {events.get('version')!r})")
     appends = (events.get("x-vade") or {}).get("appends") or []
     rfc0008 = next((block for block in appends if isinstance(block, dict)
                     and "RFC-0008" in str(block.get("doc") or "")), None)

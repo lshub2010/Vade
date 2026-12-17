@@ -12,11 +12,9 @@ The SDK must use the SAME normalisation as core; a second implementation is how
 four equivalent spellings whose PSK must be byte-equal, and the tests use it as
 the judge (no hand-written vectors).
 
-Status: derivation is implemented and KAT-verified, but the pairing handshake
-path is not usable against core yet — core's listener builds an IK responder
-only, and XXpsk3 needs the PSK *after* msg2 while `FfiHandshake` takes it at
-construction. `--pair-code` therefore fails closed with UNSUPPORTED instead of
-pretending to pair. See sdk/PYTHON_SDK.md §5.
+The explicit /ws/module-pair/v1 WSS exchange supplies the Core static key
+before the C-01 handshake. The SDK checks it again before msg3. Ordinary
+IK connections do not negotiate or fall back to the pairing path.
 """
 
 from __future__ import annotations

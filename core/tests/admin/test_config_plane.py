@@ -26,13 +26,13 @@ import logging
 from pathlib import Path
 
 from vade.admin.app import (
-    CONFIG_ITEMS, HOT_APPLIERS, AdminContext, create_admin_app, item_mode, schema_leaf,
+    CONFIG_ITEMS, HOT_APPLIERS, LIMIT_EDITOR, AdminContext, create_admin_app, item_mode, schema_leaf,
 )
 from vade.config import load_config
 from vade.loop.ports import ApprovalRequest
 from vade.policy.approval import ApprovalManager
 
-from .conftest import bearer, client_for, login_with_device, make_context, new_device
+from .conftest import bearer, client_for, login_browser, login_with_device, make_context, new_device
 
 
 def overrides_at(tmp_path: Path) -> Path:
@@ -134,7 +134,9 @@ def test_defaults_are_read_from_the_schema_not_a_copy(tmp_path):
     for key, item in items.items():
         leaf = schema_leaf(key)
         assert item["default"] == leaf["default"], f"{key}: default drifted from the schema"
-        if key == "evolve.nudge_interval":
+        if key in LIMIT_EDITOR:
+            assert (item["min"], item["max"]) == LIMIT_EDITOR[key]
+        elif key == "evolve.nudge_interval":
             assert (item["min"], item["max"]) == (5, 50)
         elif key == "memory.session_inject_char_limit":
             assert (item["min"], item["max"]) == (600, 20_000)
@@ -147,6 +149,213 @@ def test_defaults_are_read_from_the_schema_not_a_copy(tmp_path):
     # The one that had drifted for real.
     assert items["evolve.enabled"]["default"] is False
     assert items["evolve.enabled"]["value"] is False
+
+
+RESTART_READS = {
+    "memory.embedding_model": "", "memory.embedding_dim": 1536, "compaction.tail_mode": "lean",
+    "skills.body_max_chars": 8192, "skills.active_limit": 64,
+}
+
+
+def test_restart_rows_require_login_and_never_grant_new_override_writes(tmp_path):
+    ctx, app = wire(tmp_path)
+
+    async def scenario():
+        async with client_for(app) as client:
+            denied = await client.get("/admin/api/config", headers=bearer("not-logged-in"))
+            assert denied.status_code == 401 and "embedding_model" not in denied.text
+            headers = bearer(await token_for(client, ctx))
+            items = items_of((await client.get("/admin/api/config", headers=headers)).json())
+            for key, value in RESTART_READS.items():
+                item = items[key]
+                assert item["value"] == item["default"] == value
+                assert (item["source"], item["mode"], item["writable"]) == ("default", "restart", False)
+                assert "etag" not in item
+                for attempt in (value, {"path": "not-an-id"}):
+                    response = await client.put("/admin/api/config", headers=headers,
+                                                json={"key": key, "value": attempt, "confirm": True})
+                    assert response.status_code == 403
+                    assert response.json()["code"] == "PERMISSION_DENIED"
+                    assert "not-an-id" not in response.text
+            assert not overrides_at(tmp_path).exists()
+            for key, value in {"memory.global_capacity": 4000, "memory.ttl_days": 3}.items():
+                assert items[key]["mode"] == "restart"
+                saved = await client.put("/admin/api/config", headers=headers, json={"key": key, "value": value})
+                assert saved.status_code == 200
+                assert saved.json()["needs_restart"] is True and saved.json()["applied"] is False
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        ctx.audit.close()
+
+
+def test_restart_snapshot_shows_loaded_layers_not_raw_model_or_schema_defaults(tmp_path):
+    toml = tmp_path / "core.toml"
+    toml.write_text("""
+[memory]
+embedding_model = "/private/example-only/model"
+embedding_dim = 256
+global_capacity = 5000
+[compaction]
+tail_mode = "full"
+[skills]
+body_max_chars = 1024
+active_limit = 5
+""", encoding="utf-8")
+    overrides_at(tmp_path).write_text('{"skills":{"active_limit":8}}', encoding="utf-8")
+    ctx = make_context(tmp_path)
+    ctx.app_config = load_config(
+        toml_path=toml, overrides_path=overrides_at(tmp_path),
+        environ={"VADE_MEMORY__EMBEDDING_DIM": "128", "VADE_SKILLS__BODY_MAX_CHARS": "512"},
+        cli={"skills.body_max_chars": 4096},
+    )
+    app = create_admin_app(ctx)
+
+    async def scenario():
+        async with client_for(app) as client:
+            client.headers["Sec-Fetch-Site"] = "same-origin"
+            assert (await login_browser(client, ctx)).status_code == 200
+            response = await client.get("/admin/api/config")
+            assert response.status_code == 200 and "example-only" not in response.text
+            items = items_of(response.json())
+            for key, expected in {
+                "memory.global_capacity": (5000, "core.toml"),  # Explicitly set to default.
+                "memory.ttl_days": (7, "default"),
+                "memory.embedding_model": ("[redacted]", "core.toml"),
+                "memory.embedding_dim": (128, "env"),
+                "compaction.tail_mode": ("full", "core.toml"),
+                "skills.body_max_chars": (4096, "cli"),
+                "skills.active_limit": (8, "overrides"),
+            }.items():
+                assert (items[key]["value"], items[key]["source"]) == expected
+                assert items[key]["mode"] == "restart"
+            assert ctx.app_config.get("memory.embedding_model") == "/private/example-only/model"
+            denied = await client.put("/admin/api/config", json={"key": "memory.ttl_days", "value": 3})
+            assert denied.status_code == 403 and denied.json()["code"] == "READ_ONLY_SESSION"
+            # A partial/malformed in-memory fixture is not evidence of defaults.
+            del ctx.app_config.values["memory"]["embedding_dim"]
+            ctx.set_live("memory.global_capacity", "example-only")
+            ctx.set_live("memory.ttl_days", -1)
+            ctx.set_live("memory.embedding_model", {"secret": "example-only"})
+            ctx.set_live("skills.active_limit", False)
+            ctx.set_live("skills.body_max_chars", 1)
+            ctx.set_live("compaction.tail_mode", "example-only")
+            invalid = await client.get("/admin/api/config")
+            assert invalid.status_code == 200 and "example-only" not in invalid.text
+            checked = items_of(invalid.json())
+            for key in ("memory.global_capacity", "memory.ttl_days", *RESTART_READS):
+                assert checked[key]["value"] is None
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        ctx.audit.close()
+
+
+@pytest.mark.parametrize("loaded_layers", ["toml_default", "overrides", "env_cli"])
+def test_legacy_restart_write_keeps_the_loaded_value_and_source_until_restart(tmp_path, monkeypatch, loaded_layers):
+    toml = tmp_path / "core.toml"
+    # Explicitly set the same number as the schema, so guessing by value fails.
+    toml.write_text("[memory]\nglobal_capacity = 5000\n", encoding="utf-8")
+    path = overrides_at(tmp_path)
+    environ = {}
+    cli = {}
+    before = {"memory.global_capacity": (5000, "core.toml"), "memory.ttl_days": (7, "default")}
+    if loaded_layers == "overrides":
+        path.write_text('{"memory":{"global_capacity":5000,"ttl_days":7}}', encoding="utf-8")
+        before = {"memory.global_capacity": (5000, "overrides"), "memory.ttl_days": (7, "overrides")}
+    if loaded_layers == "env_cli":
+        path.write_text('{"memory":{"global_capacity":4300,"ttl_days":4}}', encoding="utf-8")
+        environ = {"VADE_MEMORY__GLOBAL_CAPACITY": "5000", "VADE_MEMORY__TTL_DAYS": "10"}
+        cli = {"memory.ttl_days": 7}
+        before = {"memory.global_capacity": (5000, "env"), "memory.ttl_days": (7, "cli")}
+    # The loader uses its explicit startup environment, not the live process
+    # environment at the time a user opens the page.
+    monkeypatch.setenv("VADE_MEMORY__GLOBAL_CAPACITY", "9999")
+    monkeypatch.setenv("VADE_MEMORY__TTL_DAYS", "99")
+    writes = {"memory.global_capacity": 4200, "memory.ttl_days": 3}
+    after = {key: (value, "overrides") for key, value in writes.items()}
+
+    def boot(*, loaded_env, loaded_cli):
+        ctx = make_context(tmp_path)
+        ctx.app_config = load_config(toml_path=toml, overrides_path=path, environ=loaded_env, cli=loaded_cli)
+        return ctx, create_admin_app(ctx)
+
+    async def assert_rows(client, headers, ctx, expected):
+        response = await client.get("/admin/api/config", headers=headers)
+        assert response.status_code == 200
+        items = items_of(response.json())
+        for key, (value, source) in expected.items():
+            assert (items[key]["value"], items[key]["source"], items[key]["mode"]) == (value, source, "restart")
+            assert ctx.app_config.get(key) == value
+        return items
+
+    async def scenario():
+        ctx, app = boot(loaded_env=environ, loaded_cli=cli)
+        try:
+            async with client_for(app) as client:
+                headers = bearer(await token_for(client, ctx))
+                hot_before = await assert_rows(client, headers, ctx, before)
+                for key, value in writes.items():
+                    # Overwriting a pending value must not move the running row.
+                    for pending in (value + 1, value):
+                        result = await client.put("/admin/api/config", headers=headers, json={"key": key, "value": pending})
+                        assert result.status_code == 200
+                        assert result.json()["needs_restart"] is True and result.json()["applied"] is False
+                        items = await assert_rows(client, headers, ctx, before)
+                        assert items["evolve.nudge_interval"] == hot_before["evolve.nudge_interval"]
+                assert json.loads(path.read_text()) == {"memory": {"global_capacity": 4200, "ttl_days": 3}}
+                # A normal hot edit still reports immediately, without changing the staged restart rows.
+                changed = await client.put("/admin/api/config", headers=headers,
+                                           json={"key": "evolve.nudge_interval", "value": 15})
+                assert changed.status_code == 200
+                hot = (await assert_rows(client, headers, ctx, before))["evolve.nudge_interval"]
+                assert (hot["value"], hot["source"], hot["mode"]) == (15, "overrides", "hot")
+        finally:
+            ctx.audit.close()
+
+        ctx, app = boot(loaded_env=environ, loaded_cli=cli)
+        try:
+            async with client_for(app) as client:
+                headers = bearer(await token_for(client, ctx))
+                await assert_rows(client, headers, ctx, before if loaded_layers == "env_cli" else after)
+        finally:
+            ctx.audit.close()
+
+        if loaded_layers == "env_cli":
+            # Removing the startup winner, not a running UI write, lets the
+            # durable lower-priority values take effect on the following boot.
+            ctx, app = boot(loaded_env={}, loaded_cli={})
+            try:
+                async with client_for(app) as client:
+                    headers = bearer(await token_for(client, ctx))
+                    await assert_rows(client, headers, ctx, after)
+            finally:
+                ctx.audit.close()
+
+    asyncio.run(scenario())
+
+
+def test_context_without_loaded_config_does_not_echo_staged_restart_value(tmp_path, monkeypatch):
+    monkeypatch.delenv("VADE_MEMORY__TTL_DAYS", raising=False)
+    overrides_at(tmp_path).write_text('{"memory":{"ttl_days":8}}', encoding="utf-8")
+    ctx = make_context(tmp_path)
+    app = create_admin_app(ctx)
+
+    async def scenario():
+        async with client_for(app) as client:
+            headers = bearer(await token_for(client, ctx))
+            saved = await client.put("/admin/api/config", headers=headers, json={"key": "memory.ttl_days", "value": 3})
+            assert saved.status_code == 200 and saved.json()["needs_restart"] is True
+            rows = items_of((await client.get("/admin/api/config", headers=headers)).json())
+            assert (rows["memory.ttl_days"]["value"], rows["memory.ttl_days"]["source"]) == (8, "overrides")
+            assert json.loads(overrides_at(tmp_path).read_text()) == {"memory": {"ttl_days": 3}}
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        ctx.audit.close()
 
 
 # ------------------------------------------------------- nested write + reload
@@ -312,7 +521,7 @@ def test_hot_labels_are_backed_by_appliers():
     hot = {key for key in CONFIG_ITEMS if item_mode(key) == "hot"}
     assert hot == {"core.log_level", "policy.approval_timeout_s", "llm.default_model", "evolve.enabled",
                    "evolve.nudge_interval", "compaction.threshold", "compaction.target_ratio",
-                   "compaction.protect_last_n", "memory.session_inject_char_limit"}, hot
+                   "compaction.protect_last_n", "memory.session_inject_char_limit", *LIMIT_EDITOR}, hot
     assert set(HOT_APPLIERS) == hot
     # Everything else must not claim hot, whatever x-vade says.
     for key in CONFIG_ITEMS:

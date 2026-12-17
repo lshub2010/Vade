@@ -140,10 +140,21 @@ def _view(item: Any) -> dict[str, Any]:
     tags = meta.get("tags")
     supersedes = meta.get("supersedes")
     status = meta.get("status")
+    layer = meta.get("layer")
+    # Older C-16 peers used the staging table's internal name as a layer
+    # and the storage row's scalar predecessor. Keep the status distinct
+    # from the target layer and never label the whole chain as predecessors.
+    if layer == "staging":
+        layer, status = "global", "staging"
+    if isinstance(supersedes, str):
+        supersedes = [supersedes]
+    previous = list(dict.fromkeys(
+        ref for ref in supersedes if isinstance(ref, str) and ref.strip() and ref != mem_id
+    )) if isinstance(supersedes, (list, tuple)) else []
     return {
         "id": mem_id,
         "text": str(getattr(item, "text", "") or ""),
-        "layer": str(meta.get("layer") or ""),
+        "layer": str(layer or ""),
         "namespace": str(meta.get("namespace") or ""),
         "status": str(status) if status in STATUSES else "active",
         "session_id": meta.get("session_id"),
@@ -152,7 +163,7 @@ def _view(item: Any) -> dict[str, Any]:
         "expires_at": meta.get("expires_at"),
         "hit_count": int(meta.get("hit_count") or 0),
         "tags": list(tags) if isinstance(tags, (list, tuple)) else [],
-        "supersedes": list(supersedes) if isinstance(supersedes, (list, tuple)) else [],
+        "supersedes": previous,
     }
 
 

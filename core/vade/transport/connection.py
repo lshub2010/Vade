@@ -201,6 +201,11 @@ class Connection:
         #: client claim either: `CryptoSession` computes it from the key that
         #: completed the IK exchange, and `None` for cookie sessions.
         self.device_key = device_key
+        # Installed only by the successful IK hook, never from any wire field.
+        self.native_ui_live: Callable[[], bool] | None = None
+        # Revalidate the exact paired cookie row for delayed text, not a URL or device name.
+        self.browser_ui_live: Callable[[], bool] | None = None
+        self.native_ui_tls = False
         #: Explicit read-only session (AMEND-22 #14): the transport copies
         #: `ui_sessions['read_only']` here at upgrade, so `READ_ONLY_SESSION`
         #: is decided by the same row that authenticated the socket.
@@ -373,7 +378,9 @@ class Connection:
         if self._on_rpc is None:
             return
         with RpcTrace(self, message, inbound=True) as trace:
-            if self._drain_requested and message.get("method") != "module/heartbeat":
+            if self.native_ui_live is not None and not self.native_ui_live():
+                result = RpcError("PERMISSION_DENIED", "native UI identity is no longer active")
+            elif self._drain_requested and message.get("method") != "module/heartbeat":
                 result = RpcError("MODULE_DRAINING", "module is draining")
             else:
                 result = await self._on_rpc(self, message)

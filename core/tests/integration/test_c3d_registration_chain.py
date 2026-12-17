@@ -313,3 +313,107 @@ async def test_default_off_prevents_subscribe_even_with_allowlist(tmp_path):
     assert result["rejected"] == [{"topic": "session.turn", "reason": "disabled by config"}]
     assert not obj.event_bus.may_propose(conn)
     obj.event_bus.close()
+
+
+async def _watch_live_turns(app):
+    conn = _connection(app)
+    await _register(app, conn, manifest_dict())
+    result = await make_rpc_handler(app)(conn, {
+        "method": "events/subscribe", "params": {"topics": ["session.turn", "session.closed"]},
+    })
+    assert result["accepted"] == ["session.turn", "session.closed"]
+    return conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["close_session", "delete_session", "shutdown"])
+async def test_first_turn_and_closing_beat_automatic_redacted_and_in_order(app, ending):
+    """No explicit pump/drain and no second prompt. Use the running C3 writer."""
+    from vade.loop.engine import TurnOutcome
+    from tests.session.helpers import wait_until
+
+    conn = await _watch_live_turns(app)
+    sid = app.session.create_session().id
+
+    async def complete(turn, parts):
+        return TurnOutcome(assistant_text="persisted reply", stopped_reason="stop")
+
+    app.session.set_executor(complete)
+    first, _ = await app.session.submit(sid, [{"type": "text", "text": "private request"}], "one")
+    await app.session.wait_idle(sid)
+    assert await wait_until(lambda: len(conn.delivered()) == 1)
+    assert conn.delivered()[0]["payload"]["turn_id"] == first.id
+    assert conn.delivered()[0]["payload"]["state"] == "completed"
+    assert "persisted reply" in str(conn.delivered())
+    assert "private request" not in str(conn.delivered())
+    await app.session.set_archived(sid, True)
+    await app.session.set_archived(sid, False)
+    assert len(conn.delivered()) == 1
+    if ending == "shutdown":
+        await app.shutdown()
+    else:
+        await getattr(app.session, ending)(sid)
+    assert await wait_until(lambda: len(conn.delivered()) == 2)
+    frames = conn.delivered()
+    assert [f["topic"] for f in frames] == ["session.turn", "session.closed"]
+    assert frames[-1]["payload"]["turns_total"] == 1
+    assert frames[-1]["seq_to"] >= frames[0]["seq_to"]
+    assert "private request" not in str(frames)
+    if ending == "delete_session":
+        assert sid not in app.event_bus.stats()["journal"]
+        assert sid not in app.event_bus.stats()["watermarks"]
+        replay = await app.event_bus.on_subscribe(conn, {"topics": ["session.turn"], "since_seq": {sid: 0}})
+        assert replay["replayed"] == 0
+    if ending == "close_session":
+        await app.session.close_session(sid)
+        await app.session.delete_session(sid)
+        await app.event_bus.drain()
+        assert conn.delivered() == frames
+
+
+@pytest.mark.asyncio
+async def test_failed_cancelled_and_interrupted_all_emit_without_new_prompt(app):
+    from tests.session.helpers import GateExecutor, wait_until
+
+    conn = await _watch_live_turns(app)
+    sid = app.session.create_session().id
+    gate = GateExecutor()
+    app.session.set_executor(gate)
+    first, _ = await app.session.submit(sid, [{"type": "text", "text": "private"}], "1")
+    assert await wait_until(lambda: bool(gate.order))
+    second, _ = await app.session.submit(sid, [{"type": "text", "text": "second"}], "2")
+    assert await app.session.cancel(sid, second.id)
+    assert await app.session.interrupt(sid, first.id)
+    await app.session.wait_idle(sid)
+
+    async def fail(_turn, _content):
+        raise VadeError("UNAVAILABLE", "synthetic offline result")
+
+    # A new session has a separate executor and an independent seq space.
+    app.session.set_executor(fail)
+    next_sid = app.session.create_session().id
+    failed, _ = await app.session.submit(next_sid, [{"type": "text", "text": "other"}], "3")
+    await app.session.wait_idle(next_sid)
+    assert await wait_until(lambda: len(conn.delivered()) == 3)
+    assert [(f["payload"]["turn_id"], f["payload"]["state"]) for f in conn.delivered()] == [
+        (second.id, "cancelled"), (first.id, "interrupted"), (failed.id, "failed"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hot_disable_without_another_turn_flushes_grants_and_journal_on_data_loop(app):
+    from tests.session.helpers import wait_until
+
+    # CLI installs components synchronously before the serving loop exists.
+    bus = app.event_bus
+    bus._loop = None
+    conn = await _watch_live_turns(app)
+    sid = app.session.create_session().id
+    add_turn(app.session_store, session_id=sid, assistant="visible")
+    bus.pump(sid)
+    assert await wait_until(lambda: bool(conn.delivered()))
+    assert bus.stats()["journal"]
+    await asyncio.to_thread(bus.set_evolve_enabled, False)
+    assert await wait_until(lambda: not bus.stats()["journal"] and not bus.stats()["subscribers"])
+    assert not bus.may_propose(conn)
+    assert not bus._queues

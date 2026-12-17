@@ -29,6 +29,9 @@ export interface NodeView {
 
 export interface NodeListResponse {
   items: NodeView[];
+  /** RFC-0025. Absent on earlier servers; never infer it from transport health. */
+  disabled_ids?: string[];
+  governance_v2?: true;
 }
 
 export interface DeviceSummary {
@@ -183,6 +186,7 @@ export interface ConfigListResponse {
 export interface ConfigPutResponse {
   applied?: boolean;
   needs_restart?: boolean;
+  delivery?: 'sent_unconfirmed' | 'not_sent';
   audit_id?: string | null;
   error?: string;
 }
@@ -193,15 +197,6 @@ export interface ConfigUsage {
   tokens_budget: number;
   reviews_today: number;
   proposals_today: number;
-}
-
-/** `POST /admin/api/password`：成功后会发一套新 token，当前设备不掉线。 */
-export interface PasswordChangeResponse {
-  ok: boolean;
-  mode?: string;
-  expires_in?: number;
-  access_token?: string;
-  refresh_token?: string;
 }
 
 /**
@@ -333,6 +328,8 @@ export interface MemoryItem {
   hit_count?: number;
   /** 本条替换掉的旧条目 id；`GET /{id}` 才保证有链。 */
   supersedes?: string[];
+  /** 双向版本引用；不含正文。不按日期猜测哪条取代了当前条目。 */
+  chain?: Array<{ id: string; status: MemoryStatus; created_at: number }>;
 }
 
 export interface MemoryListResponse {

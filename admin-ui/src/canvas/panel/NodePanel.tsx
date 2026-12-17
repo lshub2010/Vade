@@ -13,6 +13,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactElement } from 'react';
 import { api, describeError } from '../../app/api';
+import { NodeControls } from './NodeControls';
 import { ConfirmDialog } from '../../app/ConfirmDialog';
 import { absoluteTime, formatRtt, relativeTime } from '../../app/format';
 import type { NodePatchResponse, NodeView } from '../../app/types';
@@ -27,8 +28,9 @@ type ActionKind = 'disable' | 'enable' | 'disconnect';
 interface NodePanelProps {
   node: NodeView;
   readOnly: boolean;
-  /** 启停状态不在 NodeView 里，只能记本会话操作成功的结果。 */
-  disabled: boolean;
+  /** 独立于健康状态；旧服务器没有停用清单。 */
+  enabled: boolean | undefined;
+  governanceV2: boolean;
   onClose: () => void;
   onEnabledChange: (id: string, enabled: boolean) => void;
   onRefreshNode: (id: string) => Promise<void>;
@@ -129,7 +131,8 @@ function ConfirmBody({ kind, node }: { kind: ActionKind; node: NodeView }): Reac
 export function NodePanel({
   node,
   readOnly,
-  disabled,
+  enabled,
+  governanceV2,
   onClose,
   onEnabledChange,
   onRefreshNode,
@@ -214,7 +217,11 @@ export function NodePanel({
 
       <div className="topo-panel-badges">
         <span className={stateBadgeClass(node.state)}>{stateLabel(node.state)}</span>
-        {disabled ? <span className="badge badge-muted">已停用</span> : null}
+        {!node.revoked && node.state !== 'pending' && node.state !== 'rejected' ? (
+          <span className="badge badge-muted">
+            {enabled === false ? '已停用' : enabled === true ? '已启用' : '启停状态未知'}
+          </span>
+        ) : null}
         {node.revoked ? <span className="badge badge-danger">已吊销</span> : null}
         {isBridge(node) ? (
           <span className="badge badge-warn" title="桥接节点与上游服务之间为明文传输">
@@ -335,20 +342,29 @@ export function NodePanel({
           <div className="notice topo-panel-notice" role="status">
             浏览器会话只能查看。停用 / 启用 / 断开需要 Vade App。
           </div>
-        ) : node.revoked ? (
+        ) : node.revoked || node.state === 'rejected' ? (
           <p className="muted">该节点已被吊销，需要重新配对才能接入；这里不再提供操作。</p>
         ) : node.state === 'pending' ? (
           <p className="muted">待接入的邀请位没有可治理的连接；模块完成配对后在这里管理。</p>
+        ) : node.kind !== 'module' || node.auth_mode !== 'module_key' ? (
+          <p className="muted">设备连接不适用模块治理。</p>
+        ) : governanceV2 ? (
+          <NodeControls node={node} enabled={enabled} onNotice={onNotice}
+            onClose={onClose} onEnabledChange={onEnabledChange} onRefreshNode={onRefreshNode} />
         ) : (
           <div className="topo-panel-actions">
-            <button
-              type="button"
-              className="Button Button-sm"
-              disabled={busy}
-              onClick={() => setConfirm(disabled ? 'enable' : 'disable')}
-            >
-              {disabled ? '启用' : '停用'}
-            </button>
+            {enabled !== true && (
+              <button type="button" className="Button Button-sm" disabled={busy}
+                onClick={() => setConfirm('enable')}>
+                启用
+              </button>
+            )}
+            {enabled !== false && (
+              <button type="button" className="Button Button-sm" disabled={busy}
+                onClick={() => setConfirm('disable')}>
+                停用
+              </button>
+            )}
             <button
               type="button"
               className="Button Button-sm Button-ghost"
@@ -361,7 +377,7 @@ export function NodePanel({
         )}
       </section>
 
-      {confirm ? (
+      {confirm && !governanceV2 && !readOnly ? (
         <ConfirmDialog
           title={
             confirm === 'disable'

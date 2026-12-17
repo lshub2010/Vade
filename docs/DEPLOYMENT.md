@@ -2,17 +2,17 @@
 
 **English** | [简体中文](DEPLOYMENT.zh-CN.md)
 
-This guide is for operators running the Vade core (`python -m vade`) on a Linux
-server. Every command, path, key name and default below was checked against the
-code on `dev_gingshan` for the `0.0.5-alpha` release; nothing here is invented
-CLI surface. Where a feature is declared but not wired up, the text says so
-explicitly instead of describing an intended behaviour.
+This guide covers a Linux Core host process. It is not an attestation of a deployment
+or an architecture test. Check examples against your revision's `schema/config.schema.json`,
+`python -m vade --help`, release notes and checksums. The
+[container template](../deploy/README.md) has separate archive, TLS and volume
+requirements. A plaintext loopback configuration cannot be reused for a container bridge.
 
 | Item | Value |
 |---|---|
-| Release layout | `vade-core-0.0.5-alpha-linux-{x86_64,aarch64}.tar.gz` |
+| Release layout | `vade-core-<version>-linux-{x86_64,aarch64}.tar.gz` |
 | Python | 3.11+ (CI and this guide use 3.12) |
-| Rust | 1.85+ — **only** if you rebuild `libvade_protocol.so`; the release ships it |
+| Rust | stable — **only** if you rebuild `libvade_protocol.so`; the release ships it |
 | Init system | systemd (samples in `deploy/systemd/`) |
 | Listener 1 | data plane `127.0.0.1:8443` — `/healthz`, `/ui/session`, `/ws`, `/ui/blob*` |
 | Listener 2 | admin plane `127.0.0.1:8444` — `/admin/*`, `/login` |
@@ -23,7 +23,7 @@ Two rules shape every deployment decision:
 1. **The two planes are separate listeners with separate trust models.** The
    data plane never serves `/admin` (it answers `404`, not `403` on purpose).
    The admin plane is loopback-only by default and its `Host` allow-list is
-   built from `[core].admin_host` — see §10.3 before you point a reverse proxy
+   built from `[core].admin_host` — see §11.3 before you point a reverse proxy
    at it.
 2. **Browser sessions are `Secure` cookies.** `POST /ui/session` always sets
    `__Host-ac_ui=…; Secure`. Over plain HTTP a real browser will discard it, so
@@ -70,31 +70,32 @@ sudo apt-get install -y python3 python3-venv python3-pip curl ca-certificates ta
 
 `cryptography`, `argon2-cffi`, `uvicorn`, `starlette` and `httpx` all ship
 manylinux wheels, so no compiler is needed for a normal install. You only need
-Rust (`rustup`, 1.85+) plus `cargo` if you rebuild the protocol binding:
+Rust (`rustup`, stable) plus `cargo` if you rebuild the protocol binding:
 
 ```bash
 cd protocol/core
-cargo build --release --features uniffi --lib
+cargo build --locked --release --features uniffi --lib
 cp target/release/libvade_protocol.so python/
 ```
 
 ---
 
-## 3. Install from the 0.0.2 release tarball
+## 3. Install from a matching Linux release tarball
 
 ### 3.1 Download and verify
 
 ```bash
-VADE_VERSION=0.0.5-alpha
+set -eu
+: "${VADE_VERSION:?set the exact published version without the leading v}"
 ARCH=x86_64                     # or aarch64
 BASE="https://github.com/lshub2010/Vade/releases/download/v${VADE_VERSION}"
 
 curl -fLO "${BASE}/vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
 curl -fLO "${BASE}/SHA256SUMS"
 
-# SHA256SUMS covers every artifact in the release (core, modules, clients),
-# so --ignore-missing lets you verify just the tarball you downloaded.
-sha256sum -c SHA256SUMS --ignore-missing
+# Verify this exact archive, not just another artifact in the same directory.
+archive="vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
+awk -v name="$archive" '$2 == name || $2 == "./" name' SHA256SUMS | sha256sum -c -
 ```
 
 Do not skip the checksum: the tarball contains a native library that the core
@@ -115,12 +116,12 @@ sudo -u vade "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}/install
 sudo ln -sfn "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}" /opt/vade/current
 ```
 
-`install.sh` prints the start command when it finishes:
+`install.sh` installs dependencies from the configured pip index, then prints a help command. It does not start Core:
 
 ```text
-Installed. Start with:
-  PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --config core.toml
-Copy deploy/core.toml.example to core.toml and edit it first.
+Python environment installed; Core has not started.
+  PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --help
+Review README.md or README.zh-CN.md before choosing a model and starting Core.
 ```
 
 ### 3.3 What is inside the tree
@@ -134,7 +135,7 @@ Copy deploy/core.toml.example to core.toml and edit it first.
 ├── sdk/python/                # module-side SDK
 ├── admin-ui/dist/             # prebuilt admin assets, mounted at /login and /assets (§7.4)
 ├── deploy/                    # the samples shipped with this document
-├── docs/                      # DEPLOYMENT(+zh-CN), PAIRING
+├── docs/                      # DEPLOYMENT(+zh-CN), PAIRING, QUICKSTART
 ├── requirements.txt
 └── install.sh
 ```
@@ -212,7 +213,7 @@ api_key_env = "VADE_LLM_API_KEY"             # an env var NAME, never the key it
 | Key | Default | Apply | Meaning |
 |---|---|---|---|
 | `core.listen` | `127.0.0.1:8443` | restart | data-plane bind. Pattern `^[^:]+:[0-9]{1,5}$` — **no IPv6 literal** |
-| `core.admin_host` | `127.0.0.1:8444` | restart | admin-plane bind **and** the `Host`/`Origin` it accepts (§10.3) |
+| `core.admin_host` | `127.0.0.1:8444` | restart | admin-plane bind **and** the `Host`/`Origin` it accepts (§11.3) |
 | `core.data_dir` | `./data` | restart | state directory, resolved against the **process CWD**, not this file |
 | `core.log_level` | `info` | hot | `debug`/`info`/`warning`/`error`; JSON lines on stdout |
 | `tls.cert` / `tls.key` | unset | restart | PEM paths. Both or neither; both must exist or startup fails |
@@ -293,7 +294,7 @@ On a conflict, refresh and check the current value before choosing again.
 |---|---|---|
 | Proxy terminates TLS | core on `127.0.0.1`, no `[tls]` | recommended: Caddy/Nginx owns certificates, renewal and HSTS |
 | Core terminates TLS | `[tls].cert` + `[tls].key` on both planes | no proxy, or admin bound to a LAN address |
-| Loopback only | no `[tls]`, no proxy | development; browsers accept `Secure` cookies on `http://127.0.0.1` |
+| Loopback only | no `[tls]`, no proxy | development only; use trusted HTTPS when testing browser cookies |
 
 The same certificate is used for both listeners; there is no per-plane TLS
 setting.
@@ -307,7 +308,7 @@ admin_host = "127.0.0.1:8444"
 ```
 
 Leave `[tls]` out entirely. Caddy/Nginx listens on 443, forwards to 8443 and
-preserves the `Host` header (both samples do). See §10.
+preserves the `Host` header (both samples do). See §11.
 
 ### 6.3 Core-terminated
 
@@ -339,6 +340,14 @@ Fingerprints:
 python -m vade --print-tls-fingerprint          # uses [tls].cert from the config
 python -m vade admin print-tls-fingerprint --cert /etc/vade/tls/server.crt
 ```
+
+For direct TLS with a self-signed leaf, the unlocked native admin invitation
+includes `tls=` derived from that leaf, not the Noise key or an issuer. Compare
+it independently using the command above, and verify the separate Core identity
+fingerprint `fp` and the exact admin host and port. Use an address reachable by
+the device and listed in the certificate SAN. Do not rewrite a wildcard or a
+server-only loopback address in the invitation. A CA-issued leaf uses normal
+system trust; this invitation does not change browser or data-plane trust.
 
 **Process protection.** Before loading private keys the Linux service sets
 and verifies `PR_SET_DUMPABLE=0` for its own process. A sandbox denying this
@@ -387,7 +396,7 @@ prints only a mask:
 
 ```text
 setup_token=acs_9f3c… setup_path=/var/lib/vade/data/setup.token
-vade: first-run admin setup — open http://127.0.0.1:8444/admin/setup. A loopback request is already authorised; a remote browser needs the full token from the file above (`python -m vade admin print-setup-token`). The token rotates on every restart until setup completes.
+vade: first-run admin setup — open http://127.0.0.1:8444/#/setup in the bundled UI. JSON API: http://127.0.0.1:8444/admin/setup. A loopback request is already authorised; a remote browser needs the full token from the file above (`python -m vade admin print-setup-token`). The token rotates on every restart until setup completes.
 ```
 
 Rules that matter operationally:
@@ -461,7 +470,7 @@ curl -s -X POST http://<admin-host>:8444/admin/setup/unlock \
 ```
 
 Failed unlocks share the pair-code ledger: 5 wrong attempts per IP per 5
-minutes → `ADMIN_LOCKED`. But remember §10.3: binding the admin plane to a
+minutes → `ADMIN_LOCKED`. But remember §11.3: binding the admin plane to a
 non-loopback address requires TLS, and proxying it under a public name is not
 supported in this build.
 
@@ -484,10 +493,12 @@ built `index.html`.
 
 `create_admin_app` mounts the bundle through `vade.admin.static.mount_static`
 when `admin-ui/dist/index.html` exists, so the release tree serves a working
-SPA at `/login`. The setup wizard remains JSON (`GET /admin/setup`), and the
-local CLI (§7.5) remains the recovery path if the UI cannot be reached.
+SPA at `/login`. For first setup, open the admin root with the `#/setup` fragment,
+for example `https://127.0.0.1:8444/#/setup`. The wizard reads JSON from
+`GET /admin/setup`; that API is not a web page. The local CLI (§7.5) remains
+the recovery path if the UI cannot be reached.
 
-A source checkout that never ran `npm run build` has no `admin-ui/dist`, so
+If `admin-ui/dist` is missing from the selected checkout or package,
 `static_dist` is `None` and `/login` falls back to the JSON discovery response
 `{"login":"POST /admin/api/login","setup_required":…}`. That fallback is also
 what a trimmed install without the directory will show.
@@ -522,14 +533,14 @@ vade: first-run pairing — enter this code in the app/browser (it redeems via P
 ```
 
 * `purpose=browser` is fixed for the banner; `expires_in` is seconds (600).
-* The code is `2 Chinese characters + "-" + 6 base32` and is never written to
-  the JSON log or to disk in clear — only `scrypt(normalize(code))` in
-  `pairing.sqlite3`.
+* The code is `2 Chinese characters + "-" + 6 base32`. Core stores a keyed
+  lookup index and an Argon2id verifier, not the plaintext, in
+  `pairing.sqlite3`. Older scrypt verification records remain readable.
 * `--no-pair-banner` suppresses **both** the print and the mint (scripts,
   tests, and any deployment that pairs through another channel).
-* With `--no-pair-banner`, `journalctl` has nothing to leak. Without it, the
-  code sits in the journal for its 10-minute lifetime — treat the journal as a
-  credential store for that window.
+* Service managers may capture stdout. Protect access to those logs. The code
+  expires in ten minutes, but log retention can be much longer. Suppressing a
+  new banner does not erase any previously captured values.
 
 ```bash
 sudo journalctl -u vade-core -o cat | grep '^pair_code=' | tail -1
@@ -537,39 +548,25 @@ sudo journalctl -u vade-core -o cat | grep '^pair_code=' | tail -1
 
 ### 8.2 Redeem it
 
-```bash
-printf '{"pair_code":"%s","client_name":"ops-laptop"}' "$CODE" > body.json
-curl -s -i -X POST https://vade.example.com/ui/session \
-  -H 'content-type: application/json' --data-binary @body.json
-```
-
-Success is `200` with **two** cookies and `{"device_id":"ui-…"}`:
-
-```text
-set-cookie: __Host-ac_ui=…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=2592000
-set-cookie: __Host-ac_csrf=…; Path=/; Secure; SameSite=Lax; Max-Age=2592000
-```
-
-The session lives 30 days server-side (`ui_sessions.json`, digests only,
-0600). A second redeem of the same code returns `CODE_INVALID`; an expired one
-returns `CODE_EXPIRED`. Same code wrong 5 times is destroyed; 5 failures per IP
-per 5 minutes locks that IP.
+Use the connection form. On a successful `POST /ui/session`, Core sets
+`__Host-ac_ui` and `__Host-ac_csrf`. Keep codes out of URLs, shell history,
+shared logs and traces. Test browser cookies over trusted same-origin HTTPS;
+the WebSocket endpoint is `/ws`. The server retains session digests for 30 days.
+Request a new code if one was consumed or expired. Avoid repeated guesses.
 
 ### 8.3 Client configuration
 
-Desktop / WebAssembly clients read environment variables:
+- **Desktop:** use the connection form. Remote endpoints require trusted HTTPS;
+  enter `http://127.0.0.1:8443` explicitly only for a loopback test on the same machine.
+- **Android:** enter the endpoint and code in the app. The launcher does not
+  switch servers based on external Intent extras.
+- **Web:** serve the separate Web build, `/ui/*` and `/ws` on one trusted origin
+  (scheme, host and port), preserving Host, Origin and WebSocket upgrades.
+  An additional `ui_origins` entry alone is insufficient. The admin SPA is not
+  the Web client.
 
-```bash
-VADE_SOURCE=real VADE_HOST=vade.example.com VADE_PORT=443 \
-VADE_PAIR_CODE='幕峡-DVN25E' ./vade-ui
-```
-
-Android reads intent extras `source`, `host`, `port`, `pair_code` (bare keys,
-no `vade.` prefix). Details and the current “no pairing input box yet”
-limitation are in [`PAIRING.md`](PAIRING.md).
-
-`wss://` on 443 goes through your proxy; `wss://vade.example.com:8443` only
-works if you expose 8443 directly (not recommended).
+Pre-authorized devices, module identities and admin binding use separate
+credentials. See [pairing](PAIRING.md).
 
 ### 8.4 Revoke
 
@@ -592,10 +589,19 @@ performs a Noise IK handshake with its own X25519 key, and calls
 
 ### 9.1 Install
 
+Use an independent checkout, service and virtual environment for every module.
+The echo example assumes exactly one verified SDK wheel and one matching module
+wheel in the current directory, plus a trusted dependency index. Connected mode
+needs the SDK's `core` extras and the matching Linux C-01 binding. Never share the
+Core venv, a working directory or a private identity across modules.
+
 ```bash
 sudo install -d -m 0755 /srv/vade-modules/echo
 sudo python3 -m venv /srv/vade-modules/echo/venv
-sudo /srv/vade-modules/echo/venv/bin/pip install ./vade_module_echo-0.0.2-py3-none-any.whl
+sudo /srv/vade-modules/echo/venv/bin/python -m pip install \
+  ./vade_sdk-*.whl ./echo_module-*.whl 'vade-sdk[core]'
+sudo /srv/vade-modules/echo/venv/bin/python -m pip check
+sudo -u vade /srv/vade-modules/echo/venv/bin/python -m echo_module --check
 ```
 
 ### 9.2 Create the module key and read its public half
@@ -606,34 +612,54 @@ new key is a new fingerprint and core will reject it, so back this file up.
 
 ```bash
 sudo install -d -m 0700 -o vade -g vade /srv/vade-modules/echo/data
-sudo -u vade sh -c 'openssl rand -hex 32 > /srv/vade-modules/echo/data/module.key'
-sudo chmod 0600 /srv/vade-modules/echo/data/module.key
-
-# public key + fp8, exactly the formula core uses: sha256(pub)[:16]
 sudo -u vade /srv/vade-modules/echo/venv/bin/python - <<'EOF'
-import hashlib, pathlib
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-seed = bytes.fromhex(pathlib.Path("data/module.key").read_text().strip())
-pub = X25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
-    serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-print("public_key:", pub.hex())
-print("fp8:", hashlib.sha256(pub).hexdigest()[:16])
+from vade_sdk.transport import fingerprint_of, load_or_create_key
+_, public_key = load_or_create_key("/srv/vade-modules/echo/data/module.key")
+print("public_key:", public_key.hex())
+print("fp8:", fingerprint_of(public_key))
 EOF
 ```
 
-### 9.3 Whitelist it (manual today)
+### 9.3 Enroll the module identity
 
-**Module pair codes do not work yet.** `POST /admin/api/invites
-{"purpose":"module","module_id":"com.example.echo"}` mints a code and a
-`vade://pair?…` payload, but the SDK refuses `--pair-code` with
-`UNSUPPORTED` (“core only accepts IK responders today”), and core’s listener
-builds an IK responder only. `vade admin trust-key` adds **device** keys, not
-module keys. The working path is a manual whitelist entry.
+**Existing deployments.** The original `v0.2.0-beta.1` SDK cannot complete
+`--pair-code`. Use the manual allowlist procedure below on that SDK or when
+the Core does not support first enrollment. Keep an existing trusted identity;
+a fresh code is not permission to replace it.
+
+**Optional first enrollment (RFC-0023 candidate).** This requires matching
+Core and SDK implementations. It is for a new **business module**, never a
+client device, browser or administrator.
+
+1. Have a write-authorized operator create a one-use module invitation via
+   `POST /admin/api/invites`, e.g. `{"purpose":"module","module_id":"com.example.echo","ttl":180}`.
+   Use the exact manifest ID. There is at most one current invitation per
+   module ID; validity is at most 180 seconds. Request a new invitation
+   after a Core restart or expiration. Do not put a code in logs or URLs.
+2. Use a **direct, trusted WSS** data endpoint such as `wss://core.example.com:8443/ws`.
+   The SDK checks the CA and hostname. For private trust set `CORE_TLS_CA_FILE`
+   to the approved CA PEM. Keep optional certificate and Noise pins separate
+   (§9.4). A proxy that forwards plain WS to Core is not this enrollment path.
+3. Provision `MODULE_KEY_PATH` and a private, persistent `VADE_DATA_DIR` for
+   this instance. Provide `VADE_PAIR_CODE` for **one launch only** through a
+   protected process environment. The SDK also accepts `--pair-code`; avoid
+   exposing a real code in process arguments or shell history. Use the normal
+   `--core` URL, not the bootstrap path. The SDK performs an isolated
+   `/ws/module-pair/v1` exchange and then opens a fresh IK connection to register.
+4. Remove the code from the launcher. Preserve the module key and
+   `VADE_DATA_DIR/core_pin.json` for reconnects. Never replace an existing pin
+   or `CORE_PUBLIC_KEY` on mismatch. Verify registration separately. If the first
+   exchange is interrupted, check the actual allowlist and pin before asking
+   for another code. Module identity grants no UI, approval or admin authority.
+
+**Manual allowlist path.** `vade admin trust-key` concerns administrator devices,
+not module keys. Preserve the other entries and verify the public key before
+modifying the allowlist.
 
 The core public key the module must pin:
 
 ```bash
+sudo -u vade test -f /var/lib/vade/data/core.key && \
 sudo -u vade env PYTHONPATH=/opt/vade/current/core:/opt/vade/current/protocol/core/python \
   /opt/vade/current/.venv/bin/python -c \
   "from vade.identity import load_or_create; print(load_or_create('/var/lib/vade/data').public_key_hex)"
@@ -657,7 +683,7 @@ stopped** (it is read once at startup and rewritten atomically):
 }
 ```
 
-`fingerprint` must equal `sha256(bytes.fromhex(public_key))[:16]`, or the loader
+`fingerprint` must equal `hashlib.sha256(bytes.fromhex(public_key)).hexdigest()[:16]`, or the loader
 drops the entry (fail closed) and `candidate_keys()` will never authenticate
 it. `instance_id` defaults to `main` on the module side
 (`--instance-id` / `VADE_INSTANCE_ID`). Restart the core after editing.
@@ -666,19 +692,24 @@ it. `instance_id` defaults to `main` on the module side
 
 ```bash
 sudo -u vade env \
+  PYTHONPATH=/opt/vade/current/protocol/core/python \
   MODULE_KEY_PATH=/srv/vade-modules/echo/data/module.key \
   VADE_DATA_DIR=/srv/vade-modules/echo/data \
-  CORE_PUBLIC_KEY=<64 hex from 9.3> \
+  CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?set verified Core Noise public key}" \
   /srv/vade-modules/echo/venv/bin/python -m echo_module \
   --core ws://127.0.0.1:8443
 ```
 
 * `--core` also reads `VADE_CORE_URL`; `ws://` only if the core is plaintext on
   loopback, otherwise `wss://vade.example.com`.
-* For `wss://` with a self-signed certificate set `CORE_FINGERPRINT` to the
-  **certificate DER** SHA-256 prefix — `openssl x509 -in server.crt -outform DER
-  | sha256sum | cut -c1-16`. This is a different value from the SPKI pin that
-  `--print-tls-fingerprint` prints; the SDK compares the certificate DER.
+* With the matching SDK, `wss://` verifies the certificate chain and hostname.
+  Use `CORE_TLS_CA_FILE` for a trusted private CA PEM if necessary. Optional
+  `CORE_TLS_FINGERPRINT` and `CORE_NOISE_FINGERPRINT` pin the certificate DER and
+  Noise static public key respectively. Prefer full SHA-256 hex digests. Neither
+  is the SPKI prefix printed by `--print-tls-fingerprint` or a replacement for
+  `CORE_PUBLIC_KEY`. Verify your installed SDK before using older variables.
+  Do not disable certificate checks.
+
 * The module logs `module identity loaded` with its fingerprint, then
   `registered`. Reconnects are automatic (0.5 s → 30 s, jittered, forever).
 
@@ -689,6 +720,44 @@ authenticated). Revoking removes the whitelist record and closes live
 connections; the module then loops on handshake failure until you re-pair.
 
 ---
+
+### 9.6 Reviewed local modules
+
+Optional, off by default. Use a non-root Core account with a private persistent data
+directory and direct loopback WSS. **A module runs with the Core OS account's
+privileges and can access same-user files.** Only use code you trust as much as
+Core. Use separate operating-system accounts or containers for anything else.
+
+Provision the [RFC-0031 catalogue](rfc/RFC-0031-local-module-install.md) and all
+its reviewed wheels, SDK, protocol binding and native library in a read-only
+directory. Set `VADE_LOCAL_MODULE_CATALOG` to the absolute catalogue filename and
+`VADE_LOCAL_MODULE_CATALOG_SHA256` to its independently approved byte digest in
+the Core service configuration. Keep these files on the host. Never derive the
+trust anchor automatically from the downloaded catalogue at service startup.
+
+Format 1 does not pass provider settings. The opt-in format 2 candidate also
+requires an independent review of each public profile and its allowed values.
+Pin `VADE_LOCAL_MODULE_PUBLIC_PROFILES_SHA256` separately as described in
+[RFC-0031](rfc/RFC-0031-local-module-install.md). Never include secrets.
+For the matching Model candidate, first verify exclusive control of the local
+service and authorization to process conversation data. Loopback HTTP does
+not prove who operates that service. Otherwise leave the profile off.
+
+Restart Core. In the native device administration view select the package, verify
+the host, version, provenance and digest and confirm with your password. Wait for
+`ready`, not merely `installing`. A disabled or revoked identity cannot restart.
+An enabled, previously ready installation reconnects with its existing key on
+Core restart. `ready` verifies a connection, not a working provider. Check a
+benign operation with no fallback before use.
+A disconnected installation may be retried with a new review when offered.
+A profile interrupted after first enrollment but before `ready` stays blocked;
+investigate offline instead of overwriting its receipt or re-enrolling.
+
+Existing manual modules stay externally managed. To roll back, disable the node,
+revoke its identity if removing trust, stop Core, back up the data directory,
+unset both catalogue variables and any public profile pin, then restart.
+Removing the catalogue is **not** revocation.
+
 
 ## 10. systemd
 
@@ -725,8 +794,7 @@ core.
 
 ## 11. Reverse proxy
 
-Publish **only** the data plane. The admin plane stays on loopback and is
-reached through an SSH tunnel (§10.3).
+Publish **only** the data plane. Keep the admin listener on loopback (§11.3).
 
 ### 11.1 Caddy
 
@@ -791,22 +859,18 @@ Full sample: [`deploy/nginx.conf`](../deploy/nginx.conf) (drop-in for
 `127.0.0.1:8444` and `localhost:8444`; there is **no `[admin]` section** in the
 schema and `admin.allowed_hosts` is not settable. Every `/admin` request whose
 `Host` is not in that set gets `403 ORIGIN_MISMATCH`, and every request with an
-`Origin` other than `http(s)://<admin_host>` is rejected the same way. Bind it
-to `127.0.0.1` and tunnel:
+`Origin` other than `http(s)://<admin_host>` is rejected the same way. Keep the default loopback binding and access it from the same machine (§7).
 
-```bash
-ssh -N -L 8444:127.0.0.1:8444 ops@vade.example.com
-# then open http://127.0.0.1:8444/login (see §7.4 for what this build serves)
-```
+For direct access from a trusted private network, use a dedicated management
+address, a valid TLS certificate and key for that address, firewall restrictions,
+and the required initialisation credential or registered device. The URL, Host
+and Origin must match. Do not publish the management port to the Internet.
 
-If you must reach it over the network without SSH: set
-`admin_host = "192.0.2.10:8444"` (an address of that host), provide
-`[tls].cert`/`[tls].key` (mandatory for a non-loopback admin bind), firewall
-8444 to trusted networks, and browse to `https://192.0.2.10:8444` — the
-`Host`/`Origin` then match. A name-based vhost in front of it will not work.
-
-`--admin-allow-cidr` is accepted by argparse but **not enforced** in this
-build.
+This revision accepts repeated or comma-separated `--admin-allow-cidr` networks
+as an extra admin-only restriction on the **direct peer**. Forwarded headers
+are not evidence of client identity. Configure end-user policy at a proxy if
+one exists. Older binaries may parse this option without enforcement: verify
+the installed version. It is not a replacement for TLS, login or a firewall.
 
 ### 11.4 Proxy side effects you must know
 
@@ -823,16 +887,18 @@ build.
 
 ## 12. Health checks
 
+These are HTTP loopback examples. For Core TLS, use HTTPS with a trusted certificate. See the [separate container probe](../deploy/README.md).
+
 | Check | Command | Expected |
 |---|---|---|
-| data plane | `curl -fsS http://127.0.0.1:8443/healthz` | `{"ok": true, "version": "0.1.0", "policy_mode": "default"}` |
+| data plane | `curl -fsS http://127.0.0.1:8443/healthz` | `{"ok": true, "version": "<build-version>", "policy_mode": "default"}` |
 | admin plane | `curl -fsS http://127.0.0.1:8444/admin/api/health` | `{"ok":true,"version":"1.0.0","e2e_enabled":false,"audit":{…}}` |
 | port bound | `ss -ltnp \| grep -E '8443\|8444'` | two listeners on the configured addresses |
 | process | `systemctl is-active vade-core` | `active` |
 
 `/healthz` is unauthenticated and deliberately returns no config, fingerprints
-or module list. `version` is `vade.__version__` (for example `0.1.0-beta.1`),
-so it tracks the release.
+or module list. `version` is `vade.__version__` (for example `<build-version>`),
+so compare it with the build under test.
 
 `policy_mode` is `allow_all` only when `[dev].allow_all = true`; production
 must leave it `false` (the default).
@@ -844,16 +910,20 @@ A systemd timer or your monitor should treat a non-200 or a body without
 
 ## 13. Backup and restore
 
-Back up **both** the state and the configuration:
+Take a **single stopped recovery point**. Drain user writes, stop the Core
+(`sudo systemctl stop vade-core` for the sample unit), stop every independent
+module and verify all writers have exited. Keep them stopped through the
+snapshot and any cutover. Don't restart between the backup and the upgrade.
 
-```bash
-sudo systemctl stop vade-core
-
-sudo tar --numeric-owner -C / -czf "/var/backups/vade-$(date +%F-%H%M).tar.gz" \
-  var/lib/vade etc/vade
-
-sudo systemctl start vade-core
-```
+With the site's encrypted backup tooling, save the exact old binaries and
+dependency sets, service definitions, configuration, TLS/key material and the
+**whole** state of Core **and each module**. Include `/etc/vade`,
+`/var/lib/vade` and any other configured volumes, including external audit,
+skill, attachment and module paths. Exclude Core's transient `setup.token`.
+Preserve owners, permissions, SQLite sidecars and the matching blob files.
+Record the version, architecture, verified archive digests, public identity
+fingerprints and snapshot time separately. Restrict access and verify a
+restore in isolation before proceeding; don't attach state or keys to an issue.
 
 What is inside `data_dir` (all of it is state):
 
@@ -872,75 +942,54 @@ What is inside `data_dir` (all of it is state):
 | `skills/` | installed skills | losing it loses skills |
 | `setup.token` | pre-init only | **do not restore**: it rotates on start |
 
-```bash
-# restore
-sudo systemctl stop vade-core
-sudo tar --numeric-owner -C / -xzf /var/backups/vade-YYYY-MM-DD-HHMM.tar.gz
-sudo chown -R vade:vade /var/lib/vade
-sudo systemctl start vade-core
-curl -fsS http://127.0.0.1:8443/healthz
-```
+### Restore without mixing snapshots
 
-Notes:
-
-* Stopping the core is the only way to get a guaranteed-consistent copy of
-  SQLite files in WAL mode. If you cannot stop it, use
-  `sqlite3 <db> ".backup '<out>'"` per database and copy `blobs/` separately —
-  do not `cp` a live WAL database.
-* Encrypt the archive: it contains `core.key`, `admin.json`, device keys and
-  every conversation.
-* Test the restore on a spare host before you need it. Losing `core.key` is
-  recoverable only by re-pairing everything.
+1. Stop every writer. Retain the failed deployment separately for diagnosis;
+   **never unpack over it**. Restore to clean, isolated paths from one verified
+   recovery point. Keep traffic, external credentials and automatic module
+   launches blocked. Check mounts, ownership, permissions, TLS trust and all
+   effective data paths before starting anything. Don't reuse a setup token.
+2. A snapshot can predate a revocation. Reconcile the current trusted record
+   of revoked devices, module approvals, sessions, pairing codes and rotated
+   secrets **before reconnecting clients or modules**. If necessary, expire
+   old grants and pair again through supported controls. If you cannot
+   establish current authority or isolate startup, keep the service offline.
+3. While isolated, check data integrity and identity, then start only the
+   matching Core. Check §14 before bringing back reviewed modules and clients.
+   A live copy of a WAL database, or independent per-file backups, is not
+   evidence of a consistent restore across databases and files.
 
 ---
 
 ## 14. Upgrade and rollback
 
-The release is relocatable and self-contained; `data_dir` is the only thing
-that must survive.
+**Do not start an older Core against state a newer Core has opened.**
+For `v0.2.0-beta.1` → `v0.8.0-beta`, treat first startup as a possible
+storage change. The local mock trial is not a production migration tool.
 
-```bash
-VADE_VERSION=0.0.5-alpha
-ARCH=x86_64
-BASE="https://github.com/lshub2010/Vade/releases/download/v${VADE_VERSION}"
+1. Verify the exact build and architecture against trusted release checksums
+   (§3.1). Prepare the new tree and matching dependencies **alongside** the old
+   tree (§3.2); keep the existing account and defer switching `current`.
+   Check that both `core.toml` and `config.overrides.json` are compatible;
+   unknown keys can block startup. Do not erase settings to get past a failure.
+2. Freeze writes and verify the stopped backup (§13). Rehearse on a disposable
+   copy, not the only copy. Keep the system isolated during cutover. Switch
+   to the reviewed new stack and start Core first.
+3. At the configured endpoints, verify TLS trust and the expected identities.
+   Check the data plane's `/healthz` for the expected build and approval mode,
+   then `/admin/api/health` for management health. The old Linux x86_64
+   `0.2.0-beta.1` package can report `1.0.0` on the **admin** endpoint;
+   this is not its release version. Never bypass certificate verification.
+4. Recheck settings, a known session and an existing attachment. Verify
+   data pairing separately from administrator access. Reintroduce matching
+   modules and clients individually, check their actual workflows, then
+   resume normal writes.
 
-# 0) back up first (§13)
-sudo systemctl stop vade-core
-
-# 1) fetch + verify + unpack alongside the old tree
-cd /tmp
-curl -fLO "${BASE}/vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
-curl -fLO "${BASE}/SHA256SUMS"
-sha256sum -c SHA256SUMS --ignore-missing
-sudo tar -C /opt/vade/releases -xzf "vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
-sudo chown -R vade:vade "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}"
-sudo -u vade "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}/install.sh"
-
-# 2) switch and start
-OLD=$(readlink -f /opt/vade/current)
-sudo ln -sfn "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}" /opt/vade/current
-sudo systemctl start vade-core
-curl -fsS http://127.0.0.1:8443/healthz
-
-# 3) rollback if needed
-sudo systemctl stop vade-core
-sudo ln -sfn "$OLD" /opt/vade/current
-sudo systemctl start vade-core
-```
-
-Caveats:
-
-* `core.toml` is not rewritten by upgrades, but **a new key in the schema is
-  safe while an unknown key is fatal** — if you set a key that a newer build
-  added, rolling back to the old build will refuse to start with
-  `UNKNOWN_CONFIG_KEY`. Keep the previous `core.toml` with the previous tree.
-* No migration framework is documented for `sessions.db` / `blob.sqlite3` /
-  `audit.db`. If a future build changes a store, rollback means restoring the
-  pre-upgrade backup, not just flipping the symlink.
-* `config.overrides.json` written by the admin page survives in `data_dir` and
-  is validated on load — same unknown-key rule applies.
-* Keep the old release directory until the new one has served traffic for a
-  few days; disk is cheap, re-pairing is not.
+**Rollback loses changes since the snapshot.** Stop writes again and account
+for that loss first. Restore the matching old software, settings, Core state
+and all module data together using §13. Recheck authority and identity in
+isolation and repeat the health and workflow checks. Switching only the
+release symlink does not roll back data.
 
 ---
 
@@ -966,9 +1015,9 @@ Caveats:
 | `ADMIN_LOCKED` on setup | 5 wrong tokens from this IP in 5 min | wait 5 minutes |
 | Pairing locks for everyone behind a proxy | all clients are `127.0.0.1` (§11.4) | wait; do not spray codes |
 | Module: `core public key unknown` | `CORE_PUBLIC_KEY` unset and no `core_pin.json` | copy the 64-hex key from §9.3 |
-| Module: `core only accepts IK responders today` | `--pair-code` used | remove it; whitelist the key (§9.3) |
+| Module: `core only accepts IK responders today` | legacy SDK or Core | omit the code; enroll the key manually (§9.3) |
 | Module: handshake closes with 1011 | whitelist pool empty/unreadable | check `identity/whitelist.json` + fingerprint |
-| Module: `PERMISSION_DENIED` TLS fingerprint mismatch | `CORE_FINGERPRINT` is not the cert-DER prefix | recompute with `openssl x509 … \| sha256sum` |
+| Module: `PERMISSION_DENIED` TLS fingerprint mismatch | certificate and key pins mixed up | check the certificate DER, Noise key and CA; do not disable verification |
 | Uploads fail with an HTML `413` | proxy `client_max_body_size` | raise it above `attach.max_bytes` |
 | `admin print-setup-token` says “already initialised” | `admin/admin.json` exists | expected; the token is not used |
 | `admin …` says “core appears to be running” | the CLI refuses to write a live `data_dir` | stop the service first |
@@ -986,11 +1035,10 @@ Before you call it production:
       enforces this, but check anyway).
 - [ ] LLM key only in `/etc/vade/vade.env` (0600) or an orchestrator secret;
       `api_key_env` names it, never contains it.
-- [ ] Both planes bind loopback; only 443 is public.
+- [ ] Both planes bind loopback in proxy mode; only the data proxy is public.
 - [ ] TLS terminates at the proxy with a real certificate; HTTP redirects to
       HTTPS.
-- [ ] The admin plane is **not** published by the proxy; access is an SSH
-      tunnel or a firewalled LAN bind with core TLS.
+- [ ] The admin plane is **not** published by the proxy. Keep it on loopback or a restricted LAN with Core TLS and a firewall.
 - [ ] `[dev].allow_all = false`, `--strict` in the unit.
 - [ ] Setup completed (`admin/admin.json` exists, `setup.token` gone); the
       password is ≥12 chars and stored only as Argon2id.
@@ -1016,7 +1064,7 @@ data/
 ├── core.key                  0600  core X25519 seed
 ├── core.lock                 0600  single-instance lock (held while running)
 ├── pairing.sqlite3           0600  hashed pair codes
-├── pairing.pepper            0600  scrypt pepper
+├── pairing.pepper            0600  pair-code lookup secret
 ├── sessions.db               0600  conversations (SQLite, WAL)
 ├── blob.sqlite3              0600  attachment metadata
 ├── blobs/                    0700  attachment bytes (+ tmp/, orphan/)
@@ -1045,7 +1093,7 @@ Run on Linux x86_64, Python 3.12.3, `dev_gingshan`:
 | `python -m vade --help` / `admin --help` | flags and 11 subcommands as listed above |
 | start with a minimal `core.toml` | `vade: listeners up — data ws://127.0.0.1:18443 admin http://127.0.0.1:18444` |
 | banner | `pair_code=… purpose=browser expires_in=600s` + `setup_token=acs_…` |
-| `GET /healthz` | `{"ok": true, "version": "0.1.0", "policy_mode": "default"}` |
+| `GET /healthz` | `{"ok": true, "version": "<build-version>", "policy_mode": "default"}` |
 | `GET /admin/api/health` | `200` with audit counters |
 | `GET /login`, `GET /` | `200 text/html` (built `admin-ui/dist/index.html`) |
 | `GET /assets/index-*.js` | `200` — mounted SPA bundle (§7.4) |

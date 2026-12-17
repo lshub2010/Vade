@@ -168,3 +168,19 @@ def test_a_cursor_still_inside_the_ring_needs_no_resync():
         assert _ids(frames) == list(range(3, 13))
 
     asyncio.run(scenario())
+
+
+def test_a_cursor_ahead_of_a_restarted_core_resyncs_before_new_rows():
+    async def scenario():
+        stream = EventStream(ping_s=5)
+        source = stream.events("754")
+        try:
+            reset = await asyncio.wait_for(anext(source), timeout=2)
+            assert _types([reset]) == ["resync"] and not _ids([reset])
+            stream.publish("node.upsert", {"id": "first"})
+            row = await asyncio.wait_for(anext(source), timeout=2)
+            assert _ids([row]) == [1] and _types([row]) == ["node.upsert"]
+        finally:
+            await source.aclose()
+
+    asyncio.run(scenario())

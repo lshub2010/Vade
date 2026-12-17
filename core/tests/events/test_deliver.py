@@ -619,3 +619,31 @@ def test_session_ids_falls_back_when_the_store_has_no_light_pager(tmp_path):
     assert len(ids) == SESSION_PAGE_SIZE + 1
     assert "s1" in ids
 
+
+
+def test_flush_cannot_overtake_an_inflight_last_turn():
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        observed = []
+
+        async def slow(frame):
+            topic = frame["params"]["topic"]
+            if topic == "session.turn":
+                entered.set()
+                await release.wait()
+            observed.append(topic)
+
+        queue = DeliveryQueue("one", "c", sink=slow)
+        queue.offer({"topic": "session.turn", "payload": {}})
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        queue.offer({"topic": "session.closed", "payload": {}})
+        flush = asyncio.create_task(queue.drain())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not flush.done() and observed == []
+        release.set()
+        await asyncio.wait_for(flush, timeout=1)
+        assert observed == ["session.turn", "session.closed"]
+        queue.close()
+
+    asyncio.run(scenario())

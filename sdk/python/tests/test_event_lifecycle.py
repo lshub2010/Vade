@@ -28,7 +28,7 @@ class Link:
                 raise self.reply
             return self.reply
         if method == "module/register":
-            return {}
+            return {"accepted": True}
         if method == "skill/proposal":
             return {"status": "pending"}
         raise AssertionError(method)
@@ -174,3 +174,61 @@ async def test_revocation_invalidates_inflight_grant_and_requires_fresh_consent(
     assert not await module.set_event_delivery_enabled(True)
     assert len(module._transport.calls) == 2
     await module._stop_event_delivery()
+
+
+async def test_slow_event_cleanup_does_not_serialize_new_grant():
+    module = app()
+    started, cleaning, release = (asyncio.Event() for _ in range(3))
+    seen = []
+
+    async def callback(topic, args):
+        if args["current"]:
+            seen.append(await module.propose_skill({"action": "create", "name": "current"}))
+            return
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            with pytest.raises(ToolError, match="PERMISSION_DENIED"):
+                await module.propose_skill({"action": "create", "name": "retired"})
+
+    module.on_event(callback).subscribe_events(TOPICS)
+    old, current = (Link({"accepted": TOPICS}) for _ in range(2))
+    module._transport = old
+    await module._start_event_delivery()
+    retired = asyncio.create_task(module.dispatch_event("session.closed", {"current": False}))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(module._stop_event_delivery(), 1)
+        await asyncio.wait_for(cleaning.wait(), 1)
+        module._transport = current
+        await module._start_event_delivery()
+        assert not retired.done()
+        await asyncio.wait_for(module.dispatch_event("session.closed", {"current": True}), 1)
+        assert seen == [{"status": "pending"}]
+    finally:
+        release.set()
+        await asyncio.gather(retired, return_exceptions=True)
+        await module._stop_event_delivery()
+    assert retired.cancelled() and not module._event_calls
+    assert [method for method, _ in current.calls] == ["events/subscribe", "skill/proposal"]
+    assert [method for method, _ in old.calls] == ["events/subscribe"]
+
+
+async def test_event_background_can_pause_its_own_delivery():
+    module = app()
+    finished = asyncio.Event()
+
+    async def background():
+        assert await module.set_event_delivery_enabled(False)
+        finished.set()
+
+    module.on_event(lambda *_: None).subscribe_events(TOPICS, while_subscribed=background)
+    module._transport = Link({"accepted": TOPICS})
+    await module._start_event_delivery()
+    task = module._event_task
+    await asyncio.wait_for(finished.wait(), 1)
+    await task
+    assert not module._granted_topics and module._event_task is None

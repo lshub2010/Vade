@@ -7,6 +7,9 @@
  * - 不缓存：管理面的状态是实时值，`cache: 'no-store'`。
  */
 
+import { documentMode, unsupportedDocument } from './host.ts';
+import { injectedSession } from './nativeBridge.ts';
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -19,27 +22,42 @@ export class ApiError extends Error {
   }
 }
 
+// Initialize once per document, not on every React mount. After a 401 or
+// logout the same window must never silently re-import its initial bearer.
 let accessToken: string | null = null;
 //: Double-submit token from the login/refresh response. Not a bearer secret,
 //: but losing it on reload made logout-after-refresh fail silently (review P1).
 //: sessionStorage is per-tab and cleared when the tab closes.
 const CSRF_STORAGE_KEY = "vade.admin.csrf";
 let csrfToken: string | null = (() => {
+  if (unsupportedDocument || documentMode !== 'browser') return null;
   try {
     return sessionStorage.getItem(CSRF_STORAGE_KEY);
   } catch {
     return null;
   }
 })();
+{
+  const grant = injectedSession();
+  if (grant) {
+    accessToken = grant.access_token;
+    csrfToken = grant.csrf_token ?? null;
+  }
+}
+
 const unauthorizedListeners = new Set<() => void>();
 
 export function setAccessToken(token: string | null): void {
+  if (token !== null && (unsupportedDocument || documentMode !== undefined)) {
+    throw new Error('页面不接受动态注入的设备凭据。');
+  }
   accessToken = token;
   if (token === null) setCsrfToken(null);
 }
 
 export function setCsrfToken(token: string | null): void {
   csrfToken = token;
+  if (unsupportedDocument || documentMode !== 'browser') return;
   try {
     if (token) sessionStorage.setItem(CSRF_STORAGE_KEY, token);
     else sessionStorage.removeItem(CSRF_STORAGE_KEY);
@@ -63,7 +81,9 @@ export function onUnauthorized(listener: () => void): () => void {
   };
 }
 
-function emitUnauthorized(): void {
+export function invalidateSession(quiet = false): void {
+  setAccessToken(null);
+  if (quiet) return;
   for (const listener of unauthorizedListeners) listener();
 }
 
@@ -71,7 +91,7 @@ export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal;
-  /** Strong, quoted per-item validator from config. Never use a wildcard. */
+  /** Strong, quoted per-item validator. Never use a wildcard. */
   ifMatch?: string;
   /** 不附带 Bearer（登录 challenge / login / health / 探测 cookie 会话）。 */
   anonymous?: boolean;
@@ -105,24 +125,63 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
+const browserPosts = new Set([
+  '/admin/setup', '/admin/setup/unlock', '/admin/api/login', '/admin/api/login/challenge', '/admin/api/logout',
+]);
+
+// This is an extra client-side guard, not an authorization decision. Core
+// still validates the real session, origin, CSRF and operation independently.
+function checkRequest(path: string, method: string, anonymous: boolean): void {
+  const route = path.split('?')[0];
+  if (unsupportedDocument || !route.startsWith('/admin/') ||
+      /[\\#\s]|%2e|%2f|%5c|\/\.{1,2}(?:\/|$)/i.test(route)) {
+    throw new Error('管理请求必须使用同源路径。');
+  }
+  if (route === '/admin/api/logout-all' || route === '/admin/api/password') {
+    throw new ApiError(403, 'READ_ONLY_SESSION', '请在 Vade 原生管理界面确认此操作。');
+  }
+  if (documentMode === 'browser' && method !== 'GET' && !(method === 'POST' && browserPosts.has(route))) {
+    throw new ApiError(403, 'READ_ONLY_SESSION', '浏览器会话只读。');
+  }
+  if (documentMode !== 'webview') return;
+  if (!accessToken) throw new ApiError(401, 'AUTH_FAILED', '请在原生界面重新登录。');
+  if (anonymous && route === '/admin/api/health' && method === 'GET') return;
+  const permitted =
+    (method === 'GET' && path === '/admin/api/local-modules') ||
+    (method === 'GET' && /^\/admin\/api\/(?:health|devices|config|audit|memory|skills|layout|nodes)(?:\/|$)/.test(route)) ||
+    (method === 'PUT' && route === '/admin/api/config') ||
+    (method === 'PATCH' && /^\/admin\/api\/(?:layout|nodes\/[^/]+)$/.test(route)) ||
+    (method === 'POST' && /^\/admin\/api\/(?:logout|invites|layout\/auto|devices\/[^/]+\/revoke|nodes\/[^/]+\/(?:disconnect|revoke)|memory\/[^/]+\/(?:promote|archive|restore))$/.test(route)) ||
+    (method === 'DELETE' && /^\/admin\/api\/invites\/[^/]+$/.test(route));
+  if (anonymous || !permitted) {
+    throw new Error('请在原生界面完成身份验证或审批。');
+  }
+}
+
 export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const method = options.method ?? 'GET';
+  checkRequest(path, method, options.anonymous === true);
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   if (options.ifMatch !== undefined) {
-    if (method !== 'PUT' || !/^"[!#-~]{1,256}"$/.test(options.ifMatch)) {
-      throw new Error('更新条件无效，请刷新配置。');
-    }
+    const config = method === 'PUT' && /^"[!#-~]{1,256}"$/.test(options.ifMatch);
+    const node = /^"node-v1-[0-9a-f]{32}"$/.test(options.ifMatch) && (
+      (method === 'PATCH' && /^\/admin\/api\/nodes\/[a-z0-9_.-]+%23[a-z0-9-]+$/.test(path)) ||
+      (method === 'POST' && /^\/admin\/api\/nodes\/[a-z0-9_.-]+%23[a-z0-9-]+\/(disconnect|revoke)$/.test(path))
+    );
+    if (!config && !node) throw new Error('更新条件无效，请刷新后核对。');
     headers['If-Match'] = options.ifMatch;
   }
   if (!options.anonymous && accessToken) headers.Authorization = `Bearer ${accessToken}`;
   if (!options.anonymous && csrfToken && method !== 'GET') headers['X-CSRF-Token'] = csrfToken;
 
+  const sessionCsrf = csrfToken;
   const response = await fetch(path, {
     method,
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    credentials: 'same-origin',
+    mode: 'same-origin',
+    credentials: documentMode === 'webview' || accessToken ? 'omit' : 'same-origin',
     cache: 'no-store',
     redirect: 'error',
     signal: options.signal,
@@ -131,8 +190,10 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
   const payload = await readJson(response);
 
   if (response.status === 401) {
-    accessToken = null;
-    if (!options.quietAuthFailure) emitUnauthorized();
+    // An old startup probe may finish after a fresh browser login.
+    if (sessionCsrf === csrfToken && !options.signal?.aborted) {
+      invalidateSession(options.quietAuthFailure && documentMode !== 'webview');
+    }
     throw new ApiError(401, errorCodeFrom(payload) ?? 'AUTH_FAILED', 'AUTH_FAILED');
   }
 
@@ -142,6 +203,9 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
     throw new ApiError(response.status, code, message);
   }
 
+  if (path === '/admin/api/local-modules' && response.status !== 200) {
+    throw new ApiError(response.status, 'PROTOCOL_MISMATCH', '本机模块清单响应不完整。');
+  }
   return payload as T;
 }
 

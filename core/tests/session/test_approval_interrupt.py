@@ -84,6 +84,47 @@ class _AwaitingExecutor:
         return TurnOutcome(assistant_text="done", stopped_reason="stop")
 
 
+def test_approval_event_and_reattach_share_the_minted_unix_ms_deadline(tmp_path):
+    """A device compares expires_at to epoch milliseconds, not Core's monotonic clock."""
+
+    async def scenario():
+        mono = 12.5
+        manager = ApprovalManager(
+            timeout_s=60.0, wall_clock=lambda: 1797261442.25, clock=lambda: mono,
+            approver_probe=lambda: True,
+        )
+        adapter = PolicyAdapter(manager)
+        log = SessionLog(SQLiteStore(tmp_path / "deadline.db"))
+        log.approval_port = _LazyApproval(_App(adapter))
+        session = log.create_session()
+
+        async def emit(kind: str, payload: Any) -> None:
+            await log.emit(session.id, kind, payload)
+
+        try:
+            pending, _ = await adapter.open_request(ApprovalRequest(
+                session_id=session.id, turn_id="t-1", tool_id=TOOL,
+                args={"path": "notes.md"}, risk="high", expires_at=0, emit=emit,
+            ))
+            assert pending is not None
+            [event] = [e for e in _events(log, session.id) if e.type == "turn.approval_required"]
+            assert event.payload["expires_at"] == 1797261502250
+            manager.timeout_s = 120.0  # a later config change cannot extend this prompt
+            mono = 72.499
+            [row] = log.snapshot(session.id)["pending_approvals"]
+            assert row["request_id"] == event.payload["request_id"] == pending.request_id
+            assert row["expires_at"] == event.payload["expires_at"]
+            assert row["created_at"] == 1797261442.25
+            assert row["deadline"] == 72.5
+            mono = 72.5
+            assert log.snapshot(session.id)["pending_approvals"] == []
+            assert manager.decision_of(pending.request_id) == "timeout"
+        finally:
+            await log.close()
+
+    asyncio.run(scenario())
+
+
 def test_a_minted_approval_is_listed_closed_once_and_dequeued(tmp_path):
     """RFC-0009 §6.2: the page path mints without a waiter; the sweep owns it.
 
@@ -194,6 +235,13 @@ def test_an_awaited_approval_is_closed_once_after_the_interrupt(tmp_path):
 class _Connection:
     auth_mode = "device_key"
     device_id = "dev-1"
+    connection_id = "device-test"
+
+    def native_ui_live(self):
+        return True
+
+    async def send_json(self, frame):
+        pass
 
 
 def test_approval_decide_publishes_one_resolved_event_in_approve_vocabulary(tmp_path):
@@ -210,9 +258,13 @@ def test_approval_decide_publishes_one_resolved_event_in_approve_vocabulary(tmp_
         assert await wait_until(lambda: manager.pending_count == 1)
         request_id = manager.pending_requests()[0]["request_id"]
 
-        reply = await rpc.approval_decide(_Connection(), {
+        device = _Connection()
+        attached = await rpc.ui_attach(device, {"session_id": session.id, "native_approval_v1": True})
+        reply = await rpc.approval_decide(device, {
             "request_id": request_id, "decision": "approve", "scope": "once",
+            "session_id": session.id, "approval_lease": attached["approval_lease"],
         })
+        await rpc.ui_detach(device, {"session_id": session.id})
         assert reply == {"ok": True}
         await log.wait_idle(session.id)
 
@@ -226,5 +278,36 @@ def test_approval_decide_publishes_one_resolved_event_in_approve_vocabulary(tmp_
         assert payload["state"] == "running"
         assert manager.pending_count == 0
         assert executor.decision is not None and executor.decision.allowed is True
+
+    asyncio.run(scenario())
+
+
+def test_replacement_while_decision_waits_for_lock_invalidates_the_old_offer(tmp_path):
+    async def scenario():
+        executor = _AwaitingExecutor(None, None)
+        manager, adapter, log = _stack(tmp_path, executor)
+        executor.log, executor.port = log, adapter
+        rpc = SessionRPC(log, approval=lambda: adapter)
+        session = log.create_session()
+        device = _Connection()
+        await log.submit(session.id, [{"type": "text", "text": "fixture"}], "c1")
+        assert await wait_until(lambda: manager.pending_count == 1)
+        old = await rpc.ui_attach(device, {"session_id": session.id, "native_approval_v1": True})
+        request_id = old["snapshot"]["pending_approvals"][0]["request_id"]
+        decision = {"request_id": request_id, "session_id": session.id, "scope": "once",
+                    "approval_lease": old["approval_lease"], "decision": "approve"}
+        async with manager._lock:
+            stale = asyncio.create_task(rpc.approval_decide(device, decision))
+            await asyncio.sleep(0)
+            assert not stale.done()
+            new = await rpc.ui_attach(device, {"session_id": session.id, "native_approval_v1": True})
+        with pytest.raises(VadeError) as rejected:
+            await stale
+        assert rejected.value.code == "APPROVER_INVALID"
+        assert manager.pending_count == 1 and manager.decision_of(request_id) is None
+        await rpc.approval_decide(device, {**decision, "approval_lease": new["approval_lease"]})
+        await log.wait_idle(session.id)
+        assert executor.decision.allowed and len(_resolved(log, session.id)) == 1
+        await rpc.ui_detach(device, {"session_id": session.id})
 
     asyncio.run(scenario())

@@ -24,7 +24,7 @@ from pathlib import Path
 
 from ..errors import VadeError
 
-__all__ = ["cert_fingerprint_hex", "spki_fingerprint_hex", "ensure_certificates"]
+__all__ = ["cert_fingerprint_hex", "spki_fingerprint_hex", "self_signed_invitation_pin", "ensure_certificates"]
 
 
 def cert_fingerprint_hex(cert_path: Path | str) -> str:
@@ -48,7 +48,6 @@ def spki_fingerprint_hex(cert_path: Path | str) -> str:
     """
     try:
         from cryptography import x509  # type: ignore
-        from cryptography.hazmat.primitives import serialization  # type: ignore
     except ImportError:
         raise VadeError(
             "UNSUPPORTED",
@@ -57,6 +56,31 @@ def spki_fingerprint_hex(cert_path: Path | str) -> str:
         ) from None
 
     certificate = x509.load_pem_x509_certificate(Path(cert_path).read_bytes())
+    return _spki_pin(certificate)
+
+
+def self_signed_invitation_pin(cert_path: Path | str) -> str | None:
+    """D78: only the configured TLS leaf can bootstrap a native invitation.
+
+    Never pin an issuer in the remainder of the PEM chain. A matching issuer
+    name alone (e.g. a CA rollover certificate) does not prove self-signature.
+    """
+    from cryptography import x509
+    from cryptography.exceptions import InvalidSignature
+
+    leaf = x509.load_pem_x509_certificate(Path(cert_path).read_bytes())
+    if leaf.subject != leaf.issuer:
+        return None
+    try:
+        leaf.verify_directly_issued_by(leaf)
+    except (InvalidSignature, ValueError, TypeError):
+        return None
+    return _spki_pin(leaf)
+
+
+def _spki_pin(certificate) -> str:
+    from cryptography.hazmat.primitives import serialization
+
     spki = certificate.public_key().public_bytes(
         encoding=serialization.Encoding.DER,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,

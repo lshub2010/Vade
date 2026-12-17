@@ -31,6 +31,7 @@ from typing import Any, Callable
 import httpx
 import pytest
 
+from vade import __version__
 from vade.__main__ import _serve, announce_setup_token, install_shutdown_handlers, setup_banner_lines
 from vade.admin import server as admin_server
 from vade.admin import setup_token
@@ -58,11 +59,20 @@ def _config(tmp_path: Path, *, admin_host: str = "127.0.0.1:0", listen: str = "1
 
 
 def _start_core(tmp_path: Path, *, admin_host: str = "127.0.0.1:0",
+                listen: str = "127.0.0.1:0",
+                admin_allow_cidr: list[str] | None = None,
+                tls: tuple[str, str] | None = None,
                 print_setup_token: bool = False) -> tuple[dict[str, Any], threading.Thread, list[BaseException]]:
     """Run `_serve` in a worker thread; return once both sockets are bound."""
     import uvicorn
 
-    app = App(_config(tmp_path, admin_host=admin_host))
+    if tls:
+        app = App(load_config(cli={
+            "core.data_dir": str(tmp_path), "core.listen": listen,
+            "core.admin_host": admin_host, "tls.cert": tls[0], "tls.key": tls[1],
+        }))
+    else:
+        app = App(_config(tmp_path, admin_host=admin_host, listen=listen))
     ready: dict[str, Any] = {}
     event = threading.Event()
     errors: list[BaseException] = []
@@ -74,7 +84,7 @@ def _start_core(tmp_path: Path, *, admin_host: str = "127.0.0.1:0",
     def run() -> None:
         try:
             _serve(app, uvicorn, strict=False, pair_banner=False, on_ready=on_ready,
-                   print_setup_token=print_setup_token)
+                   print_setup_token=print_setup_token, admin_allow_cidr=admin_allow_cidr)
         except BaseException as exc:  # noqa: BLE001 - surfaced by the test
             errors.append(exc)
             event.set()
@@ -231,7 +241,8 @@ def test_setup_banner_prints_the_mask_never_the_token():
     assert f"setup_token={setup_token.mask(token)}" in text
     assert "/data/setup.token" in text
     assert "print-setup-token" in text
-    assert "http://127.0.0.1:8444/admin/setup" in text
+    assert "open http://127.0.0.1:8444/#/setup in the bundled UI" in text
+    assert "JSON API: http://127.0.0.1:8444/admin/setup" in text
 
 
 def test_startup_plaintext_requires_the_complete_option():
@@ -245,6 +256,7 @@ def test_startup_plaintext_requires_the_complete_option():
 
 
 @pytest.mark.parametrize("opt_in", [False, True])
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_setup_stdout_opt_in_never_changes_banner_logs_or_ready(tmp_path, monkeypatch, capsys, caplog, opt_in):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     ready, thread, errors = _start_core(tmp_path, print_setup_token=opt_in)
@@ -318,6 +330,128 @@ def test_a_sigint_also_stops_every_listener():
 
 
 # --------------------------------------------------- both listeners on one loop
+@pytest.mark.usefixtures("disposable_process_guard")
+def test_setup_invite_pins_actual_self_signed_listener(tmp_path, monkeypatch):
+    import ssl
+
+    from vade.identity.tls import ensure_certificates, spki_fingerprint_hex
+
+    monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
+    tls = ensure_certificates(None, None, tmp_path)
+    expected = spki_fingerprint_hex(tls[0])
+    ready, thread, errors = _start_core(tmp_path, tls=tls)
+    try:
+        authority = f"127.0.0.1:{ready['admin_port']}"
+        setup = httpx.get(f"https://{authority}/admin/setup", timeout=10,
+                          trust_env=False, verify=ssl.create_default_context(cafile=tls[0]))
+        setup.raise_for_status()
+        body = setup.json()
+        assert re.fullmatch(
+            rf"vade://bind\?h={re.escape(authority)}&fp={body['fp8']}&t=[A-Z2-9]{{26}}&v=1&tls={expected}",
+            body["bind_url"],
+        )
+    finally:
+        _stop_core(ready, thread, errors)
+
+
+@pytest.mark.parametrize("fixed", [True, False], ids=["fixed", "ephemeral"])
+def test_ipv6_invitation_matches_tls_host_and_signed_hello(tmp_path, monkeypatch, fixed, request):
+    import base64
+    import errno
+    import hashlib
+    import ssl
+    from urllib.parse import parse_qs, urlsplit
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from vade.identity.tls import ensure_certificates, spki_fingerprint_hex
+
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+            port = probe.getsockname()[1] if fixed else 0
+    except OSError as exc:
+        if exc.errno not in {errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT}:
+            raise
+        pytest.skip("no IPv6 loopback available")
+    monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
+    tls = ensure_certificates(None, None, tmp_path, san=["::1"])
+    # The guard fixture must only arm after the optional loopback probe:
+    # on Windows its teardown checks that _serve actually reached the guard.
+    request.getfixturevalue("disposable_process_guard")
+    ready, thread, errors = _start_core(
+        tmp_path, listen="[::1]:0", admin_host=f"[::1]:{port}", tls=tls,
+    )
+    try:
+        actual = ready["admin_port"]
+        assert actual and (not fixed or actual == port)
+        authority = f"[::1]:{actual}"
+        origin = f"https://{authority}"
+        assert ready["admin_url"] == origin
+        with httpx.Client(verify=ssl.create_default_context(cafile=tls[0]), trust_env=False, timeout=10) as client:
+            data = f"https://[::1]:{ready['data_port']}"
+            assert client.get(data + "/healthz").status_code == 200
+            assert client.get(data + "/admin/setup").status_code == 404
+            # No new alias, origin exemption or token bypass for IPv6.
+            setup = origin + "/admin/setup"
+            assert client.get(setup, headers={"Host": f"[::2]:{actual}"}).status_code == 403
+            assert client.get(setup, headers={"Origin": data}).status_code == 403
+            reply = client.post(setup + "/unlock", headers={"Origin": origin},
+                                json={"setup_token": setup_token.read_token(tmp_path)})
+            reply.raise_for_status()
+            fields = parse_qs(urlsplit(reply.json()["bind_url"]).query, strict_parsing=True)
+            assert fields["h"] == [authority]
+            assert fields["tls"] == [spki_fingerprint_hex(tls[0])]
+            ticket, = fields["t"]
+            response = client.post(origin + "/admin/bind/info", headers={"X-Bind-Ticket": ticket}, json={})
+            response.raise_for_status()
+            info = response.json()
+            assert fields["fp"] == [info["fp8"]]
+            message = "\n".join([
+                "vade-bind-hello-v1", info["kex_pub"], info["challenge"],
+                hashlib.sha256(ticket.encode()).hexdigest(), authority,
+            ]).encode()
+            identity = Ed25519PublicKey.from_public_bytes(base64.b64decode(info["core_pub"]))
+            identity.verify(base64.b64decode(info["hello_sig"]), message)
+    finally:
+        _stop_core(ready, thread, errors)
+
+
+def test_setup_pin_is_gated_and_malformed_pin_cannot_downgrade(tmp_path):
+    from vade.admin.setup import SetupService
+
+    service = SetupService(tmp_path, "localhost:8444", "1" * 16)
+    service.tls_pin = "2" * 16
+    assert service.state(loopback=False, unlocked=False) == {"setup_required": True, "requires_token": True}
+    assert service.state(loopback=False, unlocked=True)["bind_url"].endswith("&tls=" + "2" * 16)
+    service.tls_pin = "2" * 15
+    with pytest.raises(ValueError):
+        service.create_ticket()
+
+
+@pytest.mark.parametrize("same_name", [False, True])
+def test_ca_issued_leaf_never_imports_a_pin_from_the_chain(tmp_path, same_name):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from vade.identity.tls import ensure_certificates, self_signed_invitation_pin
+
+    cert, key = ensure_certificates(None, None, tmp_path)
+    ca = x509.load_pem_x509_certificate(Path(cert).read_bytes())
+    signer = serialization.load_pem_private_key(Path(key).read_bytes(), password=None)
+    name = ca.subject if same_name else x509.Name.from_rfc4514_string("CN=another")
+    child = (x509.CertificateBuilder().subject_name(name).issuer_name(ca.subject)
+             .public_key(ec.generate_private_key(ec.SECP256R1()).public_key())
+             .serial_number(x509.random_serial_number())
+             .not_valid_before(ca.not_valid_before_utc).not_valid_after(ca.not_valid_after_utc)
+             .sign(signer, hashes.SHA256()))
+    chain = tmp_path / "chain.pem"
+    chain.write_bytes(child.public_bytes(serialization.Encoding.PEM) + Path(cert).read_bytes())
+    assert self_signed_invitation_pin(chain) is None
+
+
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, monkeypatch):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     ready, thread, errors = _start_core(tmp_path)
@@ -326,19 +460,22 @@ def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, m
         data_port = ready["data_port"]
         assert admin_port != data_port
 
-        health = httpx.get(f"http://127.0.0.1:{admin_port}/admin/api/health", timeout=10)
+        health = httpx.get(f"http://127.0.0.1:{admin_port}/admin/api/health", timeout=10, trust_env=False)
         assert health.status_code == 200, health.text
         assert health.json()["ok"] is True
         # The Host allow-list must have followed the kernel-assigned port; a
         # stale `127.0.0.1:0` would answer 403 ORIGIN_MISMATCH here.
-        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=10).status_code == 200
+        data = httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=10, trust_env=False)
+        assert data.status_code == 200
+        assert data.json()["version"] == health.json()["version"] == __version__
 
-        setup = httpx.get(f"http://127.0.0.1:{admin_port}/admin/setup", timeout=10)
+        setup = httpx.get(f"http://127.0.0.1:{admin_port}/admin/setup", timeout=10, trust_env=False)
         assert setup.status_code == 200
         body = setup.json()
         assert body["setup_required"] is True and body["requires_token"] is False
         assert f":{admin_port}" in body["bind_url"], "bind_url still points at the :0 placeholder"
 
+        assert "&tls=" not in body["bind_url"]
         token_file = tmp_path / "setup.token"
         assert token_file.exists()
         token = token_file.read_text(encoding="ascii")
@@ -347,8 +484,11 @@ def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, m
         _stop_core(ready, thread, errors)
 
     assert _port_closed(ready["admin_port"]) and _port_closed(ready["data_port"])
+    from vade.admin.locks import acquire_instance_lock, release_instance_lock
+    release_instance_lock(acquire_instance_lock(tmp_path))
 
 
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_initialised_core_does_not_banner_or_keep_a_stale_token(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     (tmp_path / "admin").mkdir(parents=True)
@@ -358,7 +498,7 @@ def test_initialised_core_does_not_banner_or_keep_a_stale_token(tmp_path, monkey
     ready, thread, errors = _start_core(tmp_path)
     try:
         assert not (tmp_path / "setup.token").exists(), "a token left over after setup must be removed"
-        health = httpx.get(f"http://127.0.0.1:{ready['admin_port']}/admin/api/health", timeout=10)
+        health = httpx.get(f"http://127.0.0.1:{ready['admin_port']}/admin/api/health", timeout=10, trust_env=False)
         assert health.status_code == 200
     finally:
         _stop_core(ready, thread, errors)
@@ -402,7 +542,7 @@ def _wait_for_http(url: str, proc: subprocess.Popen[str], timeout: float = 60.0)
         if proc.poll() is not None:
             raise AssertionError(f"core exited before {url} answered (rc={proc.returncode})")
         try:
-            if httpx.get(url, timeout=1).status_code == 200:
+            if httpx.get(url, timeout=1, trust_env=False).status_code == 200:
                 return
         except httpx.HTTPError:
             pass
@@ -415,7 +555,7 @@ def test_python_m_vade_admin_listener_stops_cleanly_on_sigterm(tmp_path):
     proc = _spawn_core(tmp_path, data_port, admin_port)
     try:
         _wait_for_http(f"http://127.0.0.1:{admin_port}/admin/api/health", proc)
-        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=5).status_code == 200
+        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=5, trust_env=False).status_code == 200
         # HTTP sockets may answer briefly before the announcement. This test
         # checks the banner as well as healthy shutdown, so wait for the banner.
         prefix: list[str] = []
@@ -462,3 +602,39 @@ def test_sigterm_between_listener_bind_and_ready_banner(tmp_path):
             proc.kill()
             proc.wait(timeout=10)
     assert _port_closed(data_port) and _port_closed(admin_port)
+
+
+def test_cli_admin_allow_cidr_is_narrowing_only_and_rejects_invalid_before_start(tmp_path):
+    import uvicorn
+    from vade.__main__ import build_parser
+
+    args = build_parser().parse_args(["--admin-allow-cidr", "127.0.0.1/32",
+                                      "--admin-allow-cidr", "::1/128"])
+    parsed = admin_server.parse_source_networks(args.admin_allow_cidr)
+    assert [str(net) for net in parsed] == ["127.0.0.1/32", "::1/128"]
+    for invalid in ("", "x", "127.0.0.1/8", "10.0.0.0/8,"):
+        with pytest.raises(VadeError, match="admin-allow-cidr"):
+            _serve(App(_config(tmp_path / "missing")), uvicorn, strict=False,
+                   pair_banner=False, admin_allow_cidr=[invalid])
+        assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("cidr,expected", [("127.0.0.1/32", 200), ("192.0.2.0/24", 403)])
+@pytest.mark.usefixtures("disposable_process_guard")
+def test_live_admin_source_filter_is_not_a_login_or_a_data_plane_filter(tmp_path, cidr, expected):
+    import httpx
+
+    ready, thread, errors = _start_core(tmp_path, admin_allow_cidr=[cidr])
+    try:
+        with httpx.Client(trust_env=False, timeout=3) as http:
+            resp = http.get(ready["admin_url"] + "/admin/api/health")
+            assert resp.status_code == expected
+            if expected == 403:
+                assert resp.json()["error"]["code"] == "PERMISSION_DENIED"
+            # The source allow-list is not an authentication grant.
+            assert http.get(ready["admin_url"] + "/admin/api/nodes",
+                            headers={"Sec-Fetch-Site": "same-origin"}).status_code != 200
+            data = http.get("http://127.0.0.1:%d/admin/api/health" % ready["data_port"])
+            assert data.status_code == 404
+    finally:
+        _stop_core(ready, thread, errors)

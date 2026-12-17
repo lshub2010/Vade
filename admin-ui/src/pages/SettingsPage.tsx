@@ -2,10 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { ApiError, api, describeError } from '../app/api';
 import { useAuth } from '../app/auth';
-import { ConfirmDialog } from '../app/ConfirmDialog';
 import type { ConfigItem, ConfigListResponse, ConfigUsage } from '../app/types';
 import { DevicesCard } from './settings/DevicesCard';
-import { PasswordCard } from './settings/PasswordCard';
 import { PolicyCard } from './settings/PolicyCard';
 import { ReadOnlyCard } from './settings/ReadOnlyCard';
 
@@ -83,11 +81,16 @@ export function SettingsPage(): ReactElement {
         </span>
       </header>
 
-      <PasswordCard readOnly={readOnly} />
+      <section className="card" aria-labelledby="settings-native-account">
+        <header className="card-head">
+          <h2 id="settings-native-account">管理登录</h2>
+        </header>
+        <p className="notice">
+          请在 Vade 原生管理界面更改管理员密码、登出全部设备或添加设备。本页不收集密码，也不执行这些操作。
+        </p>
+      </section>
 
       <DevicesCard readOnly={readOnly} />
-
-      <LogoutAllCard readOnly={readOnly} />
 
       {configError ? (
         <div className="alert" role="alert">
@@ -118,98 +121,13 @@ export function SettingsPage(): ReactElement {
             onSaved={onSaved}
             reloadConfig={loadConfig}
             onUsageRefresh={() => void loadUsage()}
-            fp8={fp8}
+            fp8={readOnly ? fp8 : null}
           />
           <ReadOnlyCard items={items} />
         </>
       ) : null}
 
       {!items && !configError && !unsupported ? <p className="muted">正在读取配置…</p> : null}
-    </section>
-  );
-}
-
-function LogoutAllCard({ readOnly }: { readOnly: boolean }): ReactElement {
-  const { logout } = useAuth();
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  if (readOnly) {
-    return (
-      <section className="card" aria-labelledby="settings-logout-all">
-        <header className="card-head">
-          <div>
-            <h2 id="settings-logout-all">登出全部设备</h2>
-            <p className="card-sub">注销这台 core 上所有设备的登录会话（包括当前这台）。</p>
-          </div>
-        </header>
-        <p className="notice notice-readonly">
-          只读会话不能执行「登出全部」：这条路由要求设备凭据，避免一个被偷的 cookie 把所有人踢下线。
-        </p>
-      </section>
-    );
-  }
-
-  const run = async (): Promise<void> => {
-    setBusy(true);
-    setError('');
-    try {
-      await api<{ ok: boolean; revoked: number }>('/admin/api/logout-all', {
-        method: 'POST',
-        body: {},
-        quietAuthFailure: true,
-      });
-    } catch (cause) {
-      setError(describeError(cause));
-      setBusy(false);
-      return;
-    }
-    setBusy(false);
-    setOpen(false);
-    // 会话已经被服务端作废：清本地 token 并回登录页（logout 里的 POST /logout 会 401，正好被 quiet 掉）。
-    await logout();
-  };
-
-  return (
-    <section className="card" aria-labelledby="settings-logout-all">
-      <header className="card-head">
-        <div>
-          <h2 id="settings-logout-all">登出全部设备</h2>
-          <p className="card-sub">
-            把所有设备的登录会话一起作废，需要重新输入密码。绑定关系（设备公钥）不受影响。
-          </p>
-        </div>
-        <div className="card-head-actions">
-          <button type="button" className="Button Button-sm Button-danger-ghost" onClick={() => setOpen(true)}>
-            登出全部
-          </button>
-        </div>
-      </header>
-
-      {error ? (
-        <p className="form-error" role="alert">
-          登出全部失败：{error}
-        </p>
-      ) : null}
-
-      {open ? (
-        <ConfirmDialog
-          title="登出所有设备？"
-          confirmLabel="登出全部"
-          danger
-          busy={busy}
-          onConfirm={() => void run()}
-          onCancel={() => {
-            if (!busy) setOpen(false);
-          }}
-        >
-          <p>
-            这会注销这台 core 上的<strong>所有登录会话，包括当前这台设备</strong>。当前页面会立刻回到登录页，
-            需要重新输入密码；进行中的页面操作会丢失。设备绑定关系保持不变。
-          </p>
-        </ConfirmDialog>
-      ) : null}
     </section>
   );
 }

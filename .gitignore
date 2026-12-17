@@ -33,3 +33,7 @@ protocol/core/python/*.dll
 core.toml
 core-stdout-*.txt
 data/
+
+# Never commit a local deployment or its credentials.
+/deploy/vade.env
+/deploy/tls/

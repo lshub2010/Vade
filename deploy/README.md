@@ -1,76 +1,139 @@
-# deploy — production samples
+# Deploying Core
 
-Copy-and-edit samples for running the Vade core. They match the code on
-`dev_gingshan` for `0.0.5-alpha`; the reasoning behind every value is in
-[`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) (中文：[`docs/DEPLOYMENT.zh-CN.md`](../docs/DEPLOYMENT.zh-CN.md)).
-`schema/config.schema.json` remains the authority for config keys.
+These are operator templates for Linux, **not** a record of a production deployment or a
+published image. Start with the [deployment guide](../docs/DEPLOYMENT.md)
+([中文](../docs/DEPLOYMENT.zh-CN.md)). Use one data directory per running Core.
+Keep actual configuration, credentials, TLS private keys and backups outside the checkout.
 
-| File | What it is |
-|---|---|
-| `core.toml.example` | minimal `core.toml` for a host install (`/etc/vade/core.toml`) |
-| `env.example` | environment file holding the LLM key (`/etc/vade/vade.env`) — no real secrets |
-| `systemd/vade-core.service` | hardened systemd unit, `User=vade`, `UMask=0077` |
-| `Caddyfile` | Caddy v2 vhost for the **data plane** only |
-| `nginx.conf` | Nginx `conf.d` drop-in for the **data plane** only |
-| `Dockerfile` | image built from the release tarball (no registry image is published) |
-| `docker-compose.yml` | compose service: loopback publish, named volume, healthcheck |
+## Host process
 
-## Host install (systemd)
+- [core.toml.example](core.toml.example) and [env.example](env.example) illustrate the
+  systemd layout. Review the model endpoint first: use `provider = "mock"` under `[llm]`
+  for a local smoke test. The host template is **not** the container configuration.
+- [systemd/vade-core.service](systemd/vade-core.service) expects the matching Linux
+  archive installed at `/opt/vade/current` and configuration under `/etc/vade/`.
+  Review the account, ownership, file modes and logging policy before enabling it.
+  The default browser pairing banner contains a live code. Add `--no-pair-banner`
+  if stdout goes to a shared log sink. Do not log setup credentials.
+- [Caddyfile](Caddyfile) and [nginx.conf](nginx.conf) proxy an **HTTP loopback**
+  data listener. They neither serve the interactive Web client nor publish the admin
+  listener. For Web, serve trusted static assets and route `/ui/*` and `/ws` through
+  the same origin, preserving the host, Origin and WebSocket upgrade. Do not
+  reuse those HTTP upstreams against the HTTPS container below.
 
-```bash
-# 1) install the release (docs/DEPLOYMENT.md §3) to
-#    /opt/vade/releases/vade-core-0.0.5-alpha-linux-x86_64 + /opt/vade/current
+## Container: local Linux artifact only
 
-sudo install -d -m 0750 -o root -g vade /etc/vade
-sudo install -d -m 0700 -o vade -g vade /var/lib/vade
+[Dockerfile](Dockerfile) uses a local, reviewed Core archive. It checks the required
+SHA-256 digest **before** extraction, installs from local wheels without a package
+index, and loads the matching C-01 native binding. The base image still has to be
+available. Use [docker-compose.yml](docker-compose.yml) with a recent Docker Compose
+implementation supporting `bind.create_host_path`. Do not use an unreviewed archive
+or a digest supplied only by the same untrusted download.
 
-sudo cp deploy/core.toml.example /etc/vade/core.toml
-sudo cp deploy/env.example      /etc/vade/vade.env
-sudo editor /etc/vade/core.toml /etc/vade/vade.env      # set base_url/model and the key
+1. Start from the top of the source or unpacked release tree on a native Linux
+   Docker host. Set `VADE_ARCHIVE` to the matching Linux tarball path, and
+   `VADE_ARCHIVE_SHA256` to its **independently verified** 64-hex digest. Use
+   the exact `requirements.txt` for that artifact. Start with a fresh staging
+   directory. This preparation step can contact your configured package index;
+   for an offline site, transfer the equivalent reviewed wheel set instead.
 
-sudo chown root:vade /etc/vade/core.toml /etc/vade/vade.env
-sudo chmod 0640     /etc/vade/core.toml /etc/vade/vade.env
+   ```bash
+   set -eu
+   : "${VADE_ARCHIVE:?}" "${VADE_ARCHIVE_SHA256:?}"
+   export VADE_ARCHIVE_SHA256
+   mkdir -p deploy/dist
+   mkdir deploy/dist/container
+   mkdir deploy/dist/container/wheels
+   cp "$VADE_ARCHIVE" deploy/dist/container/vade-core.tar.gz
+   docker run --rm --user "$(id -u):$(id -g)" \
+     -v "$PWD/requirements.txt:/requirements.txt:ro" \
+     -v "$PWD/deploy/dist/container/wheels:/wheels" \
+     python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+     -d /wheels -r /requirements.txt
+   ```
 
-sudo cp deploy/systemd/vade-core.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now vade-core
-sudo journalctl -u vade-core -f
-```
+2. Export `VADE_RUNTIME_DIR` as an **absolute directory outside this tree**. Place a
+   reviewed copy of [container.toml.example](container.toml.example) at
+   `$VADE_RUNTIME_DIR/core.toml`. The model defaults to `mock`. Do not reuse the
+   host template or put credentials in the image. Provide these files at runtime:
 
-Then either finish first-run setup through the local CLI
-(`vade admin init --password-stdin`, §7.1) or pair a browser with the
-`pair_code=` line from the journal (§8). Put `deploy/Caddyfile` or
-`deploy/nginx.conf` in front if you want HTTPS on 443.
+   | File under `$VADE_RUNTIME_DIR/tls/` | Requirement |
+   |---|---|
+   | `server.crt` | Current PEM chain for server authentication. Include **IP SAN `127.0.0.1`** for the local health probe and any actual service names. |
+   | `server.key` | Matching unencrypted PEM private key, readable by uid/gid 10001, never world-readable. |
+   | `ca.crt` | Trusted issuer PEM for the probe, or the explicitly trusted self-signed server certificate. |
 
-The admin entry point is `http://127.0.0.1:8444/login` (not `/admin`, which has
-no route). The release ships `admin-ui/dist`; the core mounts `/assets` and
-serves the SPA, so `/login` is usable in a browser. If the bundle cannot load,
-fall back to the CLI and the JSON API (docs/DEPLOYMENT.md §7.4).
+   The data listener binds a non-loopback address **inside** the container, which
+   requires TLS even though the host publishes only `127.0.0.1:8443`. The admin
+   listener remains on container loopback, unpublished; the image suppresses the
+   startup pairing banner. Do not remove certificate checks to make a probe pass.
 
-## Container
+3. Review the resolved bindings and build before starting a disposable instance.
+   These commands are operator actions; a successful build is not a deployment test.
 
-```bash
-cp deploy/core.toml.example deploy/core.toml
-cp deploy/env.example      deploy/vade.env && chmod 600 deploy/vade.env
-docker compose -f deploy/docker-compose.yml up -d --build
-docker compose -f deploy/docker-compose.yml logs -f vade-core
-```
+   ```bash
+   docker compose -f deploy/docker-compose.yml config --quiet
+   docker compose -f deploy/docker-compose.yml build vade-core
+   docker compose -f deploy/docker-compose.yml up -d vade-core
+   docker compose -f deploy/docker-compose.yml ps
+   curl --noproxy 127.0.0.1 --cacert "$VADE_RUNTIME_DIR/tls/ca.crt" \
+     -fsS https://127.0.0.1:8443/healthz
+   ```
 
-`docker-compose.yml` overrides `data_dir` with
-`VADE_CORE__DATA_DIR=/var/lib/vade/data`, so the sample `core.toml` works
-unchanged. The data plane is published on `127.0.0.1:8443`; keep the proxy on
-the host. The admin plane is not published — use `docker compose exec` (§10.3
-explains why a published admin port cannot pass its Host check).
+The trusted probe requires HTTP 200 and JSON `ok: true`, not just an open port.
+Validate the admin CLI inside the container with the explicit data directory
+`/var/lib/vade/data` (§7 of the deployment guide). Keep the named volume across
+restarts and verify backup/restore before relying on it. Verify actual calls and
+reconnection with a separately deployed module, as well as a real client, on every
+target architecture. Successful source tests do **not** cover the container
+runtime, host networking, ARM64, an update path, or third-party services.
 
-## What these samples deliberately do **not** do
+## Optional seven-module overlay (0.8 coordinated pair)
 
-* **Proxy `/admin`.** The admin plane only accepts `Host`/`Origin` equal to
-  `[core].admin_host` (default `127.0.0.1:8444`); a name-based vhost gets
-  `403 ORIGIN_MISMATCH`. Use an SSH tunnel, or bind it to one LAN address and
-  give the core its own certificate.
-* **Generate TLS certificates.** `tls.ensure_certificates()` exists but
-  `python -m vade` never calls it in this build, so `[tls]` empty means
-  plaintext HTTP. Terminate TLS at Caddy/Nginx, or supply PEM files.
-* **Install modules.** Modules are separate processes with their own release
-  wheels; module pair codes are not usable yet, so their keys go into
-  `data/identity/whitelist.json` by hand (docs/DEPLOYMENT.md §9.3).
+The base file still starts Core only. The [overlay](docker-compose.modules.yml)
+builds seven separate service images from seven sibling repositories; it does
+not embed tool implementations in Core. Optional modules stay independent.
+
+1. Follow the Core instructions above, including the local health probe. Include
+   DNS SAN `vade-core` in the server certificate in addition to IP SAN
+   `127.0.0.1`. Verify Core's Noise public key and TLS leaf certificate DER
+   SHA-256 separately with the operator. Copy only the matching Linux binding
+   (`vade_protocol.py`, `libvade_protocol.so`) to `$VADE_RUNTIME_DIR/protocol/`.
+2. Copy [modules.env.example](modules.env.example) to a private location outside
+   the repositories. Set the absolute runtime and sibling checkout directories,
+   public pins and all reviewed SHA-256 values. Use the exact case of the seven
+   checkout names in the overlay. Each repo's `dist/container/` must contain
+   the one reviewed SDK wheel, that module's coordinated wheel and the offline
+   dependencies described in its own README. Never supply credentials at build time.
+3. Create seven separate, access-restricted files `$VADE_RUNTIME_DIR/modules/<name>.env`
+   (empty files are fine for unconfigured modules). Supply only the specific
+   module's options, such as credentials for a model provider. Do not set
+   `CORE_FINGERPRINT` or replace the trust settings. Shell's default allowlist
+   is empty; don't broaden it to test connectivity. Stage a reviewed bridge
+   configuration in the bridge's own `/data/bridge.toml` before starting it.
+4. Use a separate named volume per module. Enroll a distinct identity under
+   `/data/module.key` (uid 10001, mode 0600) and authorize its exact public
+   identity in Core using the pairing instructions in each repository.
+   Prefer one-off `run --rm --no-deps` commands with that service's own
+   interactive pairing options after Core is healthy. Never put a short code
+   in source, shared shell history, image layers or the example file. A module
+   with no matching authorization must not be treated as ready.
+
+   ```sh
+   # Set VADE_ENV_FILE to your private copy of modules.env.example.
+   stack() {
+     docker compose --env-file "${VADE_ENV_FILE:?}" -f deploy/docker-compose.yml \
+       -f deploy/docker-compose.modules.yml "$@"
+   }
+   stack config --quiet
+   stack build
+   stack up -d vade-core
+   # After enrollment and policy review, start only the services you intend to test:
+   stack up -d vade-echo
+   stack ps
+   ```
+
+Inspect registration, actual calls, interruption, restart and recovery for
+each service. A parsed Compose file and a successful offline image check do
+not establish connectivity. Do not publish the resolved environment or use
+`down -v` on a stack whose state you need to keep.

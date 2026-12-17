@@ -33,6 +33,8 @@ class ApprovalRequest:
     task_id: str | None = None
     task_name: str | None = None
     depth: int = 0
+    # Server-local per-attach identity for page calls. Not serialized or logged.
+    page_binding: object | None = None
 
 
 @dataclass(frozen=True, slots=True)

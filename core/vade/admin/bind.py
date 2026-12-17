@@ -47,6 +47,7 @@ import json
 import secrets
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -57,7 +58,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ..errors import VadeError
 from .auth import run_argon2, verify_password_async, verify_signature
-from .setup import setup_commit_in_flight
+from .setup import setup_commit_in_flight, setup_commit_lock
 
 __all__ = [
     "BIND_PREFIX", "HELLO_TTL_S", "MAX_SKEW_S", "begin_hello", "complete",
@@ -191,9 +192,12 @@ async def complete(ctx: Any, body: dict[str, Any], *, ip: str | None) -> dict[st
         ctx, ticket=ticket, session=session,
         eph_pub=eph_pub, nonce=nonce, ciphertext=ciphertext,
     )
-    payload = _payload(plaintext)
+    try:
+        payload = _payload(plaintext)
+    finally:
+        del plaintext
 
-    password = payload.get("password")
+    password = payload.pop("password", None)
     if not isinstance(password, str) or not password or len(password) > 256:
         raise _unauthorized()
     device_pub = payload.get("device_pub")
@@ -219,6 +223,7 @@ async def complete(ctx: Any, body: dict[str, Any], *, ip: str | None) -> dict[st
     # Self-reported and unverifiable (§7.12.3 ③): only a boolean we can render
     # as "device says so", never an authorisation input.
     hardware_backed = payload.get("hardware_backed") is True
+    del payload
 
     # ④d. a key that was explicitly revoked never comes back, even with a
     # fresh, valid ticket.
@@ -229,15 +234,21 @@ async def complete(ctx: Any, body: dict[str, Any], *, ip: str | None) -> dict[st
     # `_BIND_LOCK` nor on the event loop: one digest is 64 MiB / tens of ms, and
     # holding the process lock across it queued every other bind behind it.
     setup_required = not ctx.setup.initialized()
+    verified_epoch: int | None = None
     if setup_required:
         _validate_new_password(password)
-    elif not await verify_password_async(password, ctx.setup.password_hash()):
-        raise _unauthorized()
+    else:
+        stored, verified_epoch = ctx.setup.password_credential()
+        try:
+            if not await verify_password_async(password, stored):
+                raise _unauthorized()
+        finally:
+            # Do not retain plaintext or the verifier through enrollment.
+            del stored
+            password = ""
 
-    # ④f. Reservation — in-memory only, no `await`, no I/O beyond the cached
-    # `stat` in `initialized()`. Everything that can change while the digest ran
-    # is re-checked here, and the ticket is only consumed when the device can
-    # actually be enrolled.
+    # ④f. Reservation — no `await`, password digest or file write. Check the
+    # cheap setup/epoch metadata before consuming the one-use ticket.
     global _SETUP_COMMITS
     with _BIND_LOCK:
         entry = ctx.setup.peek_ticket(ticket)
@@ -249,6 +260,10 @@ async def complete(ctx: Any, body: dict[str, Any], *, ip: str | None) -> dict[st
         # and let the App retry — the ticket is untouched.
         now_setup_required = not ctx.setup.initialized()
         if now_setup_required != setup_required:
+            raise _unauthorized()
+        if verified_epoch is not None and ctx.setup.password_version() != verified_epoch:
+            # An old hello is already consumed, but a stale proof must not use
+            # up the invitation; the user can start again with a fresh hello.
             raise _unauthorized()
         if len(ctx.devices) >= ctx.devices.max_devices:
             raise VadeError("BIND_DEVICE_LIMIT", "at most 5 devices per account")
@@ -269,26 +284,32 @@ async def complete(ctx: Any, body: dict[str, Any], *, ip: str | None) -> dict[st
                 _SETUP_COMMITS -= 1
             raise _unauthorized()
 
-    # ④g. Commit, outside the lock: both remaining steps are file writes.
-    # `devices.add` re-checks the limit under its own lock, so the reservation
-    # above is an optimisation rather than the invariant; a bind that loses that
-    # race rolls back and releases the ticket like any other commit failure.
+    # ④g. Durable commit, outside the reservation lock. Existing-account
+    # enrollment and token mint share the password publication mutex; first-run
+    # continues using its own existing setup/rollback protocol.
     device: Any = None
     init_snapshot: Any = None
     try:
         if setup_required:
             # The first-run digest is 64 MiB too: keep it off the loop.
-            init_snapshot = await run_argon2(
-                ctx.setup.begin_initialize_bound, password=password, ip=ip,
+            try:
+                init_snapshot = await run_argon2(
+                    ctx.setup.begin_initialize_bound, password=password, ip=ip,
+                )
+            finally:
+                password = ""
+        # No `await` or `_BIND_LOCK` while holding the credential commit lock.
+        with (nullcontext() if setup_required else setup_commit_lock()):
+            if not setup_required:
+                current_hash, current_epoch = ctx.setup.password_credential()
+                if current_hash is None or current_epoch != verified_epoch:
+                    raise _unauthorized()
+            device = ctx.devices.add(
+                pubkey_b64=base64.b64encode(raw_pubkey).decode("ascii"), alg=alg,
+                label=label, ip=ip, hardware_backed=hardware_backed,
             )
-        device = ctx.devices.add(
-            pubkey_b64=base64.b64encode(raw_pubkey).decode("ascii"), alg=alg,
-            label=label, ip=ip, hardware_backed=hardware_backed,
-        )
-        # §7.12.3 ⑤: the token is minted inside the transaction. `issue` only
-        # touches in-memory dicts, but the client cannot use a device it has
-        # no session for, so a failure here is a failure of the whole bind.
-        tokens = ctx.sessions.issue(mode="device", device_id=device.device_id, ip=ip)
+            # §7.12.3 ⑤: authorize and mint in the same password epoch.
+            tokens = ctx.sessions.issue(mode="device", device_id=device.device_id, ip=ip)
     except BaseException:
         # The ticket is released last, unconditionally: it is the only step that
         # makes the QR retryable.

@@ -121,9 +121,11 @@ class _PendingCall:
     digest: str
     request_id: str
     expires_at: float          # wall clock, from the approval
-    created_mono: float
+    deadline_mono: float       # do not extend an approved call if wall time moves back
     session_id: str = ""
     approver_device_id: str = ""
+    page_binding: object | None = None
+    policy_epoch: int = 0
 
 
 class ModulePageService:
@@ -168,6 +170,10 @@ class ModulePageService:
     def _approval(self) -> Any:
         port = getattr(self._app, "approval_port", None)
         return port
+
+    def _policy_epoch(self, module_id: str) -> int:
+        read = getattr(self._registry(), "approval_epoch", None)
+        return read(module_id) if callable(read) else 0
 
     def _audit(self, event: Mapping[str, Any]) -> None:
         writer = getattr(self._app, "audit", None)
@@ -558,12 +564,22 @@ class ModulePageService:
             client_call_id=client_call_id, session_id=session_id,
         )
 
+    def _page_binding(self, connection: Any, session_id: str) -> object | None:
+        if getattr(connection, "auth_mode", None) != "device_key":
+            return None
+        rpc = getattr(self._app, "session_rpc", None)
+        binding = rpc.native_binding(connection, session_id) if rpc is not None else None
+        if binding is None:
+            raise VadeError("APPROVER_INVALID", "attach this device to the page session first")
+        return binding
+
     async def _first_stage(
         self, connection: Any, record: Any, page: UIPage, spec: Any, tool: str,
         args: Mapping[str, Any], digest: str, *, client_call_id: str, session_id: str,
     ) -> dict[str, Any]:
         approval = self._approval()
         tool_id = f"{record.module_id}/{tool}"
+        policy_epoch = self._policy_epoch(record.module_id)
         risk = self._risk(tool_id, spec.risk)
         needs_approval = self._needs_approval(risk)
         if approval is None:
@@ -582,13 +598,15 @@ class ModulePageService:
                 client_call_id=client_call_id, approval_id=None, decision="below_high",
             )
 
+        binding = self._page_binding(connection, session_id)
         request = ApprovalRequest(
             session_id=session_id,
+            page_binding=binding,
             turn_id=f"page:{page.page_id}",
             tool_id=tool_id,
             args=args,
-            risk=spec.risk,
-            expires_at=int(self._wall()) + 60,
+            risk=risk,
+            expires_at=int((self._wall() + float(getattr(approval, "timeout_s", 60.0))) * 1_000),
             emit=None,  # §9.4: a page approval is a synchronous RPC, not an event
         )
         try:
@@ -616,12 +634,14 @@ class ModulePageService:
             module_id=record.module_id, instance_id=record.instance_id,
             page_id=page.page_id, tool=tool, args=args, digest=digest,
             request_id=pending.request_id,
-            expires_at=pending.created_at + float(getattr(approval, "timeout_s", 60.0)),
-            created_mono=self._clock(),
+            expires_at=pending.expires_at_s,
+            deadline_mono=pending.deadline,
             # B2: bind the mint to the session and the device that asked. Stage
             # two compares both verbatim; see `_second_stage`.
             session_id=session_id,
             approver_device_id=device_of(connection),
+            page_binding=binding,
+            policy_epoch=policy_epoch,
         )
         self._remember_call(call)
         self._audit({
@@ -642,7 +662,7 @@ class ModulePageService:
                 "tool": tool_id,
                 "args": dict(args),
                 "risk": pending.risk,
-                "expires_at": int(pending.created_at + float(getattr(approval, "timeout_s", 60.0))),
+                "expires_at": pending.expires_at_ms,
                 "args_digest": digest,
             },
         }
@@ -687,6 +707,8 @@ class ModulePageService:
                 "this call was minted by a different device; the approval belongs to that device",
                 data={"field": "approver"},
             )
+        if self._page_binding(connection, session_id) is not pending_call.page_binding:
+            raise VadeError("PERMISSION_DENIED", "the page attachment changed; request fresh approval")
         approval = self._approval()
         if approval is None:
             raise VadeError("UNAVAILABLE", "the approval port disappeared between stages")
@@ -696,9 +718,12 @@ class ModulePageService:
         if decision != "allowed":
             self._calls.pop(call_id, None)
             raise VadeError("PERMISSION_DENIED", f"approval was not granted ({decision})")
-        if self._wall() > pending_call.expires_at:
+        if self._wall() >= pending_call.expires_at or self._clock() >= pending_call.deadline_mono:
             self._calls.pop(call_id, None)
             raise VadeError("PERMISSION_DENIED", "approval expired before the call was executed")
+        if pending_call.policy_epoch != self._policy_epoch(record.module_id):
+            self._calls.pop(call_id, None)
+            raise VadeError("PERMISSION_DENIED", "module policy changed; request a new approval")
         self._calls.pop(call_id, None)
         return await self._execute(
             connection, record, page, tool, args, session_id=session_id,
@@ -707,7 +732,14 @@ class ModulePageService:
 
     def _risk(self, tool_id: str, declared: str) -> str:
         approval = self._approval()
-        engine = getattr(approval, "engine", None) if approval is not None else None
+        engine = getattr(approval, "engine", None) or getattr(self._app, "policy", None)
+        current = getattr(self._registry(), "registered_risk", None)
+        if callable(current):
+            from ..policy.engine import effective_risk
+
+            live = current(tool_id)
+            if live is not None:
+                declared = effective_risk(declared, tool_id, {tool_id: live})
         if engine is not None:
             # §6.2: risk is core's judgement; the manifest only declares. The
             # engine may only raise it (RISK_DOWNGRADE_FORBIDDEN elsewhere).
@@ -718,7 +750,7 @@ class ModulePageService:
 
     def _needs_approval(self, risk: str) -> bool:
         approval = self._approval()
-        engine = getattr(approval, "engine", None) if approval is not None else None
+        engine = getattr(approval, "engine", None) or getattr(self._app, "policy", None)
         if engine is not None:
             return bool(engine.requires_approval(risk))
         from ..policy.engine import PolicyEngine
@@ -730,8 +762,8 @@ class ModulePageService:
         # Refusing (OVERLOADED) matches the `[ui].pending_calls` note and the
         # C-05 error list; silently evicting the oldest would make a pending
         # approval unreachable with no signal.
-        now = self._wall()
-        for key in [k for k, c in self._calls.items() if c.expires_at < now]:
+        now, mono = self._wall(), self._clock()
+        for key in [k for k, c in self._calls.items() if c.expires_at <= now or c.deadline_mono <= mono]:
             self._calls.pop(key, None)
         if len(self._calls) >= self.limits.pending_calls:
             raise VadeError("OVERLOADED", "too many pending page calls; resolve or wait for them to expire")

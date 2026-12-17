@@ -1,0 +1,133 @@
+# Optional overlay for the seven independent repositories, NOT a replacement
+# for the core-only compose file. All paths resolve against that base file.
+x-module: &module
+  depends_on:
+    vade-core:
+      condition: service_healthy
+  command: ["--core", "wss://vade-core:8443"]
+  environment:
+    CORE_PUBLIC_KEY: "${VADE_CORE_PUBLIC_KEY:?verified 64-hex Noise key required}"
+    CORE_TLS_FINGERPRINT: "${VADE_CORE_TLS_SHA256:?verified server certificate digest required}"
+    CORE_TLS_CA_FILE: /etc/vade/ca.crt
+    MODULE_KEY_PATH: /data/module.key
+    VADE_DATA_DIR: /data
+  user: "10001:10001"
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp]
+  logging:
+    driver: json-file
+    options: {max-size: "20m", max-file: "5"}
+
+x-ca: &ca
+  type: bind
+  source: "${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/tls/ca.crt"
+  target: /etc/vade/ca.crt
+  read_only: true
+  bind: {create_host_path: false}
+
+x-binding: &binding
+  type: bind
+  source: "${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/protocol"
+  target: /opt/vade-protocol
+  read_only: true
+  bind: {create_host_path: false}
+
+services:
+  vade-echo:
+    <<: *module
+    build:
+      context: "${VADE_MODULES_DIR:?absolute directory of separate module repos required}/vade-module-echo"
+      args:
+        VADE_SDK_SHA256: "${VADE_SDK_SHA256:?reviewed SDK wheel digest required}"
+        VADE_MODULE_SHA256: "${VADE_ECHO_SHA256:?reviewed echo wheel digest required}"
+    env_file: ["${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/modules/echo.env"]
+    volumes:
+      - echo-data:/data
+      - *ca
+      - *binding
+  vade-fs:
+    <<: *module
+    build:
+      context: "${VADE_MODULES_DIR:?absolute directory of separate module repos required}/vade-module-fs"
+      args:
+        VADE_SDK_SHA256: "${VADE_SDK_SHA256:?reviewed SDK wheel digest required}"
+        VADE_MODULE_SHA256: "${VADE_FS_SHA256:?reviewed fs wheel digest required}"
+    env_file: ["${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/modules/fs.env"]
+    volumes:
+      - fs-data:/data
+      - *ca
+      - *binding
+  vade-shell:
+    <<: *module
+    build:
+      context: "${VADE_MODULES_DIR:?absolute directory of separate module repos required}/vade-module-shell"
+      args:
+        VADE_SDK_SHA256: "${VADE_SDK_SHA256:?reviewed SDK wheel digest required}"
+        VADE_MODULE_SHA256: "${VADE_SHELL_SHA256:?reviewed shell wheel digest required}"
+    env_file: ["${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/modules/shell.env"]
+    volumes:
+      - shell-data:/data
+      - *ca
+      - *binding
+  vade-web:
+    <<: *module
+    build:
+      context: "${VADE_MODULES_DIR:?absolute directory of separate module repos required}/vade-module-web"
+      args:
+        VADE_SDK_SHA256: "${VADE_SDK_SHA256:?reviewed SDK wheel digest required}"
+        VADE_MODULE_SHA256: "${VADE_WEB_SHA256:?reviewed web wheel digest required}"
+    env_file: ["${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/modules/web.env"]
+    volumes:
+      - web-data:/data
+      - *ca
+      - *binding
+  vade-model:
+    <<: *module
+    build:
+      context: "${VADE_MODULES_DIR:?absolute directory of separate module repos required}/vade-module-model"
+      args:
+        VADE_SDK_SHA256: "${VADE_SDK_SHA256:?reviewed SDK wheel digest required}"
+        VADE_MODULE_SHA256: "${VADE_MODEL_SHA256:?reviewed model wheel digest required}"
+    env_file: ["${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/modules/model.env"]
+    volumes:
+      - model-data:/data
+      - *ca
+      - *binding
+  vade-memory:
+    <<: *module
+    build:
+      context: "${VADE_MODULES_DIR:?absolute directory of separate module repos required}/Vade-module-memory"
+      args:
+        VADE_SDK_SHA256: "${VADE_SDK_SHA256:?reviewed SDK wheel digest required}"
+        VADE_MODULE_SHA256: "${VADE_MEMORY_SHA256:?reviewed memory wheel digest required}"
+    env_file: ["${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/modules/memory.env"]
+    volumes:
+      - memory-data:/data
+      - *ca
+      - *binding
+  vade-mcp-bridge:
+    <<: *module
+    build:
+      context: "${VADE_MODULES_DIR:?absolute directory of separate module repos required}/Vade-module-mcp-bridge"
+      args:
+        VADE_SDK_SHA256: "${VADE_SDK_SHA256:?reviewed SDK wheel digest required}"
+        VADE_MODULE_SHA256: "${VADE_MCP_BRIDGE_SHA256:?reviewed mcp-bridge wheel digest required}"
+    env_file: ["${VADE_RUNTIME_DIR:?outside-tree runtime directory required}/modules/mcp-bridge.env"]
+    volumes:
+      - mcp-bridge-data:/data
+      - *ca
+      - *binding
+
+volumes:
+  echo-data:
+  fs-data:
+  shell-data:
+  web-data:
+  model-data:
+  memory-data:
+  mcp-bridge-data:

@@ -19,13 +19,16 @@ PHASES = frozenset({
     'host-and-seal', 'build-contexts', 'runtime-inputs', 'local-daemon', 'pinned-base',
     'build-core', 'build-echo', 'private-network', 'named-volumes', 'module-enrollment',
     'core-enrollment', 'start-core', 'core-readiness', 'start-echo', 'approved-echo',
-    'retained-session', 'stop-echo', 'stop-core', 'retained-module-key',
+    'retained-session', 'admin-drain-echo', 'wait-echo', 'admin-reenable-echo',
+    'stop-core', 'stopped-audit-and-state', 'retained-module-key',
     'replacement-ids', 'cleanup',
 })
 PROBE_PHASES = frozenset({
     'service-uid', 'module-key', 'core-certificate', 'core-enrollment',
     'core-identity', 'tls-readiness', 'native-handshake', 'native-attachment',
     'echo-registration', 'approval-request', 'approval-decision', 'echo-result',
+    'admin-bootstrap','admin-auth','admin-preview','admin-fail-closed','admin-toggle',
+    'retained-message','stopped-state',
 })
 current = 'host-and-seal'
 generation = ''
@@ -38,6 +41,11 @@ def begin(phase):
     print(f'OCI {generation}{phase} BEGIN', flush=True)
 def ok():
     print(f'OCI {generation}{current} PASS', flush=True)
+STOP_FAILURES=frozenset({'forced-or-killed','terminated-no-clean-exit','unexpected-exit','oom','status-invalid'})
+class StopFailure(Exception):
+    def __init__(self, reason):
+        super().__init__()
+        self.reason=reason
 class ProbeFailure(Exception):
     def __init__(self, phase):
         super().__init__()
@@ -45,6 +53,8 @@ class ProbeFailure(Exception):
 def public_failure(exc):
     if isinstance(exc, ProbeFailure) and exc.phase in PROBE_PHASES:
         reason = 'probe-' + exc.phase
+    elif isinstance(exc, StopFailure) and exc.reason in STOP_FAILURES:
+        reason=exc.reason
     elif isinstance(exc, sp.TimeoutExpired):
         reason = 'timeout'
     elif isinstance(exc, sp.CalledProcessError):
@@ -70,6 +80,12 @@ def docker(*args,data=None,t=120,quiet=False,probe=False):
                     pass
         raise sp.CalledProcessError(p.returncode, 'docker')
     return p.stdout
+def exited_cleanly(exited, oom):
+    if oom==b'true':raise StopFailure('oom')
+    if oom!=b'false' or not exited.isdigit():raise StopFailure('status-invalid')
+    if exited==b'137':raise StopFailure('forced-or-killed')
+    if exited in (b'130',b'143'):raise StopFailure('terminated-no-clean-exit')
+    if exited!=b'0':raise StopFailure('unexpected-exit')
 def digest(p):
     with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 def run():
@@ -143,7 +159,8 @@ def run():
         pub=oneshot(mi,vmod,'new-module')
         ok()
         begin('core-enrollment')
-        noise,pin,ca=oneshot(ci,vcore,'init',json.dumps(pub).encode())
+        admin_pass='Aa!9'+secrets.token_urlsafe(32)
+        noise,pin,ca=oneshot(ci,vcore,'init',json.dumps([pub,admin_pass]).encode())
         cert=b/'ca.crt';cert.write_text(ca);cert.chmod(0o444)
         mopt=[*vmod,'--mount',f'type=bind,src={cert},dst=/ca.crt,readonly','--env','CORE_TLS_CA_FILE=/ca.crt','--env','CORE_PUBLIC_KEY='+noise,'--env','CORE_TLS_FINGERPRINT='+pin]
         ok()
@@ -164,7 +181,7 @@ def run():
             else:raise ValueError('container not ready')
             ok()
             begin('start-echo')
-            second=docker('run','-d','--name',mn,'--network',net,*common,*mopt,mi,'--core','wss://vade-core:18443/ws')
+            second=docker('run','-d','--name',mn,'--network',net,'--init',*common,*mopt,mi,'--core','wss://vade-core:18443/ws')
             containers.append(mn)
             ok()
             begin('approved-echo')
@@ -174,13 +191,33 @@ def run():
             verify(result[1]==noise and (sid is None or sid==result[0]),'identity or session changed')
             sid=result[0];ids.append((first,second))
             ok()
-            for name in (mn,cn):
-                begin('stop-echo' if name==mn else 'stop-core')
-                docker('stop','--time','20',name)
-                exitcode=docker('inspect','--format','{{.State.ExitCode}}',name).strip()
-                verify(exitcode in ((b'0',b'143') if name==mn else (b'0',)),'unclean service stop')
-                docker('rm',name);containers.remove(name)
-                ok()
+            begin('admin-drain-echo')
+            def toggle(op):
+                return json.loads(docker('exec','-i',cn,cp,'/probe/oci_probe.py',op,
+                                         data=json.dumps(admin_pass).encode(),probe=True))
+            verify(toggle('disable-echo') is True,'managed drain request failed')
+            ok()
+            begin('wait-echo')
+            # Do not signal Echo. The real module/drain must let its process
+            # exit naturally (under Compose-equivalent --init), not 137/143.
+            waited=docker('wait',mn,t=40).strip()
+            code,oom=docker('inspect','--format','{{.State.ExitCode}} {{.State.OOMKilled}}',mn,t=10).split()
+            exited_cleanly(code,oom)
+            if waited!=code:raise StopFailure('status-invalid')
+            docker('rm',mn);containers.remove(mn)
+            ok()
+            begin('admin-reenable-echo')
+            verify(toggle('enable-echo') is True,'restore original enabled state')
+            ok()
+            begin('stop-core')
+            docker('stop','--time','30',cn,t=45)
+            code,oom=docker('inspect','--format','{{.State.ExitCode}} {{.State.OOMKilled}}',cn,t=10).split()
+            exited_cleanly(code,oom)
+            docker('rm',cn);containers.remove(cn)
+            ok()
+            begin('stopped-audit-and-state')
+            verify(oneshot(ci,vcore,'stopped-state',json.dumps(cycle).encode()) is True,'drain or state proof')
+            ok()
             begin('retained-module-key')
             verify(oneshot(mi,vmod,'old-module')==pub,'module key replaced')
             ok()
@@ -210,7 +247,7 @@ def run():
             if not failure:
                 failure=True
                 raise ValueError('cleanup')
-    print('PASS isolated OCI Core + actual Echo: default policy, verified TLS/IK, exact approved Echo call before and after replacement, retained module/Core identity and session.')
+    print('PASS isolated OCI Core + actual Echo: default policy, verified TLS/IK, exact approved Echo call before and after replacement, retained module/Core identity and session; authenticated Noise drain with clean exits.')
 if __name__=='__main__':
     try:run()
     except Exception as exc:

@@ -1,0 +1,764 @@
+name: Exact Core server WSL2 health ONLY (non-release)
+on:
+  push:
+    branches: [validation/v080-wsl2-core-baseline-1051a90]
+    paths: [.github/workflows/windows-core-wsl-baseline.yml]
+permissions:
+  actions: read
+jobs:
+  capability:
+    if: >-
+      ${{
+      github.event_name == 'push'
+      && github.repository == 'lshub2010/Vade'
+      && github.ref == 'refs/heads/validation/v080-wsl2-core-baseline-1051a90'
+      && github.run_attempt == 1
+      && github.workflow_ref == 'lshub2010/Vade/.github/workflows/windows-core-wsl-baseline.yml@refs/heads/validation/v080-wsl2-core-baseline-1051a90'
+      && github.workflow_sha == github.sha
+      && github.event.repository.full_name == 'lshub2010/Vade'
+      && github.event.ref == 'refs/heads/validation/v080-wsl2-core-baseline-1051a90'
+      && toJSON(github.event.created) == 'true'
+      && toJSON(github.event.forced) == 'false'
+      && toJSON(github.event.deleted) == 'false'
+      && github.event.before == '0000000000000000000000000000000000000000'
+      && github.event.after == github.sha
+      && github.sha != '0000000000000000000000000000000000000000'
+      }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Read the exact existing Core repository artifact only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $private = Join-Path $env:RUNNER_TEMP 'VadeCoreWslBaseline'
+          New-Item -ItemType Directory -Path $private | Out-Null
+          @'
+          import hashlib, json, os, pathlib, shutil, subprocess, sys
+          base=pathlib.Path(os.environ["RUNNER_TEMP"])/"VadeCoreWslBaseline"
+          gh=shutil.which("gh.exe")
+          assert gh and os.environ.get("GH_TOKEN")
+          config=base/"gh-empty";config.mkdir()
+          env={k:os.environ[k] for k in ("SystemRoot","SystemDrive","COMSPEC","TEMP","TMP","USERPROFILE","LocalAppData","PATH","GH_TOKEN") if k in os.environ}
+          env.update(GH_CONFIG_DIR=str(config),GH_PROMPT_DISABLED="1",GH_NO_UPDATE_NOTIFIER="1")
+          cmd=[gh,"api","--hostname","github.com","repos/lshub2010/Vade/actions/artifacts/17227488456"]
+          try:
+              with (base/"meta.json").open("xb") as f:
+                  subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,timeout=30,check=True)
+              meta=json.loads((base/"meta.json").read_bytes())
+              assert meta["id"]==17227488456 and meta["workflow_run"]["id"]==50298928995 and meta["expired"] is False
+              cmd[-1]+="/zip"
+              with (base/"server.zip").open("xb") as f:
+                  subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,timeout=60,check=True)
+              p=base/"server.zip"
+              with p.open("rb") as f:
+                  assert p.stat().st_size==3866665
+                  assert hashlib.file_digest(f,"sha256").hexdigest()=="960502b94966be6c6bc6d3c0baf0d85fcc498d46d42b3eb437aa8aed61e1da87"
+          except Exception as e:
+              print("CORE_ARTIFACT_BLOCKED:"+type(e).__name__)
+              sys.exit(1)
+          print("CORE_ARTIFACT_READ=PinnedExisting")
+          '@ | python -I -B -
+          exit $LASTEXITCODE
+      - name: Write verified offline guest fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $private = Join-Path $env:RUNNER_TEMP 'VadeCoreWslBaseline'
+          $src = @'
+          """Temporary exact Core x64 manual deployment; private lab health only, never UI or release."""
+          import hashlib
+          import http.client
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import select
+          import shutil
+          import signal
+          import ssl
+          import subprocess as sp
+          import sys
+          import tarfile
+          import tempfile
+          import time
+
+          ROOT = "vade-core-0.8.0-beta-linux-x86_64"
+          ARCHIVE_SHA = "4352a7634de4c86b65da40b82bb14b6f5a70ac718ad8f312a23b4cf687076f77"
+          PAYLOAD_SHA = "42a6e3a316ce5380fd824cc0e30c5d83866b61a2c5fb9b49502836feb675b62b"
+          LOCK_SHA = "82c2a2695b34560e8e7d55273bb993a50246ed26e4a26ddb487e959c96615e9b"
+          PIP_WHEEL = "pip-26.3.1-py3-none-any.whl"
+          PIP_SHA = "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"
+          PORTS = ((8443, "/healthz"), (8444, "/admin/api/health"))
+
+
+          class Block(Exception):
+              pass
+
+
+          def require(cond, label):
+              if not cond:
+                  raise Block(label)
+
+
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+
+
+          def locked_wheels(lock):
+              require(sha(lock) == LOCK_SHA, "LOCK_SHA")
+              rows = []
+              for line in lock.decode("ascii").splitlines():
+                  if not line or line.startswith("#"):
+                      continue
+                  m = re.fullmatch(r"([a-z0-9-]+)==([0-9][A-Za-z0-9_.+-]*) --hash=sha256:([0-9a-f]{64})", line)
+                  require(m is not None, "LOCK_SYNTAX")
+                  rows.append(m.groups())
+              require(len(rows) == len({a for a,b,c in rows}) == len({c for a,b,c in rows}) == 17, "LOCK_COUNT")
+              return rows
+
+
+          def verified_payload(data, dest=None):
+              require(len(data) == 1587195 and sha(data) == ARCHIVE_SHA, "CANONICAL_TAR_SHA")
+              rows, contents = {}, {}
+              total = 0
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+                  for m in t:
+                      parts = m.name.split("/")
+                      require(parts[0] == ROOT and all(re.fullmatch(r"[A-Za-z0-9_.+-]+", part)
+                              and part not in (".", "..") for part in parts), "ARCHIVE_NAME")
+                      require(m.type in (tarfile.REGTYPE, tarfile.DIRTYPE)
+                              and 0 <= m.size <= 16*1024**2 and m.mode in (0o644, 0o755)
+                              and (m.isfile() or (m.mode == 0o755 and m.size == 0)), "ARCHIVE_MEMBER")
+                      total += m.size
+                      name = "/".join(parts[1:]) or "."
+                      require(name not in rows and len(rows) < 512 and total <= 32*1024**2, "ARCHIVE_COUNT")
+                      content = t.extractfile(m).read(m.size+1) if m.isfile() else None
+                      require(content is None or len(content) == m.size, "ARCHIVE_SIZE")
+                      rows[name] = {"name":name,"type":"file" if m.isfile() else "dir",
+                                    "mode":f"{m.mode:04o}","size":m.size,
+                                    "sha256":sha(content) if content is not None else None}
+                      contents[name] = content
+              index = json.dumps([rows[k] for k in sorted(rows)],sort_keys=True,separators=(",",":")).encode()+b"\n"
+              require(sha(index) == PAYLOAD_SHA and contents.get(".","missing") is None, "PAYLOAD_MANIFEST")
+              lock = contents["deploy/local-cp312-x64.txt"]
+              locked_wheels(lock)
+              if dest is not None:
+                  dest.mkdir(mode=0o700)
+                  for name in sorted(rows, key=lambda n:(n.count("/"),n)):
+                      if name == ".":
+                          continue  # containing fixture directory stays account-private
+                      path = dest/name
+                      if contents[name] is None:
+                          path.mkdir(mode=0o700)
+                      else:
+                          with path.open("xb") as f:
+                              f.write(contents[name])
+                      mode = int(rows[name]["mode"],8)
+                      path.chmod(mode)
+                      require(path.stat().st_mode & 0o777 == mode, "EXTRACT_MODE")
+                      if contents[name] is not None:
+                          require(sha(path.read_bytes()) == rows[name]["sha256"], "EXTRACT_SHA")
+              return lock
+
+
+          def make_tls(base, env):
+              def cmd(*args):
+                  sp.run(["/usr/bin/openssl",*args], env=env, cwd=base, check=True, stdin=sp.DEVNULL,
+                         stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=12)
+              cmd("req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-days","1",
+                  "-subj","/CN=Vade Core Lab CA","-addext","basicConstraints=critical,CA:TRUE,pathlen:0",
+                  "-addext","keyUsage=critical,keyCertSign,cRLSign","-keyout","ca.key","-out","ca.pem")
+              cmd("req","-new","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes",
+                  "-subj","/CN=Vade Core Lab","-keyout","leaf.key","-out","leaf.csr")
+              (base/"ext.cnf").write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                   "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\nsubjectKeyIdentifier=hash\n"
+                   "authorityKeyIdentifier=keyid:always\n",encoding="ascii")
+              cmd("x509","-req","-CA","ca.pem","-CAkey","ca.key","-CAcreateserial","-days","1","-in","leaf.csr",
+                  "-extfile","ext.cnf","-out","leaf.pem")
+              for f in ("ca.key","leaf.key","leaf.csr","ca.srl","ext.cnf"):
+                  p = base/f
+                  if f == "ca.key": p.unlink()
+                  elif p.is_file(): p.chmod(0o600)
+
+
+          def probe(ca, leaf, reject=False):
+              expected = ssl.PEM_cert_to_DER_cert(leaf)
+              for port, path in PORTS:
+                  ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                  ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                  ctx.hostname_checks_common_name = False
+                  if not reject:
+                      ctx.load_verify_locations(cadata=ca)
+                  conn = http.client.HTTPSConnection("127.0.0.1",port,timeout=3,context=ctx)
+                  try:
+                      try:
+                          conn.connect()
+                      except ssl.SSLCertVerificationError as e:
+                          if reject and e.verify_code in {18,19,20,21}:
+                              continue
+                          raise
+                      require(not reject, "UNTRUSTED_CERT_ACCEPTED")
+                      require(conn.sock.getpeercert(binary_form=True) == expected, "UNEXPECTED_LEAF")
+                      conn.request("GET",path)
+                      r = conn.getresponse(); body = r.read(8193)
+                      require(r.status == 200 and len(body) <= 8192, "CORE_HEALTH")
+                      obj = json.loads(body)
+                      require(type(obj) is dict and obj.get("ok") is True and obj.get("version") == "0.8.0-beta",
+                              "CORE_HEALTH_ID")
+                      if port == 8443:
+                          require(obj.get("policy_mode") == "default","CORE_NOT_DEFAULT_POLICY")
+                  finally:
+                      conn.close()
+
+
+          def bounded_file(path, limit):
+              with path.open("rb") as f:
+                  b=f.read(limit+1)
+              require(len(b)<=limit,"INPUT_SIZE")
+              return b
+
+
+          def launch(inputs):
+              require(sys.platform == "linux" and platform.machine() == "x86_64"
+                      and sys.implementation.name == "cpython" and sys.version_info[:2] == (3,12),
+                      "RUNTIME_UNSUPPORTED")
+              require(os.getuid() == os.geteuid() != 0 and os.getgid() == os.getegid() != 0
+                      and 0 not in os.getgroups(), "ORDINARY_USER_REQUIRED")
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory(prefix="vade-core-release-",dir="/tmp") as name:
+                  base=Path(name)
+                  env={"PATH":"/usr/bin:/bin","HOME":name,"LANG":"C.UTF-8","TMPDIR":name,
+                       "PIP_CONFIG_FILE":"/dev/null"}
+                  archive=base/"archive"
+                  lock=verified_payload(bounded_file(inputs/(ROOT+".tar.gz"), 2*1024**2), archive)
+                  wheels=base/"wheels"; wheels.mkdir(mode=0o700)
+                  expected={h for _,_,h in locked_wheels(lock)}
+                  source=list((inputs/"wheels").iterdir())
+                  require(len(source)==17,"OFFLINE_WHEEL_COUNT")
+                  for path in source:
+                      require(re.fullmatch(r"[A-Za-z0-9_.+-]+\.whl",path.name) and not path.is_symlink(),
+                              "OFFLINE_WHEEL_NAME")
+                      b=bounded_file(path,16*1024**2); h=sha(b)
+                      require(h in expected,"OFFLINE_WHEEL_SHA"); expected.remove(h)
+                      (wheels/path.name).write_bytes(b)
+                  require(not expected,"OFFLINE_WHEELS_INCOMPLETE")
+                  pip=bounded_file(inputs/PIP_WHEEL,3*1024**2)
+                  require(sha(pip)==PIP_SHA,"PIP_TOOL_SHA")
+                  (base/PIP_WHEEL).write_bytes(pip)
+                  pkgs=base/"pkgs"
+                  install="import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('pip',run_name='__main__')"
+                  sp.run([sys.executable,"-ISB","-c",install,str(base/PIP_WHEEL),"--isolated","--disable-pip-version-check",
+                          "install","--no-index","--no-cache-dir","--no-deps","--require-hashes","--no-compile",
+                          "--only-binary=:all:","--ignore-installed","--target",str(pkgs),"--find-links",wheels.as_uri(),
+                          "-r",str(archive/"deploy/local-cp312-x64.txt")],env=env,cwd=base,timeout=120,check=True,
+                         stdout=sp.DEVNULL,stderr=sp.DEVNULL,stdin=sp.DEVNULL)
+                  tls=base/"tls"; tls.mkdir(mode=0o700); make_tls(tls,env)
+                  cfg=base/"core.toml"
+                  cfg.write_text('[core]\nlisten="127.0.0.1:8443"\nadmin_host="127.0.0.1:8444"\n'
+                                 f'data_dir="{base}/state"\n[tls]\ncert="{tls}/leaf.pem"\nkey="{tls}/leaf.key"\n'
+                                 '[llm]\nprovider="mock"\n[dev]\nallow_all=false\n',encoding="ascii")
+                  ca, leaf = [(tls/file).read_text(encoding="ascii") for file in ("ca.pem","leaf.pem")]
+                  invoke=("import runpy,sys;sys.path[:0]=sys.argv[1:4];del sys.argv[1:4];"
+                          "import vade_protocol;assert vade_protocol.protocol_version()==1;"
+                          "runpy.run_module('vade',run_name='__main__')")
+                  with sp.Popen([sys.executable,"-ISB","-c",invoke,str(archive/"core"),
+                                 str(archive/"protocol/core/python"),str(pkgs),"--config",str(cfg),
+                                 "--strict","--no-pair-banner"],env=env,cwd=base,
+                                stdout=sp.DEVNULL,stderr=sp.DEVNULL,stdin=sp.DEVNULL) as child:
+                      pidfd=None
+                      try:
+                          # Bind to the exact Popen child before observing readiness. Sending
+                          # through this handle cannot stop a later process that reuses a PID.
+                          pidfd=os.pidfd_open(child.pid)
+                          require(child.poll() is None and not select.select([pidfd],[],[],0)[0],
+                                  "CORE_ALREADY_EXITED")
+                          deadline=time.monotonic()+35
+                          while True:
+                              require(child.poll() is None,"CORE_EXIT_BEFORE_HEALTH")
+                              try:
+                                  probe(ca,leaf,reject=True)
+                                  probe(ca,leaf)
+                                  break
+                              except (ConnectionRefusedError,TimeoutError):
+                                  require(time.monotonic() < deadline,"CORE_HEALTH_TIMEOUT")
+                                  time.sleep(0.25)
+                          # Public certificate material only. Job orchestration must read this on
+                          # a private pipe, never forward raw stdout to an Actions log.
+                          print(json.dumps({"baseline":"READY","uid":os.getuid(),"archive":ARCHIVE_SHA,
+                                            "payload":PAYLOAD_SHA,"ca":ca,"leaf":leaf}),flush=True)
+                          ready,_,_=select.select([sys.stdin],[],[],180)
+                          require(ready and sys.stdin.readline(32)=="STOP\n","PRIVATE_PARENT_CONTROL")
+                          require(child.poll() is None and not select.select([pidfd],[],[],0)[0],
+                                  "CORE_ALREADY_EXITED_BEFORE_DRIVEN_STOP")
+                          signal.pidfd_send_signal(pidfd,signal.SIGTERM)
+                          require(child.wait(timeout=18) in (0,128+signal.SIGTERM,-signal.SIGTERM),
+                                  "CORE_SIGNAL_STOP_RESULT")
+                      finally:
+                          if pidfd is not None:
+                              os.close(pidfd)
+                          if child.poll() is None:
+                              # Error cleanup of the exact child only, never a success receipt.
+                              child.kill()
+                              child.wait(timeout=8)
+                  print('{"baseline":"SIGNAL_STOP_OBSERVED"}',flush=True)
+
+
+          if __name__ == "__main__":
+              try:
+                  require(len(sys.argv)==2,"EXPECTED_STAGED_INPUTS")
+                  launch(Path(sys.argv[1]))
+              except Exception as e:
+                  print(json.dumps({"baseline":"BLOCKED","phase":str(e) if isinstance(e,Block) else type(e).__name__}),
+                        flush=True)
+                  sys.exit(1)
+          '@
+          $src = $src.Replace([string][char]13, '') + [char]10
+          $dest = Join-Path $private 'guest_core.py'
+          [IO.File]::WriteAllText($dest, $src, [Text.UTF8Encoding]::new($false))
+          if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine '47adc8791c54828a60056f0812bf03fb1a030c25fcf8fa382dce0fa4c914483d') { throw 'fixture source integrity mismatch' }
+      - name: Write verified official wheel staging fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $private = Join-Path $env:RUNNER_TEMP 'VadeCoreWslBaseline'
+          $src = @'
+          """Stage one already-reviewed server ZIP and official digest-pinned wheels. No credentials."""
+          import json
+          from pathlib import Path
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+          import zipfile
+          sys.path.insert(0,str(Path(__file__).resolve().parent))
+          from guest_core import (ARCHIVE_SHA, Block, PIP_SHA, PIP_WHEEL, ROOT, bounded_file,
+                                  locked_wheels, require, sha, verified_payload)
+
+          SERVER_SHA="960502b94966be6c6bc6d3c0baf0d85fcc498d46d42b3eb437aa8aed61e1da87"
+          SOURCES_SHA="08ce39c7c3c14796eeb36f21fbc8e1af1b9169c674127a4a5c237bad83bcbb56"
+          SOURCE_SHA="1051a907bafe926eb377a0fcfbaf763f13d1e32e"
+          ARTIFACT_RUN="50298928995"
+          CLIENT_MANIFEST="fb0e3156d7727bc81aa725dcf395f2e5d045adf3bc5893d3d0c2b9faff1480db"
+
+
+          def canonical_core(path):
+              data=bounded_file(path,3866665)
+              require(len(data)==3866665 and sha(data)==SERVER_SHA,"SERVER_ZIP_SHA")
+              import io
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  names=z.namelist()
+                  require(len(names)==len(set(names))==26,"SERVER_ZIP_COUNT")
+                  meta=z.read("server-sources.json")
+                  require(sha(meta)==SOURCES_SHA,"SERVER_BINDING_SHA")
+                  att=json.loads(meta)
+                  require(att.get("build_run_id")==ARTIFACT_RUN and att.get("core")==SOURCE_SHA
+                          and att.get("client_manifest_sha256")==CLIENT_MANIFEST
+                          and att.get("tag")=="v0.8.0-beta", "SERVER_BUILD_BINDING")
+                  require(set(names)==set(att["files"])|{"server-sources.json"}
+                          and att["files"].get(ROOT+".tar.gz")==ARCHIVE_SHA,"SERVER_MEMBER_BINDING")
+                  x64=z.read(ROOT+".tar.gz")
+              return x64,verified_payload(x64)
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+
+          DIRECT=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+
+
+          def fetch(url,limit,host):
+              u=urllib.parse.urlsplit(url)
+              require(u.scheme=="https" and u.netloc==host and u.path.startswith("/")
+                      and not u.query and not u.fragment,"PYPI_URL")
+              with DIRECT.open(url,timeout=20) as r:
+                  require(r.status==200 and r.geturl()==url,"PYPI_HTTP")
+                  b=r.read(limit+1)
+              require(len(b)<=limit,"PYPI_LIMIT")
+              return b
+
+
+          def acquire_wheel(name,version,digest):
+              rows=json.loads(fetch(f"https://pypi.org/pypi/{name}/{version}/json",2*1024**2,"pypi.org"))
+              hit=[m for m in rows["urls"] if m.get("packagetype")=="bdist_wheel" and not m.get("yanked")
+                   and m.get("digests",{}).get("sha256")==digest]
+              require(len(hit)==1,"PYPI_EXPECTED_WHEEL")
+              wheel=hit[0]
+              fn=wheel["filename"];url=wheel["url"]
+              require(re.fullmatch(r"[A-Za-z0-9_.+-]+\.whl",fn) and url.endswith("/"+fn)
+                      and type(wheel["size"]) is int and 0<wheel["size"]<=16*1024**2,"PYPI_WHEEL_NAME")
+              b=fetch(url,wheel["size"],"files.pythonhosted.org")
+              require(len(b)==wheel["size"] and sha(b)==digest,"PYPI_WHEEL_SHA")
+              return fn,b
+
+
+          def stage(zip_path,dest):
+              x64,lock=canonical_core(zip_path)
+              dest.mkdir()
+              wheels=dest/"wheels"; wheels.mkdir()
+              (dest/(ROOT+".tar.gz")).write_bytes(x64)
+              for name,version,digest in locked_wheels(lock):
+                  filename,b=acquire_wheel(name,version,digest)
+                  with (wheels/filename).open("xb") as f:
+                      f.write(b)
+              filename,b=acquire_wheel("pip","26.3.1",PIP_SHA)
+              require(filename==PIP_WHEEL,"PIP_TOOL_FILENAME")
+              (dest/PIP_WHEEL).write_bytes(b)
+
+
+          if __name__=="__main__":
+              try:
+                  require(len(sys.argv)==3,"STAGE_ARGUMENTS")
+                  stage(Path(sys.argv[1]),Path(sys.argv[2]))
+              except Exception as e:
+                  print("CORE_INPUT_STAGE_"+(str(e) if isinstance(e,Block) else type(e).__name__))
+                  sys.exit(1)
+          '@
+          $src = $src.Replace([string][char]13, '') + [char]10
+          $dest = Join-Path $private 'stage.py'
+          [IO.File]::WriteAllText($dest, $src, [Text.UTF8Encoding]::new($false))
+          if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine 'dddd9d2b48f15f5bceb270672977f7c2665dadb1d45977112f8d28bc7b556005') { throw 'fixture source integrity mismatch' }
+      - name: Boot one disposable WSL2 guest, then verify exact Core dual loopback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $private = Join-Path $env:RUNNER_TEMP 'VadeCoreWslBaseline'
+          $src = @'
+          """Requires a new isolated, repo-owned windows-2025 branch push. Stdlib only."""
+          import ctypes
+          from ctypes import wintypes
+          import hashlib
+          import http.client
+          import ipaddress
+          import json
+          import os
+          from pathlib import Path
+          import queue
+          import re
+          import secrets
+          import shutil
+          import ssl
+          import subprocess as sp
+          import sys
+          import tempfile
+          import threading
+          import time
+          import urllib.request
+
+          REPO = "lshub2010/Vade"
+          REF = "refs/heads/validation/v080-wsl2-core-baseline-1051a90"
+          WORKFLOW_REF = "lshub2010/Vade/.github/workflows/windows-core-wsl-baseline.yml@refs/heads/validation/v080-wsl2-core-baseline-1051a90"
+          ROOT = "https://releases.ubuntu.com/noble/ubuntu-24.04.5-wsl-amd64.wsl"
+          DIGEST = "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e"
+          BASE = Path(__file__).resolve().parent
+          sys.path.insert(0,str(BASE))
+          import guest_core as core
+          PHASES = dict.fromkeys(("preflight", "server_stage", "wsl_version", "wsl_status", "wsl_inventory", "host_ntfs",
+                                  "vm_platform", "image_sha256", "wsl2_boot", "nonroot",
+                                  "guest_core_runtime", "host_loopback_tls", "host_listener_scope", "guest_core_signal_stop", "cleanup", "packaged_core",
+                                  "windows_pairing_rollback_ime"), "NOT_RUN")
+
+
+          class Block(Exception): pass
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise Block(reason)
+
+
+          def decode(data):
+              return data.decode("utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else
+                                 "utf-16-le" if b"\0" in data else "utf-8", "replace").strip()
+
+
+          def download(to):
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, *args, **kwargs): return None
+              direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+              h = hashlib.sha256()
+              count = 0
+              with direct.open(ROOT, timeout=30) as r, to.open("xb") as f:
+                  require(r.status == 200 and r.geturl() == ROOT, "image source refused")
+                  while chunk := r.read(1024*1024):
+                      count += len(chunk)
+                      require(count <= 600*1024*1024, "image size limit")
+                      h.update(chunk)
+                      f.write(chunk)
+              require(h.hexdigest() == DIGEST, "image digest mismatch")
+
+
+          def read_guest(child, wait):
+              replies=queue.Queue(maxsize=1)
+              threading.Thread(target=lambda: replies.put(child.stdout.readline(8193)),daemon=True).start()
+              try:
+                  raw=replies.get(timeout=wait)
+              except queue.Empty:
+                  raise Block("GUEST_RECEIPT_TIMEOUT") from None
+              require(0<len(raw)<8193,"GUEST_RECEIPT_SIZE")
+              data=json.loads(raw)
+              require(type(data) is dict,"GUEST_RECEIPT_FORMAT")
+              if data.get("baseline")=="BLOCKED":
+                  phase=data.get("phase","")
+                  raise Block("GUEST_"+phase if isinstance(phase,str) and re.fullmatch(r"[A-Za-z0-9_]{1,60}",phase)
+                              else "GUEST_UNSPECIFIED")
+              return data
+
+
+          def guest_path(p):
+              p = p.resolve(strict=True)
+              require(p.drive.lower()=="c:" and p.is_absolute(),"HOST_STAGE_ON_C_ONLY")
+              relative=p.relative_to(p.anchor).as_posix()
+              require(all(x not in ("",".","..") for x in relative.split("/")),"HOST_STAGE_PATH")
+              return "/mnt/c/"+relative
+
+
+          def require_fixed_c_ntfs(root):
+              require(root.drive.lower() == "c:" and root.is_absolute() and root.is_dir(),
+                      "expected existing C: local temporary directory")
+              k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+              k32.GetVolumePathNameW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+              k32.GetVolumePathNameW.restype = wintypes.BOOL
+              mount = ctypes.create_unicode_buffer(261)
+              require(k32.GetVolumePathNameW(str(root.resolve(strict=True)), mount, len(mount))
+                      and mount.value.lower() == "c:\\", "temporary directory is not on the C: root volume")
+              k32.GetDriveTypeW.argtypes = (wintypes.LPCWSTR,)
+              k32.GetDriveTypeW.restype = wintypes.UINT
+              require(k32.GetDriveTypeW(mount.value) == 3, "C: is not a fixed disk")
+              k32.GetVolumeInformationW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+                  ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                  wintypes.LPWSTR, wintypes.DWORD)
+              k32.GetVolumeInformationW.restype = wintypes.BOOL
+              filesystem = ctypes.create_unicode_buffer(261)
+              require(k32.GetVolumeInformationW(mount.value, None, 0, None, None, None,
+                                                filesystem, len(filesystem))
+                      and filesystem.value == "NTFS", "local filesystem is not NTFS")
+              require(shutil.disk_usage(root).free >= 3*1024**3, "insufficient disposable VHD space")
+
+
+          def feature_enabled(text):
+              names = re.findall(r"(?m)^Feature Name[ \t]*:[ \t]*(\S+)[ \t]*\r?$", text)
+              states = re.findall(r"(?m)^State[ \t]*:[ \t]*([^\r\n]+)", text)
+              return names == ["VirtualMachinePlatform"] and [s.strip() for s in states] == ["Enabled"]
+
+
+          def listeners_are_loopback(text, port):
+              found = []
+              for line in text.splitlines():
+                  parts=line.split()
+                  if len(parts) != 5 or parts[0] != "TCP" or parts[3] not in {"LISTEN", "LISTENING"}:
+                      continue
+                  address, colon, number = parts[1].rpartition(":")
+                  if colon and number == str(port):
+                      try:
+                          found.append(ipaddress.ip_address(address.removeprefix("[").removesuffix("]")))
+                      except ValueError:
+                          return False
+              return bool(found) and all(address.is_loopback for address in found)
+
+
+          def authorized_push(ev, event):
+              sha = ev.get("GITHUB_SHA", "")
+              repository = event.get("repository")
+              return (
+                  ev.get("GITHUB_ACTIONS") == "true"
+                  and ev.get("GITHUB_REPOSITORY") == REPO
+                  and ev.get("GITHUB_REF") == REF
+                  and ev.get("GITHUB_EVENT_NAME") == "push"
+                  and ev.get("GITHUB_RUN_ATTEMPT") == "1"
+                  and ev.get("GITHUB_WORKFLOW_REF") == WORKFLOW_REF
+                  and re.fullmatch(r"[0-9a-f]{40}", sha) is not None
+                  and sha != "0" * 40
+                  and ev.get("GITHUB_WORKFLOW_SHA") == sha
+                  and isinstance(repository, dict)
+                  and repository.get("full_name") == REPO
+                  and event.get("ref") == REF
+                  and event.get("created") is True
+                  and event.get("forced") is False
+                  and event.get("deleted") is False
+                  and event.get("before") == "0" * 40
+                  and event.get("after") == sha
+              )
+
+
+          def main():
+              ev = os.environ
+              require(sys.platform == "win32" and ev.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                      and ev.get("RUNNER_OS") == "Windows" and ev.get("RUNNER_ARCH") == "X64"
+                      and sys.getwindowsversion().build == 26100
+                      and sys.getwindowsversion().product_type == 3, "unsupported runner (NOT_RUN)")
+              with Path(ev["GITHUB_EVENT_PATH"]).open("rb") as body:
+                  payload = body.read(25*1024*1024+1)
+              require(len(payload) <= 25*1024*1024, "oversize push payload")
+              event = json.loads(payload)
+              require(isinstance(event, dict) and authorized_push(ev, event),
+                      "not the authorized one-time branch creation (NOT_RUN)")
+              PHASES["preflight"] = "BLOCKED"
+              require(not (Path.home()/".wslconfig").exists(), "unknown host WSL override")
+              # No GitHub, tool, secret, proxy or ambient WSLENV forwarding to children.
+              env = {k: ev[k] for k in ("SystemRoot","SystemDrive","COMSPEC","LocalAppData","USERPROFILE",
+                                         "TEMP","TMP","PATH","ProgramFiles","ProgramData") if k in ev}
+              win = Path(env["SystemRoot"])/"System32"
+              wsl = str(win/"wsl.exe")
+              dism = str(win/"dism.exe")
+              netstat = str(win/"netstat.exe")
+
+              def run(*args, phase, timeout=35, check=True, limit=65536):
+                  # A private ephemeral file avoids pipe-handle timeout hangs on Windows.
+                  # Never pass WSL/Windows raw inventory, command lines or file paths to logs.
+                  with tempfile.TemporaryFile() as captured:
+                      try:
+                          p = sp.run(args, env=env, stdin=sp.DEVNULL, stdout=captured,
+                                     stderr=sp.STDOUT, timeout=timeout)
+                      except sp.TimeoutExpired:
+                          raise Block(phase+" TIMEOUT") from None
+                      except OSError:
+                          raise Block(phase+" PROCESS_ERROR") from None
+                      captured.seek(0)
+                      raw = captured.read(limit+1)
+                  require(len(raw) <= limit, phase+" OUTPUT_LIMIT")
+                  output = decode(raw)
+                  if check and p.returncode:
+                      codes = sorted(set(re.findall(r"0x[0-9A-Fa-f]{8}|(?:HCS|WSL|ERROR)_[A-Z0-9_]{3,75}",
+                                                    output, re.I)))
+                      raise Block(phase+" COMMAND_EXIT %d %s" % (p.returncode, ",".join(codes)[:160]))
+                  return p.returncode, output
+
+              PHASES["host_ntfs"] = "BLOCKED"
+              root = Path(env["LocalAppData"])
+              require_fixed_c_ntfs(root)
+              PHASES["host_ntfs"] = "PASS"
+
+              PHASES["wsl_version"] = "BLOCKED"
+              _, version = run(wsl, "--version", phase="wsl_version", timeout=15)
+              require(re.search(r"\b\d+\.\d+\.\d+", version), "no WSL version")
+              PHASES["wsl_version"] = "PASS"
+              PHASES["wsl_status"] = "BLOCKED"
+              _, status = run(wsl, "--status", phase="wsl_status", timeout=15)
+              require(status, "no WSL status")
+              PHASES["wsl_status"] = "PASS"
+              PHASES["wsl_inventory"] = "BLOCKED"
+              rc, inventory = run(wsl, "--list", "--verbose", phase="wsl_inventory", timeout=15, check=False)
+              absent = "no installed distributions" in inventory.lower()
+              require(absent or (rc == 0 and inventory), "unable to inventory WSL distributions")
+              PHASES["wsl_inventory"] = "NO_DISTROS" if absent else "LISTED_NOT_BOOTED"
+
+              PHASES["vm_platform"] = "BLOCKED"
+              with tempfile.TemporaryDirectory(prefix="VadeFeatureRead-", dir=root) as scratch:
+                  _, info = run(dism, "/English", "/Online", "/Get-FeatureInfo",
+                                "/FeatureName:VirtualMachinePlatform", "/LogPath:"+str(Path(scratch)/"dism.log"),
+                                phase="vm_platform", timeout=35)
+              require(feature_enabled(info), "virtual machine platform not already verified ENABLED")
+              PHASES["vm_platform"] = "PASS"
+              PHASES["preflight"] = "PASS"
+              name = "VadeProbe-" + secrets.token_hex(8)
+              require(name.lower() not in inventory.lower(), "distro name collision")
+              td = Path(tempfile.mkdtemp(prefix="VadeWSLProbe-", dir=root))
+              imported = import_attempted = False
+              child = None
+              try:
+                  PHASES["server_stage"]="BLOCKED"
+                  supplied=BASE/"server.zip"
+                  require(supplied.is_file(),"SERVER_ARCHIVE_NOT_STAGED")
+                  stage=td/"verified-inputs"
+                  run(sys.executable, "-I", "-B", str(BASE/"stage.py"), str(supplied), str(stage),
+                      phase="server_stage",timeout=180)
+                  shim=td/"guest_core.py"
+                  shutil.copyfile(BASE/"guest_core.py",shim)
+                  PHASES["server_stage"]="PASS"
+                  image = td/"ubuntu-rootfs.tar"
+                  PHASES["image_sha256"] = "BLOCKED"
+                  download(image)
+                  PHASES["image_sha256"] = "PASS"
+                  PHASES["wsl2_boot"] = "BLOCKED"
+                  import_attempted = True
+                  (td/"guest").mkdir()
+                  run(wsl,"--import",name,str(td/"guest"),str(image),"--version","2",phase="import",timeout=300)
+                  imported = True
+                  _, q = run(wsl,"--list","--verbose",phase="imported_inventory",timeout=20)
+                  require(re.search(r"(?im)^\s*\*?\s*"+re.escape(name)+r"\s+\S+\s+2\s*$", q),
+                          "isolated distro not listed as WSL2")
+                  # --user nobody uses the stock distribution account, never starts the
+                  # probe as root or creates users; --cd avoids host-mounted cwd.
+                  prefix = [wsl,"--distribution",name,"--user","nobody","--cd","/tmp","--exec"]
+                  _, release = run(*prefix, "/usr/bin/uname","-r",phase="guest_kernel",timeout=30)
+                  require("microsoft" in release.lower() and "wsl2" in release.lower(), "guest WSL2 kernel missing")
+                  PHASES["wsl2_boot"] = "PASS"
+                  PHASES["nonroot"] = "BLOCKED"
+                  _, uid = run(*prefix,"/usr/bin/id","-u",phase="guest_uid",timeout=15)
+                  require(uid.isdecimal() and int(uid) > 0, "expected ordinary guest user")
+                  _, machine = run(*prefix,"/usr/bin/uname","-m",phase="guest_arch",timeout=15)
+                  require(machine == "x86_64", "wrong guest arch")
+                  _, osrelease = run(*prefix,"/usr/bin/cat","/etc/os-release",phase="guest_release",timeout=15)
+                  require(re.search(r'(?m)^ID="?ubuntu"?$', osrelease) and
+                          re.search(r'(?m)^VERSION_ID="24\.04"$', osrelease), "wrong Ubuntu release")
+                  PHASES["nonroot"] = "PASS"
+                  PHASES["guest_core_runtime"]="BLOCKED"
+                  child=sp.Popen([*prefix,"/usr/bin/python3.12","-ISB",guest_path(shim),guest_path(stage)],
+                                 env=env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL)
+                  data=read_guest(child,160)
+                  require(data.get("baseline")=="READY" and data.get("uid")==int(uid)
+                          and data.get("archive")==core.ARCHIVE_SHA and data.get("payload")==core.PAYLOAD_SHA,
+                          "GUEST_CORE_IDENTITY")
+                  PHASES["guest_core_runtime"]="PASS"
+                  PHASES["host_loopback_tls"]="BLOCKED"
+                  for i in range(15):
+                      try:
+                          core.probe(data["ca"],data["leaf"],reject=True)
+                          core.probe(data["ca"],data["leaf"])
+                          break
+                      except (ConnectionRefusedError,TimeoutError):
+                          if i==14: raise Block("WINDOWS_LOOPBACK_TIMEOUT") from None
+                          time.sleep(0.5)
+                  PHASES["host_loopback_tls"]="PASS"
+                  PHASES["host_listener_scope"]="BLOCKED"
+                  _, listeners=run(netstat,"-ano",phase="host_listeners",timeout=12,limit=524288)
+                  require(all(listeners_are_loopback(listeners,port) for port,_ in core.PORTS),
+                          "WINDOWS_CORE_LISTENER_SCOPE")
+                  PHASES["host_listener_scope"]="PASS"
+                  PHASES["guest_core_signal_stop"]="BLOCKED"
+                  child.stdin.write(b"STOP\n")
+                  child.stdin.close()
+                  require(read_guest(child,30)=={"baseline":"SIGNAL_STOP_OBSERVED"} and child.wait(timeout=8)==0,
+                          "GUEST_CORE_STOP")
+                  PHASES["guest_core_signal_stop"]="PASS"
+                  PHASES["packaged_core"]="PASS"
+              finally:
+                  # Never terminate/unregister a pre-existing distro. A failed import can leave
+                  # partial registration: do not delete that VHD manually; managed VM teardown.
+                  PHASES["cleanup"] = "BLOCKED"
+                  if imported:
+                      try: run(wsl,"--terminate",name,phase="guest_terminate",timeout=20)
+                      finally: run(wsl,"--unregister",name,phase="guest_unregister",timeout=30)
+                  if child is not None and child.poll() is None:
+                      child.kill()
+                      child.wait(timeout=8)
+                  if imported or not import_attempted:
+                      shutil.rmtree(td)
+                      PHASES["cleanup"]="PASS"
+                  else:
+                      PHASES["cleanup"]="DEFERRED_TO_DISPOSABLE_VM"
+
+
+          if __name__=="__main__":
+              try:
+                  main()
+              except Exception as e:
+                  print("BLOCKED:", str(e) if isinstance(e,Block) else type(e).__name__)
+                  sys.exit(1)
+              finally:
+                  print(json.dumps(PHASES,sort_keys=True))
+          '@
+          $src = $src.Replace([string][char]13, '') + [char]10
+          $dest = Join-Path $private 'windows_core.py'
+          [IO.File]::WriteAllText($dest, $src, [Text.UTF8Encoding]::new($false))
+          if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine '3a6f66c5c8b7adceaa251a1176ee64c00b4a65c9016084d18d21fec92eca4b91') { throw 'fixture source integrity mismatch' }
+          Remove-Item Env:GH_TOKEN, Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          python -I -B (Join-Path $private 'windows_core.py')
+          exit $LASTEXITCODE

@@ -1,0 +1,7 @@
+# Isolated OCI completion check
+
+Run 50295945180 passed Core on native Ubuntu x64, Ubuntu ARM64 and macOS. Its x64 Docker step returned only the generic refusal, without a phase; the specific cause was not observed. This follow-up **runs only Docker**. Its first run triggers only on the first non-forced creation of `validation/v080-oci-1051a907-02` in `lshub2010/Vade`, after independent review and authorization. Do not push that branch from a frozen candidate or publish anything from it.
+
+Uses the unchanged sealed staging run/asset/receipt, exact Core and SDK/Echo wheel bytes, exact Echo source, the same pinned base, hash-locked x64 wheels, and a non-root disposable VM. Same two genuine replacement cycles: isolated Docker network, unprivileged UID, default approval policy, separate retained Core/Echo volumes, a fresh one-off native approval per verified Echo reply, both identities and session retained, graceful stop, different container IDs, cleanup. This is **Echo only**, not all module containers.
+
+The runner emits only fixed phase names and pass/fail categories; known in-image probe phases are allowlisted, all other errors are reduced to fixed classes. No host paths, commands/args, environment values, certificate/key data, ports, IDs, credentials, database, raw output or exceptions are printed by the acceptance script. No uploads. No reason to enable Docker debug, inspect app logs in public, loosen TLS/approval or rerun other platform tests. A single failure (including resource cleanup) means the OCI lane did not pass.

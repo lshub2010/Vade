@@ -233,6 +233,7 @@ ATTACH_HOT = {
 }
 
 #: RFC-0004 §4.1 route table; `GET|HEAD` is one row in the RFC.
+BROWSER_OWNER_READ = ('POST', '/ui/blob/read', 512, 'owner-post-v1')
 BLOB_ROUTES = {
     ("POST", "/ui/blob"),
     ("PUT", "/ui/blob/upload/{upload_id}"),
@@ -524,10 +525,17 @@ def check_blob_routes() -> None:
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
     try:
-        from vade.blob.http import ROUTES
+        from vade.blob.http import (
+            BROWSER_OWNER_READ_BODY_MAX, BROWSER_OWNER_READ_PATH, BROWSER_OWNER_READ_VERSION, ROUTES,
+        )
     except Exception as exc:  # pragma: no cover - import failure is the finding
         FAILURES.append(f"core/vade/blob/http.py: cannot import ROUTES ({type(exc).__name__}: {exc})")
         return
+    check(
+        ("POST", BROWSER_OWNER_READ_PATH, BROWSER_OWNER_READ_BODY_MAX, BROWSER_OWNER_READ_VERSION)
+        == BROWSER_OWNER_READ,
+        "browser owner read runtime contract drift",
+    )
     declared = {(method, path) for method, path in ROUTES}
     check(
         declared == BLOB_ROUTES,
@@ -985,6 +993,15 @@ def check_http_endpoints(rpc: dict) -> None:
         declared == BLOB_ROUTES,
         "rpc.json http_endpoints drift vs RFC-0004 §4.1: "
         f"missing={sorted(BLOB_ROUTES - declared)} extra={sorted(declared - BLOB_ROUTES)}",
+    )
+    browser_read = endpoints.get("browser_owner_read")
+    check(
+        isinstance(browser_read, dict)
+        and (browser_read.get("method"), browser_read.get("path"), browser_read.get("body_max"),
+             browser_read.get("capability")) == BROWSER_OWNER_READ
+        and browser_read.get("variants") == ["stored", "thumbnail"]
+        and browser_read.get("native_token_alias") is False,
+        "rpc.json http_endpoints: browser owner read must be separate from native token aliases",
     )
     check("listener" in endpoints, "rpc.json http_endpoints: listener missing")
     check("auth" in endpoints, "rpc.json http_endpoints: auth missing")

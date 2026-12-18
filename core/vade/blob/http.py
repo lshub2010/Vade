@@ -1,6 +1,6 @@
 """The `/ui/blob` ASGI surface (RFC-0004 §4.1).
 
-Six routes on the **data plane** listener (same process as `/ws` and
+Six legacy routes on the **data plane** listener (same process as `/ws` and
 `/ui/session`; `/admin*` stays 404 here):
 
     POST   /ui/blob                                  begin
@@ -9,6 +9,9 @@ Six routes on the **data plane** listener (same process as `/ws` and
     POST   /ui/blob/upload/{upload_id}/complete      revalidate + file_id
     DELETE /ui/blob/upload/{upload_id}               abort (idempotent)
     GET|HEAD /ui/blob/{file_id}[?v=thumb]            fetch / metadata
+
+The separate browser-owner read transport is not advertised by native blob
+tokens. Its POST is a read, not an upload or a metadata/state mutation.
 
 Hard rules enforced here, before any domain logic runs:
 
@@ -26,19 +29,32 @@ Errors always carry `data.field` so the UI can point at the offending control
 from __future__ import annotations
 
 import json
+import os
+import stat
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import parse_qs, quote
 
 from ..errors import VadeError, http_status
 from .auth import Authenticator
-from .ids import sanitize_name
+from .ids import require_file_id, sanitize_name
 from .service import BlobService
+from .validate import IMAGE_MIMES
 
-__all__ = ["BlobApp", "ROUTES", "BEGIN_BODY_MAX", "PART_BODY_SLACK", "build_from_config"]
+__all__ = [
+    "BlobApp", "ROUTES", "BROWSER_OWNER_READ_PATH", "BROWSER_OWNER_READ_VERSION",
+    "BROWSER_OWNER_READ_BODY_MAX", "BEGIN_BODY_MAX", "PART_BODY_SLACK", "build_from_config",
+]
 
 BEGIN_BODY_MAX = 64 * 1024
 PART_BODY_SLACK = 1024
 _STREAM = 256 * 1024
+BROWSER_OWNER_READ_PATH = "/ui/blob/read"
+BROWSER_OWNER_READ_VERSION = "owner-post-v1"
+BROWSER_OWNER_READ_BODY_MAX = 512
+_BROWSER_OWNER_READ_HEADER = "X-Vade-Blob-Read"
+_BROWSER_OWNER_SINGLE_HEADERS = {
+    "authorization", "content-type", "origin", "sec-fetch-site", "x-vade-csrf",
+}
 
 #: Method + path table, asserted by `tools/check_contracts.py` against the RFC.
 ROUTES: tuple[tuple[str, str], ...] = (
@@ -131,7 +147,29 @@ class BlobApp:
             return
         path = str(scope.get("path") or "/")
         method = str(scope.get("method") or "GET").upper()
-        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+        raw_headers = scope.get("headers", [])
+        browser_read = path == BROWSER_OWNER_READ_PATH and method in {"POST", "OPTIONS"}
+        if browser_read:
+            headers = {}
+            cookies = []
+            for raw_key, raw_value in raw_headers:
+                key, value = raw_key.decode("latin-1").lower(), raw_value.decode("latin-1")
+                if key in _BROWSER_OWNER_SINGLE_HEADERS and key in headers:
+                    await self._error(
+                        send, VadeError("INVALID_ARGUMENT", "ambiguous browser read headers"),
+                        None,
+                    )
+                    return
+                if key == "cookie":
+                    cookies.append(value)
+                else:
+                    headers[key] = value
+            if cookies:
+                # HTTP/2 may split Cookie into multiple fields. Auth still
+                # rejects duplicate session/CSRF cookie names.
+                headers["cookie"] = "; ".join(cookies)
+        else:
+            headers = {k.decode().lower(): v.decode() for k, v in raw_headers}
         origin = headers.get("origin")
         cors = self._cors(origin)
 
@@ -146,6 +184,13 @@ class BlobApp:
             )
             return
         if method == "OPTIONS":
+            if browser_read and origin and origin.startswith("https://") and cors and headers.get(
+                "sec-fetch-site"
+            ) == "same-origin" and not scope.get("query_string"):
+                # Advertise support explicitly. This does not authenticate a
+                # session and is absent on the legacy OPTIONS response.
+                cors = {**cors, _BROWSER_OWNER_READ_HEADER: BROWSER_OWNER_READ_VERSION,
+                        "Cache-Control": "no-store", "Vary": "Origin, Sec-Fetch-Site"}
             await self._preflight(send, headers, cors)
             return
 
@@ -164,6 +209,10 @@ class BlobApp:
         receive: Receive,
         send: Send,
     ) -> None:
+        if path == BROWSER_OWNER_READ_PATH and method == "POST":
+            await self._browser_owner_read(scope, headers, cors, receive, send)
+            return
+
         if path == "/ui/blob":
             if method != "POST":
                 await self._method_not_allowed(send, cors, "POST")
@@ -238,6 +287,113 @@ class BlobApp:
         principal = self._auth.authenticate(headers)
         self.service.abort(principal, upload_id)
         await self._empty(send, 204, cors)
+
+    @staticmethod
+    def _browser_read_payload(body: bytes) -> tuple[str, str]:
+        def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            obj: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate field")
+                obj[key] = value
+            return obj
+
+        try:
+            obj = json.loads(body.decode("utf-8"), object_pairs_hook=unique)
+        except (ValueError, RecursionError):
+            raise VadeError("INVALID_ARGUMENT", "invalid browser read JSON", data={"field": "body"}) from None
+        if not isinstance(obj, dict) or set(obj) != {"file_id", "variant"}:
+            raise VadeError(
+                "INVALID_ARGUMENT", "browser read requires only file_id and variant", data={"field": "body"},
+            )
+        variant = obj["variant"]
+        if variant not in ("stored", "thumbnail"):
+            raise VadeError("INVALID_ARGUMENT", "invalid browser read variant", data={"field": "variant"})
+        try:
+            file_id = require_file_id(obj["file_id"])
+        except VadeError:
+            raise VadeError("NOT_FOUND", "file not found", data={"field": "file_id"}) from None
+        return file_id, variant
+
+    async def _browser_owner_read(self, scope, headers, cors, receive, send) -> None:
+        # Authenticate promptly, then check again after the only await before
+        # authorization: a cookie revoked during body receipt cannot read.
+        principal = self._auth.authenticate_browser_owner_read(headers)
+        self._require_content_type(headers, _JSON_TYPES)
+        if scope.get("query_string") or any(key in headers for key in (
+            "range", "if-none-match", "if-match", "if-modified-since",
+            "if-unmodified-since", "if-range", "content-encoding",
+        )):
+            raise VadeError(
+                "INVALID_ARGUMENT", "queries, ranges, conditional reads and content encodings are unsupported",
+                data={"field": "request"},
+            )
+        body = await self._read_body(receive, BROWSER_OWNER_READ_BODY_MAX, require_complete=True)
+        file_id, variant = self._browser_read_payload(body)
+        if self._auth.authenticate_browser_owner_read(headers) != principal:
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        blob = self.service.browser_owner_stat(principal, file_id)
+        # Return only the already validated, retained representation. Generic
+        # files are save-only; even a stored text/html hint is not active here.
+        if blob.kind not in ("image", "file") or (blob.kind == "image" and blob.mime not in IMAGE_MIMES):
+            raise VadeError("NOT_FOUND", "file not available", data={"field": "file_id"})
+        if variant == "thumbnail" and blob.kind != "image":
+            raise VadeError("UNSUPPORTED", "only images have a thumbnail variant", data={"field": "v"})
+        path, content_type = self.service.content_path(blob, "thumb" if variant == "thumbnail" else None)
+        if blob.kind == "file" and blob.mime not in IMAGE_MIMES:
+            content_type = "application/octet-stream"
+        if variant == "thumbnail":
+            name = "thumbnail.webp"
+        else:
+            name = blob.name
+        size_limit = self.settings.max_bytes
+        if blob.mime in IMAGE_MIMES:
+            size_limit = min(size_limit, self.settings.image_max_bytes)
+        try:
+            # Fetch only from the authoritative content-addressed path. Do
+            # not follow a final symlink or block on a substituted FIFO.
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        except OSError:
+            raise VadeError("NOT_FOUND", "file contents are no longer available",
+                            data={"field": "file_id", "gone": True}) from None
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            length = info.st_size
+            if not stat.S_ISREG(info.st_mode) or length <= 0 or (
+                variant == "stored" and length != blob.size
+            ):
+                raise VadeError("NOT_FOUND", "file contents are no longer available",
+                                data={"field": "file_id", "gone": True})
+            if length > size_limit:
+                raise VadeError(
+                    "PAYLOAD_TOO_LARGE", "retained attachment exceeds the read limit",
+                    data={"field": "file_id", "limit": size_limit},
+                )
+            tag = "-thumb" if variant == "thumbnail" else ""
+            response_headers = {
+                **(cors or {}),
+                _BROWSER_OWNER_READ_HEADER: BROWSER_OWNER_READ_VERSION,
+                "X-Vade-File-Id": file_id,
+                "X-Vade-Blob-Variant": variant,
+                "ETag": f'"sha256:{blob.sha256}{tag}"',
+                "Cache-Control": "private, no-store",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Content-Security-Policy": "sandbox",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Type": content_type,
+                "Content-Length": str(length),
+                "Content-Disposition": self._disposition(name, file_id),
+            }
+            await send({"type": "http.response.start", "status": 200, "headers": self._encode(response_headers)})
+            remaining = length
+            while remaining:
+                block = handle.read(min(_STREAM, remaining))
+                remaining -= len(block)
+                await send({"type": "http.response.body", "body": block,
+                            "more_body": bool(block and remaining)})
+                if not block:
+                    break
 
     async def _get_blob(self, file_id, method, scope, headers, cors, send) -> None:
         principal = self._auth.authenticate(headers)
@@ -370,12 +526,14 @@ class BlobApp:
         return payload
 
     @staticmethod
-    async def _read_body(receive: Receive, limit: int) -> bytes:
+    async def _read_body(receive: Receive, limit: int, *, require_complete: bool = False) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
             message = await receive()
             if message.get("type") != "http.request":
+                if require_complete:
+                    raise VadeError("INVALID_ARGUMENT", "request body is incomplete", data={"field": "body"})
                 break
             chunk = message.get("body") or b""
             total += len(chunk)

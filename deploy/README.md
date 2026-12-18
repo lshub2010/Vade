@@ -18,8 +18,11 @@ Keep actual configuration, credentials, TLS private keys and backups outside the
 - [Caddyfile](Caddyfile) and [nginx.conf](nginx.conf) proxy an **HTTP loopback**
   data listener. They neither serve the interactive Web client nor publish the admin
   listener. For Web, serve trusted static assets and route `/ui/*` and `/ws` through
-  the same origin, preserving the host, Origin and WebSocket upgrade. Do not
-  reuse those HTTP upstreams against the HTTPS container below.
+  the same origin, preserving the host, Origin and WebSocket upgrade. For Web
+  attachments, explicitly allow that HTTPS origin in `server.ui_origins` and its
+  hostname in `server.listen_hosts`. An empty origin list can permit pairing
+  while refusing browser uploads (403). See [Web client configuration](../docs/DEPLOYMENT.md#83-client-configuration).
+  Do not reuse those HTTP upstreams against the HTTPS container below.
 
 ## Container: local Linux artifact only
 

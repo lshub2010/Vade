@@ -211,7 +211,7 @@ api_key_env = "VADE_LLM_API_KEY"             # 环境变量“名字”，不是
 | `tls.cert` / `tls.key` | 未设 | 重启 | PEM 路径。要么都写、要么都不写；写了就必须存在 |
 | `tls.spki_pin` | 未设 | 重启 | schema 接受，本版**未消费** |
 | `tls.san` | `[]` | 重启 | schema 接受，本版**未消费**（不生成证书，见 §6.4） |
-| `server.ui_origins` | `[]` | 重启 | `/ui/session` 的精确 CORS 白名单；`*` 加载期即拒 |
+| `server.ui_origins` | `[]` | 重启 | UI 会话 CORS 及浏览器附件请求的精确来源名单；附件请求的 `Origin` 不在名单中则返回 403；加载时拒绝 `*` |
 | `server.listen_hosts` | `["127.0.0.1","localhost"]` | 重启 | 只用于校验 `ui_origins` 的 host；host 不在表里则启动失败 |
 | `audit.retention_days` | `30` | 重启 | 超过天数的日表会被删除；`< 1` 拒绝启动 |
 | `audit.path` | `data/audit.sqlite3` | 重启 | 字面默认值表示“用 `<data_dir>/audit/audit.db`” |
@@ -525,7 +525,12 @@ HTTPS 上保存并发送 Cookie，WebSocket 使用 `/ws`。会话服务端保存
 - **Android**：在应用内输入地址与码。启动器不会根据外部传入的 Intent 参数切换服务器。
 - **Web**：将单独构建的 Web 站点与数据面的 `/ui/*`、`/ws` 放在同一个可信
   Origin（协议、主机、端口全相同），保留原始 Host、Origin 与 WebSocket 升级。
-  不能只靠 `ui_origins` 允许另一个站点，管理前端也不是 Web 客户端。
+  即使 `server.ui_origins = []` 时能配对，同一个反代后的浏览器上传附件时，
+  只要请求的 `Origin` 不在名单内，仍会收到 403 `ORIGIN_MISMATCH`。
+  要启用 Web 附件，请将 `server.ui_origins` 设为实际使用的可信 HTTPS 来源
+  （如 `["https://vade.example.com:9443"]`；默认 443 端口应省略，不写路径和末尾斜杠），
+  在 `server.listen_hosts` 中列入主机名（如 `vade.example.com`，不写端口），再重启 Core。
+  这不能替代同源路由，也不会配置独立的管理前端。
 
 设备预授权、模块身份和管理绑定是不同路径。详见[配对说明](PAIRING.md)。
 

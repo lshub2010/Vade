@@ -158,6 +158,13 @@ def readonly_check(path,sql=None,args=()):
         if sql is None:return db.execute('pragma quick_check').fetchall()
         return db.execute(sql,args).fetchall()
 
+def require_stopped_volume_readonly(root):
+    step('stopped-volume-readonly')
+    # Affirm effective protection inside the disposable container (including
+    # the data subdirectory). This changes neither a mount nor source state.
+    for path in (root,root/'data'):
+        verify(bool(os.statvfs(path).f_flag & os.ST_RDONLY),'stopped source volume must be read-only')
+
 def stopped_state(root,expected):
     from vade.audit.reader import AuditReader
     step('stopped-private-copy-dir')
@@ -269,7 +276,9 @@ def main():
     elif op=='init': value=init_core(BASE,*json.load(sys.stdin))
     elif op in ('disable-echo','enable-echo'):value=set_echo_enabled(BASE,json.load(sys.stdin),op=='enable-echo')
     elif op=='drain-receipt': value=wait_for_drain_receipt(BASE,*json.load(sys.stdin))
-    elif op=='stopped-state': value=stopped_state(BASE,json.load(sys.stdin))
+    elif op=='stopped-state':
+        require_stopped_volume_readonly(BASE)
+        value=stopped_state(BASE,json.load(sys.stdin))
     elif op=='call': value=call_echo(BASE,json.load(sys.stdin))
     else:raise ValueError('unsupported validation operation')
     print(json.dumps(value))

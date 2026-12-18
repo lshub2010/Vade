@@ -29,7 +29,7 @@ PROBE_PHASES = frozenset({
     'echo-registration', 'approval-request', 'approval-decision', 'echo-result',
     'admin-bootstrap','admin-auth','admin-preview','admin-fail-closed','admin-toggle',
     'retained-message','completed-turn-barrier','live-drain-receipt',
-    'stopped-private-copy-dir','stopped-copy-sessions','stopped-copy-blobs','stopped-copy-pairing','stopped-copy-audit',
+    'stopped-volume-readonly','stopped-private-copy-dir','stopped-copy-sessions','stopped-copy-blobs','stopped-copy-pairing','stopped-copy-audit',
     'stopped-integrity-sessions','stopped-integrity-blobs','stopped-integrity-pairing','stopped-integrity-audit',
     'stopped-turn','stopped-drain-receipt',
 })
@@ -133,6 +133,9 @@ def run():
     for name in ('vade_protocol.py','libvade_protocol.so'):
         d=hostbind/name;shutil.copyfile(core/'protocol/core/python'/name,d);d.chmod(0o555 if name.endswith('.so') else 0o444)
     vcore=['--mount',f'type=volume,src={cv},dst=/var/lib/vade']
+    # Existing named volume, no Docker copy-up, and no write capability from
+    # the stopped receipt helper. Live Core and initial provisioning stay RW.
+    vcore_stopped=['--mount',f'type=volume,src={cv},dst=/var/lib/vade,readonly,volume-nocopy']
     vmod=['--mount',f'type=volume,src={mv},dst=/data','--mount',f'type=bind,src={hostbind},dst=/opt/vade-protocol,readonly']
     cp='/opt/vade/.venv/bin/python'
     def oneshot(image,opts,cmd,stdin=None):
@@ -226,7 +229,7 @@ def run():
             docker('rm',cn);containers.remove(cn)
             ok()
             begin('stopped-audit-and-state')
-            verify(oneshot(ci,vcore,'stopped-state',json.dumps({'session':sid,'turn':tid,'acks':acks}).encode()) is True,'drain or state proof')
+            verify(oneshot(ci,vcore_stopped,'stopped-state',json.dumps({'session':sid,'turn':tid,'acks':acks}).encode()) is True,'drain or state proof')
             ok()
             begin('retained-module-key')
             verify(oneshot(mi,vmod,'old-module')==pub,'module key replaced')

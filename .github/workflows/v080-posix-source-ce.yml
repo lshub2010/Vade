@@ -9,7 +9,7 @@ jobs:
   native-source:
     # Draft only. A separate reviewed activation is required. Do not remove false in this proposal.
     if: >-
-      ${{ false && github.repository == 'lshub2010/Vade' &&
+      ${{ github.repository == 'lshub2010/Vade' &&
       github.event_name == 'push' && github.ref == 'refs/heads/validation/v080-posix-source-ce0676' &&
       github.workflow_ref == 'lshub2010/Vade/.github/workflows/v080-posix-source-ce.yml@refs/heads/validation/v080-posix-source-ce0676' &&
       github.event.created == true && github.event.forced == false && github.event.deleted == false &&

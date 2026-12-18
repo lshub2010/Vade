@@ -99,6 +99,13 @@ def test_real_https_owner_revocation_expiry_and_fresh_login(origin_fixture):
         body = {"file_id":file_id, "variant":"stored"}
         good = owner.post("/ui/blob/read", headers=h, json=body)
         assert good.status_code == 200 and good.content == content
+        # Synthetic malformed credential octets reach the mounted route and
+        # cause a controlled rejection before any session/content access.
+        for key in ("cookie", "x-vade-csrf"):
+            malformed = [(k.encode(), v.encode()) for k, v in h.items() if k != key]
+            malformed.append((key.encode(), bytes([255])))
+            rejected = owner.post("/ui/blob/read", headers=malformed, json=body)
+            assert rejected.status_code == 403 and rejected.json()["code"] == "ORIGIN_MISMATCH"
         assert other.post("/ui/blob/read", headers=other_h, json=body).status_code == 404
         stale_cookie = owner.cookies["__Host-ac_ui"]
         old_csrf = h["x-vade-csrf"]

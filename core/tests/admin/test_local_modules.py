@@ -6,11 +6,14 @@ import base64
 import hashlib
 import json
 import os
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 import zipfile
 
 import pytest
 
+from vade.admin import local_bundle, local_modules
 from vade.admin.app import COOKIE_NAME, create_admin_app
 from vade.admin.local_bundle import catalogue, stage
 from vade.admin.local_modules import LocalModules
@@ -22,6 +25,28 @@ from .conftest import PASSWORD, bearer, client_for, login_browser, login_with_de
 LIST = "/admin/api/local-modules"
 INSTALL = LIST + "/install"
 NAME = "com.example.echo"
+
+# NFR-7: LocalModules.start offers a managed host only on Linux and macOS.
+# Do not mock secure-open flags or skip by flag availability on supported hosts.
+_MANAGED_HOST = sys.platform in {"linux", "darwin"}
+_HOST_ONLY_REASON = "managed local module hosting requires Linux or macOS"
+requires_managed_host = pytest.mark.skipif(not _MANAGED_HOST, reason=_HOST_ONLY_REASON)
+
+
+def test_windows_catalog_offer_is_denied_before_any_file_access(monkeypatch, tmp_path):
+    monkeypatch.setenv("VADE_LOCAL_MODULE_CATALOG", str(tmp_path / "catalog.json"))
+    monkeypatch.setenv("VADE_LOCAL_MODULE_CATALOG_SHA256", "a" * 64)
+    monkeypatch.setattr(local_modules, "sys", SimpleNamespace(platform="win32"))
+    path = Mock(side_effect=AssertionError("unexpected certificate or catalogue access"))
+    monkeypatch.setattr(local_modules, "Path", path)
+    ctx = SimpleNamespace(local_modules=None, write_audit=Mock())
+
+    LocalModules.start(ctx, "127.0.0.1", 8443, str(tmp_path / "tls.pem"))
+
+    path.assert_not_called()  # start also audits read/parse failures; a denial alone is insufficient.
+    ctx.write_audit.assert_called_once_with(kind="local_module.catalog", status="denied",
+                                            code="INVALID_ARGUMENT", actor="system")
+    assert ctx.local_modules is None
 
 
 def digest(path):
@@ -61,6 +86,7 @@ def bundle(tmp, bad_member=None, *, entry="echo_module", distribution="echo_modu
     return catalog
 
 
+@requires_managed_host
 @pytest.mark.parametrize("member", ["../escape", "/absolute", "a\\b", "startup.pth", "pkg.data/bin/run"])
 def test_bundle_rejects_unsafe_members(tmp_path, member):
     catalog = bundle(tmp_path, member)
@@ -70,6 +96,7 @@ def test_bundle_rejects_unsafe_members(tmp_path, member):
     assert not (tmp_path / "runtime" / "escape").exists()
 
 
+@requires_managed_host
 def test_independent_pin_and_bytes_installed_are_the_verified_bytes(tmp_path):
     catalog = bundle(tmp_path)
     with pytest.raises(ValueError):
@@ -93,22 +120,35 @@ def test_independent_pin_and_bytes_installed_are_the_verified_bytes(tmp_path):
         stage(catalog.parent, row, tmp_path / "redirected", b"abc")
 
 
+@pytest.mark.parametrize("decoded_only", [True, pytest.param(False, marks=requires_managed_host)],
+                         ids=["decoded-metadata", "pinned-file"])
 @pytest.mark.parametrize("field,value", [
     ("entrypoint", "os"), ("entrypoint", "vade_sdk"), ("entrypoint", "mcp_bridge.py"),
     ("entrypoint", "/tmp/echo_module"), ("entrypoint", "echo_module --help"), ("source", "https://example.test"), ("module_id", "../../evil"),
     ("instance_id", "a/b"), ("version", "new; command"), ("argv", ["test"]),
 ])
-def test_no_commands_ids_uploads_or_configuration(tmp_path, field, value):
+def test_no_commands_ids_uploads_or_configuration(tmp_path, monkeypatch, decoded_only, field, value):
     catalog = bundle(tmp_path)
-    doc = json.loads(catalog.read_text())
+    doc = json.loads(catalog.read_bytes())
+    if decoded_only:
+        # Isolate schema checks from OS-specific secure I/O. The pinned-file
+        # case below still exercises the real file reader on each supported OS.
+        reader = Mock(return_value=doc)
+        monkeypatch.setattr(local_bundle, "read_object", reader)
+        assert NAME in catalogue(catalog, digest(catalog))
     doc["items"][0][field] = value
-    catalog.write_text(json.dumps(doc))
+    catalog.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(ValueError):
         catalogue(catalog, digest(catalog))
+    if decoded_only:
+        reader.assert_called_with(catalog, 256 * 1024, digest(catalog))
 
 
 @pytest.fixture
 def service(ctx, tmp_path):
+    # Integration fixture constructs the manager directly, past the start guard.
+    if not _MANAGED_HOST:
+        pytest.skip(_HOST_ONLY_REASON)
     path = bundle(tmp_path)
     ctx.whitelist = Whitelist(tmp_path / "identity/whitelist.json")
     ctx.registry = Registry(paired_fingerprint=ctx.whitelist.fingerprint_for)
@@ -360,6 +400,7 @@ def test_managed_updates_bind_epoch_version_role_socket_and_no_takeover(service)
     assert manager.accepts(replace(current, module_id="com.example.other"), fp, "b", update=True)
 
 
+@requires_managed_host
 @pytest.mark.parametrize("entry,distribution", [
     ("echo_module", "echo_module"),
     ("mcp_bridge", "mcp_bridge_module"),
@@ -373,6 +414,7 @@ def test_entrypoint_is_proven_by_own_wheel_record(tmp_path, entry, distribution)
     assert (runtime / "packages" / entry / "__main__.py").read_bytes() == PAYLOAD
 
 
+@requires_managed_host
 def test_reject_entrypoint_not_attested_by_its_wheel(tmp_path):
     path = bundle(tmp_path, entry="reviewed_package", distribution="other_project", corrupt_record=True)
     row = catalogue(path, digest(path))[NAME]

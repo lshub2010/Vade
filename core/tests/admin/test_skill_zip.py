@@ -327,7 +327,8 @@ def test_raw_protocol_caps_and_recheck_after_upload(ctx, tmp_path, monkeypatch):
 
 def test_json_paths_unchanged_and_schema_declares_zip(ctx, tmp_path, monkeypatch):
     app = _app(ctx, tmp_path)
-    schema = yaml.safe_load((Path(__file__).resolve().parents[3] / "schema/admin-api.yaml").read_text())
+    schema_path = Path(__file__).resolve().parents[3] / "schema/admin-api.yaml"
+    schema = yaml.safe_load(schema_path.read_text(encoding="utf-8"))
     media = schema["paths"][PREVIEW]["post"]["requestBody"]["content"]
     assert media["application/json"]["schema"]["properties"]["source"]["enum"] == ["upload", "url"]
     assert media["application/zip"]["schema"]["maxLength"] == 1 << 20
@@ -364,7 +365,7 @@ def test_both_receipts_lost_remains_quarantined_after_core_restart(ctx, tmp_path
             directory = tmp_path / "skills" / "pending" / local_zip.NAMESPACE / "kb-guide"
             for sidecar in (local_zip.STAMP, local_zip.REVIEW_ID):
                 (directory / sidecar).rename(tmp_path / sidecar)
-            assert (directory / "SKILL.md").read_text() == BODY
+            assert (directory / "SKILL.md").read_text(encoding="utf-8") == BODY
             assert not (tmp_path / "skills/pending/kb-guide").exists()
         # Recreate both the loader's pending index and the API's review cache.
         restarted = _app(ctx, tmp_path)

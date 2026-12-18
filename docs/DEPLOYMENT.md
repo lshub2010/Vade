@@ -219,7 +219,7 @@ api_key_env = "VADE_LLM_API_KEY"             # an env var NAME, never the key it
 | `tls.cert` / `tls.key` | unset | restart | PEM paths. Both or neither; both must exist or startup fails |
 | `tls.spki_pin` | unset | restart | accepted by the schema, **not consumed** by this build |
 | `tls.san` | `[]` | restart | accepted, **not consumed** (no certificate is generated — §6.4) |
-| `server.ui_origins` | `[]` | restart | exact CORS allowlist for `/ui/session` and `DELETE`; `*` is refused at load |
+| `server.ui_origins` | `[]` | restart | exact origin list for UI session CORS and browser blob requests; unlisted blob `Origin` gets 403; `*` is refused at load |
 | `server.listen_hosts` | `["127.0.0.1","localhost"]` | restart | only used to validate `ui_origins` hosts; an origin whose host is absent aborts startup |
 | `audit.retention_days` | `30` | restart | day tables older than this are dropped; `< 1` is refused |
 | `audit.path` | `data/audit.sqlite3` | restart | the literal default means “use `<data_dir>/audit/audit.db`” |
@@ -562,8 +562,13 @@ Request a new code if one was consumed or expired. Avoid repeated guesses.
   switch servers based on external Intent extras.
 - **Web:** serve the separate Web build, `/ui/*` and `/ws` on one trusted origin
   (scheme, host and port), preserving Host, Origin and WebSocket upgrades.
-  An additional `ui_origins` entry alone is insufficient. The admin SPA is not
-  the Web client.
+  Pairing can succeed with `server.ui_origins = []`, but a browser upload with
+  an unlisted `Origin` gets 403 `ORIGIN_MISMATCH`, even behind the same proxy.
+  To enable attachments, set `server.ui_origins` to the exact trusted HTTPS
+  origin (e.g. `["https://vade.example.com:9443"]`; omit the default port 443,
+  paths and trailing slash). Include its hostname (`vade.example.com`, no port)
+  in `server.listen_hosts` and restart Core. This does not replace same-origin
+  routing or configure the separate admin UI.
 
 Pre-authorized devices, module identities and admin binding use separate
 credentials. See [pairing](PAIRING.md).

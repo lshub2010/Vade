@@ -1533,6 +1533,20 @@
         "body_max": 0
       }
     ],
+    "browser_owner_read": {
+      "method": "POST",
+      "path": "/ui/blob/read",
+      "capability": "owner-post-v1",
+      "capability_header": "X-Vade-Blob-Read",
+      "capability_probe": "OPTIONS /ui/blob/read: same-origin HTTPS allowlisted Origin; no marker means unsupported",
+      "body_max": 512,
+      "body_fields": ["file_id", "variant"],
+      "variants": ["stored", "thumbnail"],
+      "auth": "live data-plane cookie and session-bound double-submit CSRF, allowlisted HTTPS Origin and Sec-Fetch-Site: same-origin; no Authorization header",
+      "isolation": "exact browser-session device owner before any blob disclosure, independent of attach.read_scope; no original image recovery",
+      "native_token_alias": false,
+      "status": "additive local proposal; not a C-05 method or release claim"
+    },
     "x-vade": {
       "appends": "RFC-0004",
       "fr_exception": "FR-8.2 (AMEND-22 R1) 的唯一例外"

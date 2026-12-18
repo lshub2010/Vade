@@ -1,0 +1,239 @@
+"""Real TLS data-plane smoke; optional cloud Chromium checks actual Fetch headers."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import threading
+import time
+
+import httpx
+import pytest
+
+from vade.blob.http import BlobApp
+from vade.blob.service import BlobService
+from vade.blob.settings import AttachSettings
+from vade.identity.pairing import PairingStore, Purpose
+from vade.identity.tls import ensure_certificates
+from vade.transport.server import CoreApp
+
+
+@pytest.fixture
+def origin_fixture(tmp_path):
+    import uvicorn
+
+    pairing = PairingStore(tmp_path / "codes.db")
+    service = BlobService(tmp_path / "data", AttachSettings(part_size=1024))
+    cert, key = ensure_certificates(None, None, tmp_path)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        base = f"https://127.0.0.1:{port}"
+        mount = BlobApp(service, origins=(base,))
+        core = CoreApp(config={"server.ui_origins": [base]}, pairing=pairing, blob=mount)
+        observed = []
+
+        async def app(scope, receive, send):
+            if scope.get("path") == "/_owned-browser-contract-test":
+                await send({"type": "http.response.start", "status": 200,
+                            "headers": [(b"content-type", b"text/html")]})
+                await send({"type": "http.response.body", "body": b"<!doctype html><title>Local test</title>"})
+                return
+            if scope.get("path") == "/ui/blob/read":
+                hdr = dict(scope["headers"])
+                observed.append((scope["method"], hdr.get(b"origin"), hdr.get(b"sec-fetch-site")))
+            await core(scope, receive, send)
+
+        server = uvicorn.Server(uvicorn.Config(
+            app, ssl_certfile=cert, ssl_keyfile=key, lifespan="off", log_level="error",
+            access_log=False, proxy_headers=False,
+        ))
+        thread = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started:
+                assert thread.is_alive() and time.monotonic() < deadline, "TLS fixture failed to start"
+                time.sleep(0.025)
+            yield base, cert, pairing, core, observed
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            assert not thread.is_alive(), "TLS fixture did not stop"
+            service.close()
+            pairing.close()
+
+
+def _login(client, base, pairing):
+    reply = client.post("/ui/session", headers={"origin":base}, json={"pair_code":pairing.create(Purpose.BROWSER)})
+    assert reply.status_code == 200
+    return {"origin":base, "sec-fetch-site":"same-origin", "x-vade-csrf":client.cookies["__Host-ac_csrf"]}
+
+
+def _upload(client, h):
+    content = b"loopback synthetic attachment\n"
+    digest = hashlib.sha256(content).hexdigest()
+    begun = client.post("/ui/blob", headers=h, json={"kind":"file", "mime":"text/plain",
+                        "name":"local.txt", "sha256":digest, "size":len(content)})
+    assert begun.status_code == 201
+    route = "/ui/blob/upload/" + begun.json()["upload_id"]
+    p = client.put(route+"?offset=0", headers={**h, "content-type":"application/octet-stream"}, content=content)
+    assert p.status_code == 200
+    c = client.post(route+"/complete", headers=h, json={"sha256":digest, "size":len(content)})
+    assert c.status_code == 201
+    return c.json()["file_id"], content
+
+
+def test_real_https_owner_revocation_expiry_and_fresh_login(origin_fixture):
+    base, cert, pairing, core, _ = origin_fixture
+    ctx = ssl.create_default_context(cafile=cert)
+    with httpx.Client(base_url=base, verify=ctx, trust_env=False) as owner, \
+         httpx.Client(base_url=base, verify=ctx, trust_env=False) as other:
+        h = _login(owner, base, pairing)
+        other_h = _login(other, base, pairing)
+        file_id, content = _upload(owner, h)
+        body = {"file_id":file_id, "variant":"stored"}
+        good = owner.post("/ui/blob/read", headers=h, json=body)
+        assert good.status_code == 200 and good.content == content
+        assert other.post("/ui/blob/read", headers=other_h, json=body).status_code == 404
+        stale_cookie = owner.cookies["__Host-ac_ui"]
+        old_csrf = h["x-vade-csrf"]
+        assert owner.delete("/ui/session", headers=h).status_code == 204
+        old_headers = {**h, "cookie": f"__Host-ac_ui={stale_cookie}; __Host-ac_csrf={old_csrf}"}
+        assert owner.post("/ui/blob/read", headers=old_headers, json=body).status_code == 401
+        fresh = _login(owner, base, pairing)
+        assert owner.post("/ui/blob/read", headers=fresh, json=body).status_code == 404
+        new_id, _ = _upload(owner, fresh)
+        assert owner.post("/ui/blob/read", headers=fresh, json={"file_id":new_id, "variant":"stored"}).status_code == 200
+        core._sessions[owner.cookies["__Host-ac_ui"]]["created_at"] = 0
+        assert owner.post("/ui/blob/read", headers=fresh, json={"file_id":new_id, "variant":"stored"}).status_code == 401
+
+
+_SCRIPT = r"""
+async (first, second) => {
+  const base = location.origin;
+  const test = (x, name) => { if (!x) throw new Error(name); };
+  const opt = (more = {}) => ({mode:'same-origin', credentials:'same-origin',
+                              referrerPolicy:'strict-origin', ...more});
+  const csrf = () => document.cookie.split('; ').find(x => x.startsWith('__Host-ac_csrf='))?.split('=')[1];
+  const json = (method, body, check = true) => opt({
+    method, headers: {'content-type':'application/json', ...(check ? {'x-vade-csrf':csrf()} : {})},
+    body: JSON.stringify(body)
+  });
+  const reply = await fetch('/ui/blob/read', opt({method:'OPTIONS', credentials:'omit'}));
+  test(reply.status === 204 && reply.headers.get('x-vade-blob-read') === 'owner-post-v1', 'discovery');
+  const login = async (code) => test((await fetch('/ui/session', json('POST',{pair_code:code},false))).ok && !!csrf(), 'login');
+  await login(first);
+  const tiny = new TextEncoder().encode('real browser local attachment\n');
+  const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256',tiny))]
+    .map(x=>x.toString(16).padStart(2,'0')).join('');
+  const begin = await fetch('/ui/blob',json('POST',{kind:'file',mime:'text/plain',name:'local.txt',sha256:sha,size:tiny.length}));
+  test(begin.status === 201,'upload begin');
+  const url='/ui/blob/upload/'+(await begin.json()).upload_id;
+  const part = await fetch(url+'?offset=0',opt({method:'PUT',headers:{'Content-Type':'application/octet-stream','x-vade-csrf':csrf()},body:tiny}));
+  test(part.status===200,'upload part');
+  const done = await fetch(url+'/complete',json('POST',{sha256:sha,size:tiny.length}));
+  test(done.status===201,'upload complete');
+  const request={file_id:(await done.json()).file_id,variant:'stored'};
+  const result=await fetch('/ui/blob/read',json('POST',request));
+  test(result.status===200 && result.headers.get('x-vade-blob-read')==='owner-post-v1' &&
+    result.headers.get('x-vade-file-id')===request.file_id && result.headers.get('etag')===('"sha256:'+sha+'"') &&
+    result.headers.get('content-type')==='application/octet-stream' &&
+    result.headers.get('cache-control')==='private, no-store' &&
+    (await result.text())==='real browser local attachment\n','owner read');
+  test((await fetch('/ui/blob/read',json('POST',request,false))).status===403,'missing csrf');
+  const logout=await fetch('/ui/session',opt({method:'DELETE',headers:{'x-vade-csrf':csrf()}}));
+  test(logout.status===204 && !csrf(),'logout');
+  test((await fetch('/ui/blob/read',json('POST',request,false))).status===401,'no cookie after logout');
+  await login(second);
+  test((await fetch('/ui/blob/read',json('POST',request))).status===404,'other owner');
+  return true;
+}
+"""
+
+
+@pytest.mark.skipif(not os.environ.get("VADE_TEST_CHROMIUM"), reason="no approved cloud Chromium binary")
+def test_real_chromium_origin_fetch_site_and_owner_cookie(origin_fixture, tmp_path):
+    from websockets.sync.client import connect
+
+    base, cert, pairing, _, seen = origin_fixture
+    # Isolated test NSS profile; no system trust change or certificate bypass.
+    home = tmp_path / "chrome-home"
+    nss = home / ".pki/nssdb"
+    nss.mkdir(parents=True)
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"))
+    db = "sql:" + str(nss)
+    for args in (["-N", "--empty-password", "-d", db],
+                 ["-A", "-d", db, "-n", "owned loopback fixture", "-t", "C,,", "-i", cert]):
+        subprocess.run(["certutil", *args], env=env, check=True, stdout=subprocess.DEVNULL, timeout=10)
+    # CDP listens only on loopback in the isolated cloud test process. Chromium
+    # executes the native Fetch API and sandbox stays enabled.
+    profile = home / "profile"
+    proc = subprocess.Popen(
+        [str(Path(os.environ["VADE_TEST_CHROMIUM"]).resolve(strict=True)),
+         "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+         f"--user-data-dir={profile}", "--disable-background-networking", "--no-first-run",
+         "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+         "about:blank"],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        marker = profile / "DevToolsActivePort"
+        deadline = time.monotonic() + 18
+        while not marker.is_file():
+            assert proc.poll() is None and time.monotonic() < deadline, "sandbox Chromium did not start"
+            time.sleep(0.05)
+        port = int(marker.read_text().splitlines()[0])
+        with httpx.Client(trust_env=False,timeout=4) as cli:
+            target = next(x for x in cli.get(f"http://127.0.0.1:{port}/json/list").json() if x["type"] == "page")
+        with connect(target["webSocketDebuggerUrl"], proxy=None, open_timeout=5, max_size=65536) as cdp:
+            message_id = 0
+
+            def command(method, params=None):
+                nonlocal message_id
+                message_id += 1
+                cdp.send(json.dumps({"id":message_id, "method":method, "params":params or {}}))
+                while True:
+                    msg = json.loads(cdp.recv(timeout=28))
+                    if msg.get("id") == message_id:
+                        assert "result" in msg, "local browser command failed"
+                        return msg["result"]
+
+            url = base + "/_owned-browser-contract-test"
+            result = command("Page.navigate", {"url":url})
+            assert "errorText" not in result, "local HTTPS test navigation failed"
+            deadline = time.monotonic() + 10
+            while True:
+                value = command("Runtime.evaluate", {"expression":"location.href","returnByValue":True})
+                if value.get("result",{}).get("value") == url:
+                    break
+                assert time.monotonic() < deadline, "HTTPS test page did not settle"
+                time.sleep(0.1)
+            first, second = pairing.create(Purpose.BROWSER), pairing.create(Purpose.BROWSER)
+            checks = command("Runtime.evaluate", {
+                "expression":f"({_SCRIPT})({json.dumps(first)},{json.dumps(second)})",
+                "returnByValue":True, "awaitPromise":True,
+            })
+            if "exceptionDetails" in checks:
+                # The only surfaced diagnostics are known labels, never the
+                # expression, browser cookies or test pairing codes.
+                desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
+                phases = ("discovery", "login", "upload begin", "upload part", "upload complete",
+                          "owner read", "missing csrf", "logout", "no cookie after logout", "other owner")
+                phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
+                pytest.fail(f"browser owner-read check failed at {phase}")
+            assert checks["result"]["value"] is True
+        assert ("OPTIONS", base.encode(), b"same-origin") in seen
+        assert sum(m == "POST" and o == base.encode() and f == b"same-origin" for m,o,f in seen) == 4
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=8)

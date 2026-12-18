@@ -809,14 +809,7 @@ class BlobService:
         blob = self.store.get_blob(require_file_id(file_id))
         if blob is None:
             raise VadeError("NOT_FOUND", "file not found", data={"field": "file_id"})
-        if blob.state == "missing":
-            # 410, not 404: the row exists and the bytes are gone. The UI must
-            # be able to tell this apart from "not yours".
-            raise VadeError("NOT_FOUND", "file contents are no longer available", data={"field": "file_id", "gone": True})
-        if blob.scan == "infected":
-            raise VadeError("NOT_FOUND", "file was removed by the scanner", data={"field": "file_id"})
-        if not blob.pinned and blob.expires_at is not None and blob.expires_at <= self.now():
-            raise VadeError("NOT_FOUND", "file expired", data={"field": "file_id"})
+        self._require_available(blob)
         # RFC-0016 §11.1 Q7 (拍板 2026-11-15): a device bearer may only read
         # blobs its own device uploaded. Deliberately INDEPENDENT of
         # `read_scope`: `read_scope="device"` is the operator switch
@@ -828,7 +821,7 @@ class BlobService:
         # own token; if the product wants cross-device visibility, the correct
         # fix is session-scoped authorization (a separate change), never a
         # quiet widening here. Cookie principals keep the read_scope semantics
-        # (they are how history images render in the browser today).
+        # on this legacy route; browser_owner_stat is separately owner-only.
         # Fail-closed: the comparison below denies unless both sides agree.
         if getattr(principal, "kind", None) == "device" or self.settings.read_scope == "device":
             if blob.device_id != principal.device_id:
@@ -838,6 +831,32 @@ class BlobService:
                     data={"field": "file_id"},
                 )
         return blob
+
+    def browser_owner_stat(self, principal: Any, file_id: str) -> BlobRecord:
+        """Check the object owner before returning or classifying any record."""
+        from .ids import require_file_id
+
+        if getattr(principal, "kind", None) != "cookie":
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        blob = self.store.get_blob(require_file_id(file_id))
+        if blob is None or blob.device_id != principal.device_id:
+            # The new HTTP route deliberately does not reveal existence of
+            # anyone else's blob, regardless of attach.read_scope.
+            raise VadeError("NOT_FOUND", "file not found", data={"field": "file_id"})
+        self._require_available(blob)
+        if blob.state != "ok" or blob.scan != "clean":
+            # Only available stored bytes that passed the existing scan policy.
+            raise VadeError("NOT_FOUND", "file not available", data={"field": "file_id"})
+        return blob
+
+    def _require_available(self, blob: BlobRecord) -> None:
+        if blob.state == "missing":
+            # 410, not 404: the row exists and the bytes are gone.
+            raise VadeError("NOT_FOUND", "file contents are no longer available", data={"field": "file_id", "gone": True})
+        if blob.scan == "infected":
+            raise VadeError("NOT_FOUND", "file was removed by the scanner", data={"field": "file_id"})
+        if not blob.pinned and blob.expires_at is not None and blob.expires_at <= self.now():
+            raise VadeError("NOT_FOUND", "file expired", data={"field": "file_id"})
 
     def metadata(self, blob: BlobRecord) -> dict[str, Any]:
         return {

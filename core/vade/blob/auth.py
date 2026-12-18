@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, MutableMapping
@@ -38,6 +39,8 @@ __all__ = [
 UI_COOKIE = "__Host-ac_ui"
 CSRF_COOKIE = "__Host-ac_csrf"
 CSRF_HEADER = "x-vade-csrf"
+# Browser session owner IDs are created exclusively by POST /ui/session.
+_BROWSER_OWNER_RE = re.compile(r"ui-[0-9a-f]{16}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +159,27 @@ class Authenticator:
         return token, session
 
     # ------------------------------------------------------------------ public
+    def authenticate_browser_owner_read(self, headers: Mapping[str, str]) -> Principal:
+        """Accept only the live browser cookie, never a native/admin bearer."""
+        if "authorization" in headers:
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        raw_cookie = headers.get("cookie", "")
+        if not raw_cookie.isascii() or not headers.get(CSRF_HEADER, "").isascii():
+            raise VadeError("ORIGIN_MISMATCH", "invalid browser credential headers")
+        # Refuse ambiguous identity or CSRF cookies rather than choosing one.
+        cookie_names = [part.strip().partition("=")[0] for part in raw_cookie.split(";")]
+        if any(cookie_names.count(name) > 1 for name in (UI_COOKIE, CSRF_COOKIE)):
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        if not self.has_cookie(headers):
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        if not headers.get("origin", "").startswith("https://"):
+            raise VadeError("ORIGIN_MISMATCH", "browser attachment read requires HTTPS origin")
+        _token, session = self._cookie_gates(headers)
+        owner = session.get("device_id")
+        if not isinstance(owner, str) or _BROWSER_OWNER_RE.fullmatch(owner) is None:
+            raise VadeError("AUTH_FAILED", "authentication failed")
+        return Principal(device_id=owner, kind="cookie", read_only=bool(session.get("read_only")))
+
     def authenticate(self, headers: Mapping[str, str]) -> Principal:
         bearer = _bearer(headers)
         if bearer is not None:

@@ -12,7 +12,7 @@ There is no original-image recovery.
 2. POST /ui/blob/read is a read. Same-origin browser GET/HEAD need not
    send Origin, so this route deliberately uses POST with the existing
    cookie gates unchanged. Send JSON with exactly file_id and variant
-   (stored or thumbnail), at most 512 bytes. No query string, range,
+   (stored or thumbnail), at most 512 bytes within five seconds. No query string, range,
    encodings, conditional headers, or Authorization. A live data-plane
    cookie, bound double-submit CSRF, exact allowlisted HTTPS Origin, and
    Sec-Fetch-Site: same-origin are all required. The credential is checked
@@ -23,8 +23,9 @@ There is no original-image recovery.
    unknown IDs return the same 404 regardless of attach.read_scope. A fresh
    pairing has a new owner and cannot inherit old owner bytes. Explicit
    read-only sessions can read their own retained, clean blobs; uploads
-   and other writes remain gated. The existing derived thumbnail cache
-   is best-effort, not a mutation of the stored attachment bytes.
+   and other writes remain gated. The store is private to Core. The read route
+   checks the retained file before opening a thumbnail and, on a cache miss,
+   derives in memory without writing a cache file or changing blob state.
 4. A 200 returns X-Vade-Blob-Read, X-Vade-File-Id, X-Vade-Blob-Variant,
    Content-Length, an attachment filename, and an ETag keyed to stored
    SHA ("sha256:<sha>" or "sha256:<sha>-thumb"). Thumbnail is the existing

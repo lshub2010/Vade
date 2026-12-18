@@ -28,16 +28,21 @@ Errors always carry `data.field` so the UI can point at the offending control
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
 import stat
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any, Awaitable, BinaryIO, Callable, Mapping, Sequence
 from urllib.parse import parse_qs, quote
 
 from ..errors import VadeError, http_status
 from .auth import Authenticator
-from .ids import require_file_id, sanitize_name
+from .ids import blob_path, require_file_id, sanitize_name
 from .service import BlobService
+from .thumb import derive_thumb
 from .validate import IMAGE_MIMES
 
 __all__ = [
@@ -51,6 +56,7 @@ _STREAM = 256 * 1024
 BROWSER_OWNER_READ_PATH = "/ui/blob/read"
 BROWSER_OWNER_READ_VERSION = "owner-post-v1"
 BROWSER_OWNER_READ_BODY_MAX = 512
+_BROWSER_OWNER_BODY_SECONDS = 5.0
 _BROWSER_OWNER_READ_HEADER = "X-Vade-Blob-Read"
 _BROWSER_OWNER_SINGLE_HEADERS = {
     "authorization", "content-type", "origin", "sec-fetch-site", "x-vade-csrf",
@@ -315,6 +321,62 @@ class BlobApp:
             raise VadeError("NOT_FOUND", "file not found", data={"field": "file_id"}) from None
         return file_id, variant
 
+    @staticmethod
+    def _browser_missing() -> VadeError:
+        return VadeError("NOT_FOUND", "file contents are no longer available",
+                         data={"field": "file_id", "gone": True})
+
+    @staticmethod
+    def _browser_open(path: Path, *, optional: bool = False) -> BinaryIO | None:
+        try:
+            # O_NOFOLLOW pins a regular file on supported Core hosts; the
+            # symlink check is also useful on the limited dev-test hosts.
+            if path.is_symlink():
+                raise BlobApp._browser_missing()
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:
+            if optional:
+                return None
+            raise BlobApp._browser_missing() from None
+        except OSError:
+            raise BlobApp._browser_missing() from None
+        return os.fdopen(fd, "rb")
+
+    @staticmethod
+    def _browser_size(handle: BinaryIO, limit: int, *, expected: int | None = None) -> int:
+        info = os.fstat(handle.fileno())
+        length = info.st_size
+        if not stat.S_ISREG(info.st_mode) or length <= 0 or (expected is not None and length != expected):
+            raise BlobApp._browser_missing()
+        if length > limit:
+            raise VadeError("PAYLOAD_TOO_LARGE", "retained attachment exceeds the read limit",
+                            data={"field": "file_id", "limit": limit})
+        return length
+
+    @staticmethod
+    async def _browser_owner_body(receive: Receive) -> bytes:
+        async def read() -> bytes:
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message.get("type") != "http.request":
+                    raise VadeError("INVALID_ARGUMENT", "request body is incomplete", data={"field": "body"})
+                chunk = message.get("body") or b""
+                if len(body) + len(chunk) > BROWSER_OWNER_READ_BODY_MAX:
+                    raise VadeError(
+                        "PAYLOAD_TOO_LARGE", "request body exceeds the limit for this endpoint",
+                        data={"field": "body", "limit": BROWSER_OWNER_READ_BODY_MAX},
+                    )
+                body.extend(chunk)
+                if not message.get("more_body", False):
+                    return bytes(body)
+
+        try:
+            return await asyncio.wait_for(read(), timeout=_BROWSER_OWNER_BODY_SECONDS)
+        except TimeoutError:
+            raise VadeError("INVALID_ARGUMENT", "request body did not arrive in time", data={"field": "body"}) from None
+
     async def _browser_owner_read(self, scope, headers, cors, receive, send) -> None:
         # Authenticate promptly, then check again after the only await before
         # authorization: a cookie revoked during body receipt cannot read.
@@ -328,7 +390,7 @@ class BlobApp:
                 "INVALID_ARGUMENT", "queries, ranges, conditional reads and content encodings are unsupported",
                 data={"field": "request"},
             )
-        body = await self._read_body(receive, BROWSER_OWNER_READ_BODY_MAX, require_complete=True)
+        body = await self._browser_owner_body(receive)
         file_id, variant = self._browser_read_payload(body)
         if self._auth.authenticate_browser_owner_read(headers) != principal:
             raise VadeError("AUTH_FAILED", "authentication failed")
@@ -339,37 +401,37 @@ class BlobApp:
             raise VadeError("NOT_FOUND", "file not available", data={"field": "file_id"})
         if variant == "thumbnail" and blob.kind != "image":
             raise VadeError("UNSUPPORTED", "only images have a thumbnail variant", data={"field": "v"})
-        path, content_type = self.service.content_path(blob, "thumb" if variant == "thumbnail" else None)
-        if blob.kind == "file" and blob.mime not in IMAGE_MIMES:
-            content_type = "application/octet-stream"
-        if variant == "thumbnail":
-            name = "thumbnail.webp"
-        else:
-            name = blob.name
-        size_limit = self.settings.max_bytes
+        # Both filenames are derived from the validated stored digest, in
+        # the configured private blob store. Do not call legacy content_path:
+        # it can generate a cache file or mark a record missing before open.
+        source = blob_path(self.service.root, blob.sha256)
+        limit = self.settings.max_bytes
         if blob.mime in IMAGE_MIMES:
-            size_limit = min(size_limit, self.settings.image_max_bytes)
-        try:
-            # Fetch only from the authoritative content-addressed path. Do
-            # not follow a final symlink or block on a substituted FIFO.
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-        except OSError:
-            raise VadeError("NOT_FOUND", "file contents are no longer available",
-                            data={"field": "file_id", "gone": True}) from None
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            length = info.st_size
-            if not stat.S_ISREG(info.st_mode) or length <= 0 or (
-                variant == "stored" and length != blob.size
-            ):
-                raise VadeError("NOT_FOUND", "file contents are no longer available",
-                                data={"field": "file_id", "gone": True})
-            if length > size_limit:
-                raise VadeError(
-                    "PAYLOAD_TOO_LARGE", "retained attachment exceeds the read limit",
-                    data={"field": "file_id", "limit": size_limit},
-                )
+            limit = min(limit, self.settings.image_max_bytes)
+        with ExitStack() as stack:
+            retained = self._browser_open(source)
+            assert retained is not None  # required open
+            handle = stack.enter_context(retained)
+            length = self._browser_size(handle, limit, expected=blob.size)
+            content_type = blob.mime if blob.mime in IMAGE_MIMES else "application/octet-stream"
+            name = blob.name
+            if variant == "thumbnail":
+                cache = source.with_name(source.name + ".thumb")
+                stored_thumb = self._browser_open(cache, optional=True)
+                if stored_thumb is not None:
+                    handle = stack.enter_context(stored_thumb)
+                    length = self._browser_size(handle, limit)
+                else:
+                    # Derive from the already opened and bounded retained
+                    # file. This read route never writes a new cache file.
+                    data = derive_thumb(handle, self.settings.thumb_px)
+                    if not data or len(data) > limit:
+                        raise VadeError("PAYLOAD_TOO_LARGE", "thumbnail exceeds the read limit",
+                                        data={"field": "file_id", "limit": limit})
+                    handle = stack.enter_context(io.BytesIO(data))
+                    length = len(data)
+                content_type = "image/webp"
+                name = "thumbnail.webp"
             tag = "-thumb" if variant == "thumbnail" else ""
             response_headers = {
                 **(cors or {}),
@@ -526,14 +588,12 @@ class BlobApp:
         return payload
 
     @staticmethod
-    async def _read_body(receive: Receive, limit: int, *, require_complete: bool = False) -> bytes:
+    async def _read_body(receive: Receive, limit: int) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
             message = await receive()
             if message.get("type") != "http.request":
-                if require_complete:
-                    raise VadeError("INVALID_ARGUMENT", "request body is incomplete", data={"field": "body"})
                 break
             chunk = message.get("body") or b""
             total += len(chunk)

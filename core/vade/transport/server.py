@@ -609,6 +609,14 @@ class CoreApp:
     async def _http(self, scope: Mapping[str, Any], receive: Callable[[], Awaitable[dict[str, Any]]], send: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
         path = str(scope.get("path", "/"))
         method = str(scope.get("method", "GET")).upper()
+        if path == "/ui/blob/read" and method in {"POST", "OPTIONS"}:
+            # This route validates credential octets in the blob app. Do not
+            # pre-decode them with the legacy generic UTF-8 header map.
+            if self._blob is None:
+                await self._json(send, 404, {"code": "NOT_FOUND", "message": "not found"})
+            else:
+                await self._blob(scope, receive, send)
+            return
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
 
         if path == "/healthz":

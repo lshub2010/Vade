@@ -10,7 +10,7 @@ import pytest
 
 from vade.blob.auth import CSRF_HEADER
 from vade.blob.http import BROWSER_OWNER_READ_BODY_MAX, BROWSER_OWNER_READ_PATH as PATH
-from vade.blob.ids import new_blob_id, thumb_path
+from vade.blob.ids import blob_path, new_blob_id, thumb_path
 
 from .conftest import CSRF_VALUE, ORIGIN, cookie_headers
 from .images import png, webp_lossless
@@ -111,7 +111,7 @@ def test_default_legacy_scope_unchanged_and_new_owner_check_independent(env, mon
     assert env.client.head("/ui/blob/" + fid, headers=h).header("x-vade-file-id") == fid
     def never_called(*args, **kwargs):
         raise AssertionError("a foreign owner must be denied before any content lookup")
-    monkeypatch.setattr(env.service, "content_path", never_called)
+    monkeypatch.setattr(env.app, "_browser_open", never_called)
     unknown = read(env, new_blob_id(), headers=h)
     denied = read(env, fid, headers=h)
     assert unknown.status == denied.status == 404
@@ -218,3 +218,60 @@ def test_cookie_revoked_while_awaiting_body_cannot_read(env, monkeypatch):
                          "headers": [(k.encode(), v.encode()) for k, v in h.items()]}, receive, send))
     assert events[0]["status"] == 401
     assert json.loads(events[1]["body"])["code"] == "AUTH_FAILED"
+
+
+@pytest.mark.parametrize("receive_state", ["timeout", "disconnect"])
+def test_owner_body_incomplete_is_bounded_before_storage(env, monkeypatch, receive_state):
+    h = cookie_headers(env, token=TOKEN, device=OWNER)
+    events = []
+
+    async def receive():
+        if receive_state == "timeout":
+            await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event):
+        events.append(event)
+
+    def no_storage(*args, **kwargs):
+        raise AssertionError("incomplete body reached the attachment store")
+
+    monkeypatch.setattr("vade.blob.http._BROWSER_OWNER_BODY_SECONDS", 0.01)
+    monkeypatch.setattr(env.service, "browser_owner_stat", no_storage)
+    asyncio.run(env.app({"type": "http", "method": "POST", "path": PATH,
+                         "headers": [(k.encode(), v.encode()) for k, v in h.items()]}, receive, send))
+    assert events[0]["status"] == 400
+    assert json.loads(events[1]["body"])["code"] == "INVALID_ARGUMENT"
+
+
+def test_thumbnail_only_uses_open_retained_file_without_cache_writes(env, monkeypatch):
+    fid, data = upload(env, image=True)
+    digest = hashlib.sha256(data).hexdigest()
+    derivative = webp_lossless(width=4, height=4)
+
+    def fake_codec(handle, _px):
+        assert handle.read() == data
+        return derivative
+
+    monkeypatch.setattr("vade.blob.http.derive_thumb", fake_codec)
+    result = read(env, fid, variant="thumbnail")
+    assert result.status == 200 and result.body == derivative
+    assert not thumb_path(env.service.root, digest).exists()
+
+
+@pytest.mark.parametrize("target", ["retained", "cached"])
+def test_browser_read_refuses_redirected_local_store_leaf(env, monkeypatch, tmp_path, target):
+    fid, data = upload(env, image=True)
+    digest = hashlib.sha256(data).hexdigest()
+    path = blob_path(env.service.root, digest) if target == "retained" else thumb_path(env.service.root, digest)
+    outside = tmp_path / "synthetic-local-fixture"
+    outside.write_bytes(data)
+    path.unlink(missing_ok=True)
+    try:
+        path.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("test host cannot create symlinks")
+    def never_decode(*args):
+        raise AssertionError("untrusted local file must not reach the renderer")
+    monkeypatch.setattr("vade.blob.http.derive_thumb", never_decode)
+    assert read(env, fid, variant="thumbnail").status == 410

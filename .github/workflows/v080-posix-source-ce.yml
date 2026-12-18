@@ -1,0 +1,38 @@
+name: Disabled Vade ce0676 native-source verification draft
+on:
+  push:
+    branches: [validation/v080-posix-source-ce0676]
+    paths: [.github/workflows/v080-posix-source-ce.yml]
+permissions:
+  contents: read
+jobs:
+  native-source:
+    # Draft only. A separate reviewed activation is required. Do not remove false in this proposal.
+    if: >-
+      ${{ false && github.repository == 'lshub2010/Vade' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/validation/v080-posix-source-ce0676' &&
+      github.workflow_ref == 'lshub2010/Vade/.github/workflows/v080-posix-source-ce.yml@refs/heads/validation/v080-posix-source-ce0676' &&
+      github.event.created == true && github.event.forced == false && github.event.deleted == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.sha == github.event.after && github.run_attempt == 1 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ce0676fb2103a685df4e880e655e8f2d823cac17
+          path: subject
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Native exact-source strict runtime, trusted TLS and same-owner browser read
+        shell: bash
+        run: bash acceptance/v080-source/host.sh

@@ -18,6 +18,7 @@ on:
       # 不要收窄成 `v*`：那会连 `v1`、`vault` 这种 tag 一起触发。
       - "v*.*.*"
       - "v*.*.*-*"
+      - "!v0.8.0-beta"  # reviewed artifacts only; never use the legacy publisher
   workflow_dispatch:
     inputs:
       tag:
@@ -29,14 +30,50 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  # Actions folds case and replaces pending runs even when cancel-in-progress is
+  # false. Never queue a refused beta request in a legacy/promotion group.
+  group: >-
+    ${{ ((contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || (github.event_name == 'workflow_dispatch' && inputs.tag == ''))
+    && format('reserved-v080-legacy-core-{0}', github.run_id))
+    || format('release-{0}', github.event.release.tag_name || inputs.tag || github.ref_name) }}
   cancel-in-progress: false
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  legacy-target:
+    name: Check legacy release target
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Reject the reviewed beta before checkout, packaging or upload
+        shell: bash
+        env:
+          TARGET: ${{ inputs.tag || github.ref_name }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          IS_RESERVED: ${{ (contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) }}
+        run: |
+          set -euo pipefail
+          reserved=v0.8.0-beta
+          # Match the case-insensitive scheduler reservation. Fail closed if
+          # the scheduler classification is missing or disagrees with this gate.
+          if [[ "$IS_RESERVED" != false || "${TARGET,,}" == "$reserved" ||
+                "${TARGET,,}" == "refs/tags/$reserved" || "${GITHUB_REF,,}" == "refs/tags/$reserved" ]]; then
+            echo "::error::This beta is reserved for reviewed promotion; a legacy manual run needs a different tag."
+            exit 1
+          fi
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) [[ -n "$REQUESTED_TAG" && "$TARGET" == "$REQUESTED_TAG" ]] ;;
+            push) [[ "$GITHUB_REF" == "refs/tags/$TARGET" ]] ;;
+            *) exit 1 ;;
+          esac
+          [[ -n "$TARGET" && "$TARGET" != -* ]]
+          git check-ref-format "refs/tags/$TARGET"
+
   core:
+    needs: legacy-target
     name: core / linux-${{ matrix.arch }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -102,6 +139,7 @@ jobs:
   #   ERROR: Could not find a version that satisfies the requirement vade-sdk==0.1.*
   # 所以 sdk 必须排在 modules 之前，并随同一个 release 发出去。
   sdk:
+    needs: legacy-target
     name: sdk / wheel
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -251,6 +289,7 @@ jobs:
           if-no-files-found: error
 
   client:
+    needs: legacy-target
     name: client / release assets
     runs-on: ubuntu-latest
     timeout-minutes: 10

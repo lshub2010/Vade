@@ -19,7 +19,7 @@ PHASES = frozenset({
     'host-and-seal', 'build-contexts', 'runtime-inputs', 'local-daemon', 'pinned-base',
     'build-core', 'build-echo', 'private-network', 'named-volumes', 'module-enrollment',
     'core-enrollment', 'start-core', 'core-readiness', 'start-echo', 'approved-echo',
-    'retained-session', 'admin-drain-echo', 'wait-echo', 'admin-reenable-echo',
+    'retained-session', 'admin-drain-echo', 'wait-echo', 'live-ack-receipt', 'admin-reenable-echo',
     'stop-core', 'stopped-audit-and-state', 'retained-module-key',
     'replacement-ids', 'cleanup',
 })
@@ -28,7 +28,10 @@ PROBE_PHASES = frozenset({
     'core-identity', 'tls-readiness', 'native-handshake', 'native-attachment',
     'echo-registration', 'approval-request', 'approval-decision', 'echo-result',
     'admin-bootstrap','admin-auth','admin-preview','admin-fail-closed','admin-toggle',
-    'retained-message','stopped-state',
+    'retained-message','completed-turn-barrier','live-drain-receipt',
+    'stopped-private-copy-dir','stopped-copy-sessions','stopped-copy-blobs','stopped-copy-pairing','stopped-copy-audit',
+    'stopped-integrity-sessions','stopped-integrity-blobs','stopped-integrity-pairing','stopped-integrity-audit',
+    'stopped-turn','stopped-drain-receipt',
 })
 current = 'host-and-seal'
 generation = ''
@@ -164,7 +167,7 @@ def run():
         cert=b/'ca.crt';cert.write_text(ca);cert.chmod(0o444)
         mopt=[*vmod,'--mount',f'type=bind,src={cert},dst=/ca.crt,readonly','--env','CORE_TLS_CA_FILE=/ca.crt','--env','CORE_PUBLIC_KEY='+noise,'--env','CORE_TLS_FINGERPRINT='+pin]
         ok()
-        sid=None; ids=[]
+        previous=None; acks=[]; ids=[]
         for cycle in (1,2):
             generation=f'gen{cycle} '
             # Real default ENTRYPOINTs; no host-published ports, no admin port exposed.
@@ -185,11 +188,12 @@ def run():
             containers.append(mn)
             ok()
             begin('approved-echo')
-            result=json.loads(docker('exec','-i',cn,cp,'/probe/oci_probe.py','call',data=json.dumps(sid).encode(),probe=True))
+            result=json.loads(docker('exec','-i',cn,cp,'/probe/oci_probe.py','call',data=json.dumps(previous).encode(),probe=True))
             ok()
             begin('retained-session')
-            verify(result[1]==noise and (sid is None or sid==result[0]),'identity or session changed')
-            sid=result[0];ids.append((first,second))
+            sid,pub_key,tid=result
+            verify(pub_key==noise and (previous is None or previous==[sid,tid]),'identity or session changed')
+            previous=[sid,tid];ids.append((first,second))
             ok()
             begin('admin-drain-echo')
             def toggle(op):
@@ -206,6 +210,12 @@ def run():
             if waited!=code:raise StopFailure('status-invalid')
             docker('rm',mn);containers.remove(mn)
             ok()
+            begin('live-ack-receipt')
+            live=json.loads(docker('exec','-i',cn,cp,'/probe/oci_probe.py','drain-receipt',
+                                   data=json.dumps([admin_pass,cycle]).encode(),probe=True,t=25))
+            verify(len(live)==cycle and live[:-1]==acks,'previous Noise receipt changed')
+            acks=live
+            ok()
             begin('admin-reenable-echo')
             verify(toggle('enable-echo') is True,'restore original enabled state')
             ok()
@@ -216,7 +226,7 @@ def run():
             docker('rm',cn);containers.remove(cn)
             ok()
             begin('stopped-audit-and-state')
-            verify(oneshot(ci,vcore,'stopped-state',json.dumps(cycle).encode()) is True,'drain or state proof')
+            verify(oneshot(ci,vcore,'stopped-state',json.dumps({'session':sid,'turn':tid,'acks':acks}).encode()) is True,'drain or state proof')
             ok()
             begin('retained-module-key')
             verify(oneshot(mi,vmod,'old-module')==pub,'module key replaced')

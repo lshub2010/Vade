@@ -1,0 +1,14 @@
+# OCI-only stopped-state receipt validation
+
+The authenticated drain and both natural/normal exit-0 checks of the previous run passed. Its first stopped-state helper failed without a subphase: the result does **not** isolate a missing completed turn, unstable/absent SQLite input, or an audit-receipt discrepancy. No runtime defect is inferred. The previous helper could proceed when it had seen a user message but before the matching turn reached completed state, and could stop Core before observing its asynchronous RPC audit receipt. This proposal removes both test ordering gaps and separates every remaining gate.
+
+Use the same reviewed inputs and phase-restricted read-only workflow, only on the new single-use validation branch `validation/v080-oci-1051a907-04-receipt`. No permissions, artifacts, release code, deployed services, tags, other runner jobs or application flags are changed.
+
+Each genuine OCI replacement generation must now:
+
+1. Complete the original mock turn before proceeding, observing its exact terminal turn ID on the supported authoritative `ui/attach` snapshot. Reattach to the **same session and turn** and verify the exact original message, without re-submitting it. Preserve all real Echo tool, native one-time approval, TLS and identity checks.
+2. Observe the documented drain, await Echo self-exit 0 and confirm it was not OOM-killed. Poll only the authenticated TLS admin `GET /admin/api/audit` endpoint, within a fixed deadline, for one new scoped and successful outbound Noise `module/drain` RPC receipt. No test write, forced audit flush or fallback. Require the existing earlier receipts to match. Re-enable only the same fixture module and stop Core normally (zero exit, no OOM).
+3. Read the **stopped** Core volume as a source only. Make private bounded copies of four known SQLite files and any committed WAL alongside them. Let SQLite create/rebuild its own SHM only in the private temporary directory. Run real read-only SQLite integrity checks of the copies, verify the original session/turn/message and completion event, and require every observed live ACK to match the same stopped audit record. No database opens against the source and no copies of admin files, tokens, configuration, certificates or identity keys; the copied data is deleted after the check and never uploaded. Independently re-check the retained Echo identity as before.
+4. Any unequal, missing, corrupted, refused, timed-out, or unverified evidence is a failure. Public output has fixed subphase/status names only; no payload, row IDs, timestamps, credentials, exceptions, commands, filesystem paths or runtime logs. A source/runtime-fault conclusion still requires the specific new phase to reproduce.
+
+Local proof was run using the exact x64 server artifact and exact SDK/Echo wheels against two bare process generations. It does not establish actual Docker acceptance, default Compose application drain, or other modules' behavior.

@@ -1,14 +1,18 @@
 """Private helper run as service UID, never log stdin/stdout. One fixed benign echo only."""
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import shutil
+import sqlite3
+import tempfile
 import sys
 import time
 import hashlib
 import ssl
-from smoke import TEXT, verify, certs, config, ctx, inspect_state, health, req
+from smoke import TEXT, verify, certs, config, ctx, health, req
 BASE=Path('/var/lib/vade')
 # Private parent reads only these fixed labels on a nonzero exit, never traces.
 failure_phase='service-uid'
@@ -47,12 +51,12 @@ def init_core(root,pub,password):
     Whitelist(root/'data/identity/whitelist.json').add('com.example.echo','main',fp8_hex(key),public_key=key)
     cert=(root/'server.crt').read_text()
     return [identity.public_key.hex(),hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest(),(root/'ca.crt').read_text()]
-def set_echo_enabled(root,password,enable):
+@contextlib.contextmanager
+def admin_session(root,password):
     # Same-origin loopback CLI login is the public documented management path,
     # not a browser write, a guard bypass, or a direct whitelist mutation.
     step('admin-auth')
     origin='https://127.0.0.1:18444'
-    node='/admin/api/nodes/com.example.echo%23main'
     def exchange(method,path,body=None,headers=None,expected=200):
         st,_,raw=req(root,18444,method,path,headers={
             'Origin':origin,'Content-Type':'application/json',**(headers or {})},
@@ -65,6 +69,13 @@ def set_echo_enabled(root,password,enable):
     verify(tokens.get('mode')=='device','wrong admin session mode')
     auth={'Authorization':'Bearer '+tokens['access_token'],'X-CSRF-Token':tokens['csrf_token']}
     try:
+        yield exchange,auth
+    finally:
+        exchange('POST','/admin/api/logout',{},auth)
+
+def set_echo_enabled(root,password,enable):
+    node='/admin/api/nodes/com.example.echo%23main'
+    with admin_session(root,password) as (exchange,auth):
         step('admin-preview')
         def preview(enabled,connected):
             value=exchange('GET',node+'/governance',headers=auth)
@@ -88,25 +99,94 @@ def set_echo_enabled(root,password,enable):
                and isinstance(updated.get('audit_id'),str) and bool(updated['audit_id'])
                and not updated.get('audit_unavailable'),'unaudited module control')
         preview(enable,False)
-    finally:
-        exchange('POST','/admin/api/logout',{},auth)
     return True
 
-def stopped_state(root,expected_drains):
+def drain_receipts(rows,expected):
+    """Only identities of successful outbound Noise drain replies, never payloads."""
+    events=[r for r in rows['items'] if r['method']=='module/drain']
+    verify(not rows['next_cursor'] and len(events)<=expected,'unexpected drain rows')
+    verify(all(r['module_id']=='com.example.echo' and r['instance_id']=='main' and r['status']=='ok'
+               and r['extra'].get('direction')=='out' and r['extra'].get('e2e') is True
+               and type(r['id']) is int and type(r['ts']) in (int,float) for r in events),
+           'unsuccessful or invalid Noise drain receipt')
+    receipts=sorted([[r['ts'],r['id']] for r in events])
+    verify(len({tuple(r) for r in receipts})==len(receipts),'duplicate Noise drain receipt')
+    return receipts
+
+def wait_for_drain_receipt(root,password,expected):
+    verify(type(expected) is int and expected in (1,2),'bad generation')
+    with admin_session(root,password) as (exchange,auth):
+        step('live-drain-receipt')
+        # Read-only TLS admin API; never flush or write audit state for the test.
+        deadline=time.monotonic()+5
+        for _ in range(20):
+            page=exchange('GET','/admin/api/audit?kind=rpc&module_id=com.example.echo&limit=32',headers=auth)
+            receipts=drain_receipts(page,expected)
+            if len(receipts)==expected:return receipts
+            if time.monotonic()>=deadline:break
+            time.sleep(.2)
+        raise ValueError('live audit receipt deadline')
+
+FILES={
+    'sessions':'sessions.db','blobs':'blob.sqlite3','pairing':'pairing.sqlite3','audit':'audit/audit.db',
+}
+def snapshot_databases(root,out):
+    # Called only after the stopped containers have exited and been removed.
+    # Keep a committed WAL if present. SQLite can rebuild sidecar SHM in the
+    # disposable copy; never open the source volume with SQLite in this probe.
+    copies={}
+    remaining=16*1024**2
+    for label,relative in FILES.items():
+        step('stopped-copy-'+label)
+        source=root/'data'/relative
+        dest=out/relative;dest.parent.mkdir(parents=True,exist_ok=True)
+        for suffix in ('','-wal'):
+            src=source.with_name(source.name+suffix)
+            try: info=src.lstat()
+            except FileNotFoundError:
+                if suffix:continue
+                raise
+            verify(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid() and
+                   info.st_nlink==1 and 0<=info.st_size<=remaining,'unsuitable stopped DB input')
+            remaining-=info.st_size
+            shutil.copyfile(src,dest.with_name(dest.name+suffix))
+        copies[label]=dest
+    return copies
+
+def readonly_check(path,sql=None,args=()):
+    with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+        if sql is None:return db.execute('pragma quick_check').fetchall()
+        return db.execute(sql,args).fetchall()
+
+def stopped_state(root,expected):
     from vade.audit.reader import AuditReader
-    step('stopped-state')
-    inspect_state(root)
-    rows=AuditReader(root/'data/audit/audit.db').query(kind='rpc',module_id='com.example.echo',limit=100)
-    records=[r for r in rows['items'] if r['method']=='module/drain']
-    verify(len(records)==expected_drains and all(r['instance_id']=='main' and r['status']=='ok'
-           and r['extra'].get('direction')=='out' and r['extra'].get('e2e') is True for r in records),
-           'missing acknowledged Noise drain')
+    step('stopped-private-copy-dir')
+    with tempfile.TemporaryDirectory(prefix='vade-stopped-',dir='/tmp') as d:
+        copies=snapshot_databases(root,Path(d))
+        for label,path in copies.items():
+            step('stopped-integrity-'+label)
+            verify(readonly_check(path)==[('ok',)],'stopped DB integrity')
+        step('stopped-turn')
+        ids=(expected['session'],expected['turn'])
+        sessions=copies['sessions']
+        turns=readonly_check(sessions,'select id,state,user_text from turns where session_id=?',ids[:1])
+        verify(turns==[(ids[1],'completed',TEXT)],'same completed turn not retained')
+        messages=readonly_check(sessions,"select content from messages where session_id=? and turn_id=? and role='user'",ids)
+        verify(messages==[(TEXT,)],'same original user message not retained')
+        events=readonly_check(sessions,"select payload from events where session_id=? and type='turn.completed'",ids[:1])
+        verify(len(events)==1 and json.loads(events[0][0]).get('turn_id')==ids[1],
+               'same completed turn event not retained')
+        step('stopped-drain-receipt')
+        # Released AuditReader is read-only in behavior but opens a normal
+        # sqlite connection, so it MUST operate on the private copy only.
+        rows=AuditReader(copies['audit']).query(kind='rpc',module_id='com.example.echo',limit=32)
+        verify(drain_receipts(rows,len(expected['acks']))==expected['acks'],'live ACK did not survive stop')
     return True
 
-def call_echo(root,sid):
+def call_echo(root,previous):
     import asyncio
-    return asyncio.run(asyncio.wait_for(_call_echo(root,sid),45))
-async def _call_echo(root,sid):
+    return asyncio.run(asyncio.wait_for(_call_echo(root,previous),45))
+async def _call_echo(root,previous):
     import asyncio
     from vade.identity.store import load_or_create
     from vade.crypto_gateway.session import CryptoSession
@@ -135,21 +215,32 @@ async def _call_echo(root,sid):
                     return msg['result']
             raise ValueError('no RPC reply')
         step('native-attachment')
-        fresh=sid is None
-        if fresh:sid=(await rpc('ui/attach',session_id=None))['session_id']
+        fresh=previous is None
+        if fresh:
+            sid=(await rpc('ui/attach',session_id=None))['session_id']
+        else:
+            sid,tid=previous
         attached=await rpc('ui/attach',session_id=sid,native_approval_v1=True)
         verify(attached['session_id']==sid and attached['native_approval_v1'] is True,'retained session')
         step('retained-message')
         if fresh:
-            await rpc('ui/submit',session_id=sid,client_msg_id=secrets.token_hex(8),
-                      content=[{'type':'text','text':TEXT}])
-        for _ in range(40):
-            # This read and the later stopped-state DB check prove the original
-            # completed turn survived; the replacement does not submit again.
-            rows=(await rpc('ui/attach',session_id=sid))['snapshot']['messages']
-            if any(r.get('role')=='user' and TEXT in str(r.get('content','')) for r in rows):break
+            tid=(await rpc('ui/submit',session_id=sid,client_msg_id=secrets.token_hex(8),
+                           content=[{'type':'text','text':TEXT}]))['turn_id']
+        step('completed-turn-barrier')
+        deadline=time.monotonic()+8
+        for _ in range(32):
+            # Public read-only observation of the authoritative WSS snapshot.
+            snap=(await rpc('ui/attach',session_id=sid))['snapshot']
+            turns=[t for t in snap['turns'] if t['id']==tid]
+            verify(len(turns)<=1 and all(t['state'] not in {'failed','cancelled','interrupted'} for t in turns),
+                   'turn ended without success')
+            if turns and turns[0]['state']=='completed':
+                verify(sum(r.get('role')=='user' and r.get('content')==TEXT for r in snap['messages'])==1,
+                       'same original user message missing')
+                break
+            if time.monotonic()>=deadline:raise ValueError('turn completion deadline')
             await asyncio.sleep(.2)
-        else:raise ValueError('missing retained message')
+        else:raise ValueError('turn completion deadline')
         # Refresh the native approval lease after checking history.
         lease=(await rpc('ui/attach',session_id=sid,native_approval_v1=True))['approval_lease']
 
@@ -169,7 +260,7 @@ async def _call_echo(root,sid):
         step('echo-result')
         r=await rpc('ui/tool.call',**page,call_id=offer['call_id'],approval_id=p['request_id'])
         verify(r.get('status')=='ok' and r.get('result')=={'text':'vade-echo','len':9},'live echo reply')
-        return [sid,server.public_key.hex()]
+        return [sid,server.public_key.hex(),tid]
 def main():
     os.umask(0o077)
     verify(os.getuid()==os.geteuid()==10001,'wrong service uid')
@@ -177,6 +268,7 @@ def main():
     if op in ('new-module','old-module'):value=pub_module(op=='new-module')
     elif op=='init': value=init_core(BASE,*json.load(sys.stdin))
     elif op in ('disable-echo','enable-echo'):value=set_echo_enabled(BASE,json.load(sys.stdin),op=='enable-echo')
+    elif op=='drain-receipt': value=wait_for_drain_receipt(BASE,*json.load(sys.stdin))
     elif op=='stopped-state': value=stopped_state(BASE,json.load(sys.stdin))
     elif op=='call': value=call_echo(BASE,json.load(sys.stdin))
     else:raise ValueError('unsupported validation operation')

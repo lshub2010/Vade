@@ -1,0 +1,323 @@
+name: Stage v0.8.0-beta.1 server candidate
+on:
+  workflow_dispatch:
+    inputs:
+      core_sha:
+        type: string
+        required: true
+        description: "Reviewed full Core commit on release/v0.8.0-beta.1"
+      ci_run_id:
+        type: string
+        required: true
+        description: "Successful Core CI first attempt with seven reviewed module SHAs"
+      client_manifest_sha256:
+        type: string
+        required: true
+        description: "Independent SHA-256 of the matching client candidate manifest"
+permissions:
+  actions: read
+  contents: read
+env:
+  RELEASE_TAG: v0.8.0-beta.1
+  STAMP_HELPER: .release-tools/tools/stamp_sdk_version.py
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pins: ${{ steps.receipt.outputs.pins }}
+    steps:
+      - name: Bind dispatch to the reviewed repository, branch, commit, CI run and client digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ inputs.ci_run_id }}
+          CLIENT_DIGEST: ${{ inputs.client_manifest_sha256 }}
+          EXPECTED_CORE: ${{ inputs.core_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == lshub2010/Vade && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_REF" == refs/heads/release/v0.8.0-beta.1 && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$EXPECTED_CORE" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$EXPECTED_CORE" && "$WORKFLOW_SHA" == "$EXPECTED_CORE" ]]
+          [[ "$CI_RUN" =~ ^[1-9][0-9]*$ && "$CLIENT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" | jq -e --arg run "$CI_RUN" '
+            .id == ($run|tonumber) and .repository.full_name == env.GITHUB_REPOSITORY and
+            .head_repository.full_name == env.GITHUB_REPOSITORY and .head_sha == env.GITHUB_SHA and
+            .head_branch == "release/v0.8.0-beta.1" and .event == "workflow_dispatch" and
+            .run_attempt == 1 and .path == ".github/workflows/ci.yml" and
+            .status == "completed" and .conclusion == "success"'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci_run_id }}
+          name: candidate-module-shas
+          path: candidate-module-shas
+      - id: receipt
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pins="$(python tools/beta_release.py --tag "$RELEASE_TAG" ci-pins candidate-module-shas "$GITHUB_SHA")"
+          echo "pins=$pins" >> "$GITHUB_OUTPUT"
+
+  core:
+    needs: source
+    name: core / linux-${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check Core HEAD before installing or running any build tools
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check out release helper at the workflow commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: tools/stamp_sdk_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build protocol native library
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: "--locked --release --features uniffi --lib"
+          working-directory: protocol/core
+      - name: Locate native library
+        id: so
+        run: |
+          so="protocol/core/target/${{ matrix.target }}/release/libvade_protocol.so"
+          if [ ! -f "$so" ]; then
+            so="protocol/core/target/release/libvade_protocol.so"
+          fi
+          test -f "$so" || { echo "missing libvade_protocol.so"; find protocol/core/target -name 'libvade_protocol.so' -print; exit 1; }
+          echo "path=$so" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build admin UI
+        working-directory: admin-ui
+        run: |
+          npm ci
+          npm run build
+      - name: Verify the frozen source
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Stamp the SDK sources in the Core archive
+        run: |
+          pin="$(python "$STAMP_HELPER" --pin "$RELEASE_TAG")"
+          python "$STAMP_HELPER" "$RELEASE_TAG" "$pin"
+      - name: Package
+        run: |
+          chmod +x tools/package_core.sh
+          mkdir -p dist
+          VERSION="${RELEASE_TAG#v}"
+          tools/package_core.sh "$VERSION" "${{ matrix.arch }}" "${{ steps.so.outputs.path }}" dist
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # Each job has a separate checkout. Stamp both with the same release helper.
+  sdk:
+    needs: source
+    name: sdk / wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check Core HEAD before installing or running any build tools
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check out release helper at the workflow commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: tools/stamp_sdk_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify the frozen source
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install build tooling
+        run: python -m pip install -U pip build packaging
+      - name: Stamp the SDK wheel sources and verify the module constraint
+        id: ver
+        run: |
+          MODULE_PIN="$(python "$STAMP_HELPER" --pin "$RELEASE_TAG")"
+          version="$(python "$STAMP_HELPER" "$RELEASE_TAG" "$MODULE_PIN")"
+          python -c "
+          import sys
+          from packaging.specifiers import SpecifierSet
+          from packaging.version import Version
+          ver = sys.argv[1]
+          Version(ver)  # 不是合法 PEP 440 就在这里炸，别发一个装不上的 wheel
+          if not SpecifierSet(sys.argv[2]).contains(ver):
+              sys.exit(f'{ver} 不在模块依赖的 {sys.argv[2]} 区间内，先升级模块仓的 pin')
+          " "$version" "$MODULE_PIN"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sdk version: $version"
+      - name: Build sdk wheel
+        run: |
+          cd sdk/python
+          python -m build --outdir ../../dist
+          ls -lh ../../dist
+      - name: Verify the wheel installs and imports on a bare Python
+        env:
+          SDK_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          test -f "dist/vade_sdk-${SDK_VERSION}-py3-none-any.whl"
+          python -m venv /tmp/verify
+          # --no-index：sdk 声明零硬依赖，必须能在不联网的裸 Python 上装起来。
+          /tmp/verify/bin/pip install --no-index "dist/vade_sdk-${SDK_VERSION}-py3-none-any.whl"
+          /tmp/verify/bin/python -c "
+          import vade_sdk
+          print('sdk import ok', vade_sdk.__version__)
+          assert vade_sdk.__version__ == '${SDK_VERSION}', vade_sdk.__version__
+          "
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk
+          path: dist/*
+          if-no-files-found: error
+
+  modules:
+    name: module / ${{ matrix.module }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # needs: 让模块构建拿到 sdk 的 artifact，并在发版前就证明依赖可解析。
+    needs: [source, sdk]
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only the original seven. Optional modules (e.g. Scheduler) release
+        # independently, against the already verified SDK wheel.
+        module: [echo, fs, shell, web, model, memory, mcp-bridge]
+    steps:
+      - name: Check out release helper at the workflow commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: tools/stamp_sdk_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk
+          path: sdk-dist
+      - name: Build wheel from the exact CI module commit
+        env:
+          PINS: ${{ needs.source.outputs.pins }}
+          MODULE: ${{ matrix.module }}
+        run: |
+          expected="$(jq -er --arg key "$MODULE" '.[$key]' <<< "$PINS")"
+          [[ "$expected" =~ ^[0-9a-f]{40}$ ]]
+          case "$MODULE" in
+            memory|mcp-bridge) repo="Vade-module-$MODULE" ;;
+            echo|fs|shell|model|web) repo="vade-module-$MODULE" ;;
+            *) exit 1 ;;
+          esac
+          git init --quiet src
+          git -C src fetch --no-tags --depth=1 "https://github.com/lshub2010/$repo.git" "$expected"
+          git -C src checkout --quiet --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$expected"
+          python -m pip install -U pip build
+          # Use the SDK wheel from this run, never an index or a fallback sdist.
+          python -m pip install --no-index --only-binary=:all: --find-links sdk-dist vade-sdk
+          cd src
+          test "$(git rev-parse HEAD)" = "$expected"
+          python "../$STAMP_HELPER" --stage-module "$RELEASE_TAG" "${{ matrix.module }}" --disposable-clone
+          python -m build --outdir ../dist
+          cp manifest.json ../dist/
+          git rev-parse HEAD > ../dist/commit.txt
+          ls -lh ../dist
+      - name: Verify the module wheel resolves against the released sdk
+        run: |
+          # 这一步才是「发布产物可安装」的真证据：干净 venv、只用本地产物、
+          # 不访问任何 index，等价于用户下载 release 后装模块 wheel 的过程。
+          python -m venv /tmp/module-verify
+          /tmp/module-verify/bin/pip install --no-index --only-binary=:all: \
+            --find-links dist --find-links sdk-dist \
+            "${{ matrix.module }}-module"
+          # 顶层包名不都是 <name>_module（mcp-bridge 装的是 mcp_bridge），
+          # 从 dist-info 的 top_level.txt 读，别硬编码。
+          /tmp/module-verify/bin/python -c '
+          import importlib, importlib.metadata as md, sys
+          name = sys.argv[1]
+          dist = md.distribution(name)
+          tops = (dist.read_text("top_level.txt") or "").split()
+          for t in tops:
+              importlib.import_module(t)
+          print("import ok:", name, dist.version, "| top-level:", tops)
+          print("vade-sdk resolved to", md.version("vade-sdk"))
+          ' "${{ matrix.module }}-module"
+          /tmp/module-verify/bin/pip check
+          module="${{ matrix.module }}_module"
+          if [[ "$module" = mcp-bridge_module ]]; then module=mcp_bridge; fi
+          /tmp/module-verify/bin/python -m "$module" --check > installed.json
+          python -c 'import json; assert json.load(open("installed.json")) == json.load(open("dist/manifest.json"))'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-${{ matrix.module }}
+          path: dist/*
+          if-no-files-found: error
+
+  stage:
+    needs: [core, sdk, modules]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci_run_id }}
+          name: candidate-module-shas
+          path: parts/candidate-module-shas
+      - name: Freeze server artifacts before the first Release
+        env:
+          CI_RUN: ${{ inputs.ci_run_id }}
+          CLIENT_DIGEST: ${{ inputs.client_manifest_sha256 }}
+        run: |
+          test -s docs/release/v0.8.0-beta.1.md
+          python3 tools/beta_release.py --tag "$RELEASE_TAG" prepare parts server "$GITHUB_SHA" "$CLIENT_DIGEST" "$CI_RUN" "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vade-0.8.0-beta.1-server
+          path: server/*
+          if-no-files-found: error

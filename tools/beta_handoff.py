@@ -155,12 +155,19 @@ def envelope(directory, repo, sha, *, server=False):
         require(owner["full_name"] == repo and positive(owner["id"]) == repository_id,
                 "wrong repository or fork")
     workflow = "ci" if repo == CORE and not server else "release"
+    if server and beta.TAG == beta.NUMBERED_BETA:
+        workflow = "beta1-candidate"
+    if beta.TAG == beta.NUMBERED_BETA:
+        require(run["run_attempt"] == 1, "numbered handoff must use first-attempt inputs")
+        if repo == CORE:
+            require(run["head_branch"] == beta.NUMBERED_BRANCH, "wrong numbered Core branch")
     require(run["path"] == f".github/workflows/{workflow}.yml" and run["head_sha"] == sha
             and run["event"] == "workflow_dispatch" and run["status"] == "completed"
             and run["conclusion"] == "success", "wrong workflow, source or outcome")
     expected = "candidate-module-shas" if repo == CORE else f"vade-client-{sha}-{run_id}"
     if server:
-        require(repo == CORE and run["head_branch"] == beta.TAG, "wrong server build ref")
+        require(repo == CORE and run["head_branch"] == (beta.NUMBERED_BRANCH if beta.TAG == beta.NUMBERED_BETA
+                                                         else beta.TAG), "wrong server build ref")
         expected = beta.SERVER_NAME
     origin = artifact["workflow_run"]
     require(artifact["name"] == expected and artifact["expired"] is False
@@ -304,7 +311,9 @@ def main(argv):
     parser.add_argument("--stage-out", type=Path, help="new review directory for verified 32-file aggregate")
     parser.add_argument("--checked", type=Path, help="optional later aggregate to reconcile")
     parser.add_argument("--checksums-sha256", help="independently reviewed SHA256SUMS digest")
+    parser.add_argument("--tag", choices=tuple(beta.COORDINATED), default=beta.COORDINATED_BETA)
     opts = parser.parse_args(argv)
+    beta.select_lane(opts.tag)
     if ((opts.mode == "verify") != (opts.reviewed_sha256 is not None)
             or (opts.checked is None) != (opts.checksums_sha256 is None)
             or opts.mode == "inspect" and opts.checked is not None):

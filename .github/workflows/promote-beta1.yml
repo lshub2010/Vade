@@ -1,0 +1,114 @@
+name: Promote reviewed Core beta.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        type: string
+        required: true
+        description: "Successful read-only branch beta1-candidate.yml build"
+      server_receipt_sha256:
+        type: string
+        required: true
+        description: "Independently verified SHA-256 of server-sources.json from the same build"
+      checksums_sha256:
+        type: string
+        required: true
+        description: "Independent SHA-256 of the reviewed SHA256SUMS file, not the artifact ZIP"
+      publish:
+        type: boolean
+        required: true
+        default: false
+        description: "Publish the reviewed, accepted bytes (default is verify only)"
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: promote-coordinated-core-v080b01
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the reviewed tag and a completed same-source build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ inputs.build_run_id }}
+          SERVER: ${{ inputs.server_receipt_sha256 }}
+          EXPECTED: ${{ inputs.checksums_sha256 }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REPOSITORY" = lshub2010/Vade
+          test "$GITHUB_REF" = refs/tags/v0.8.0-beta.1
+          test "${{ github.workflow_sha }}" = "$GITHUB_SHA"
+          [[ "$SERVER" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$BUILD" =~ ^[1-9][0-9]*$ && "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD" | jq -e --arg run "$BUILD" '
+            .id == ($run|tonumber) and .repository.full_name == env.GITHUB_REPOSITORY and
+            .head_repository.full_name == env.GITHUB_REPOSITORY and .head_sha == env.GITHUB_SHA and
+            .event == "workflow_dispatch" and .run_attempt == 1 and .path == ".github/workflows/beta1-candidate.yml" and
+            .head_branch == "release/v0.8.0-beta.1" and .status == "completed" and .conclusion == "success"'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run_id }}
+          name: vade-0.8.0-beta.1-server
+          path: server
+      - uses: actions/checkout@v4
+        with:
+          repository: lshub2010/vade-client
+          ref: refs/tags/v0.8.0-beta.1
+          path: client-source
+          persist-credentials: false
+      - name: Reproduce the independently verified 32-file aggregate without a rebuild
+        env:
+          EXPECTED: ${{ inputs.checksums_sha256 }}
+          SERVER: ${{ inputs.server_receipt_sha256 }}
+          BUILD: ${{ inputs.build_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          gh release view v0.8.0-beta.1 -R lshub2010/vade-client --json tagName,isDraft,isPrerelease |
+            jq -e '.tagName == "v0.8.0-beta.1" and .isDraft == false and .isPrerelease == true'
+          gh release download v0.8.0-beta.1 -R lshub2010/vade-client -D client
+          python3 tools/beta_release.py --tag v0.8.0-beta.1 promotion-tags server "$GITHUB_SHA" "$BUILD" "$SERVER"
+          python3 tools/beta_release.py --tag v0.8.0-beta.1 reproduce server client client-source approved "$GITHUB_SHA" "$BUILD" "$SERVER" "$EXPECTED"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: approved-core
+          path: approved/*
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: inputs.publish && github.repository == 'lshub2010/Vade' && github.ref == 'refs/tags/v0.8.0-beta.1'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.8.0-beta.1
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: approved-core
+          path: approved
+      - name: Verify again and create once; never move a tag or replace assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.checksums_sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 tools/beta_release.py --tag v0.8.0-beta.1 verify-tags approved "$EXPECTED" "$GITHUB_SHA"
+          gh release create v0.8.0-beta.1 --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title 'Vade v0.8.0-beta.1' --notes-file docs/release/v0.8.0-beta.1.md approved/*

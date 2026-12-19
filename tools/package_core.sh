@@ -8,6 +8,13 @@ ARCH="${2:?arch, e.g. x86_64 or aarch64}"
 SO="${3:?path to libvade_protocol.so}"
 OUT="${4:?output directory}"
 
+case "$VERSION" in
+  0.8.0-beta) sdk_version=0.8.0+b00 ;;
+  0.8.0-beta.1) sdk_version=0.8.0+b01 ;;
+  0.8.*) echo "package_core: unreviewed 0.8 release" >&2; exit 1 ;;
+  *) sdk_version= ;;
+esac
+
 ROOT="vade-core-${VERSION}-linux-${ARCH}"
 STAGE="${OUT}/${ROOT}"
 
@@ -31,16 +38,16 @@ cp -a sdk/python "${STAGE}/sdk/python"
 find "${STAGE}/sdk" -type d -name __pycache__ -prune -exec rm -rf {} +
 
 # Release staging only: do not change a source checkout or a legacy tarball.
-if [ "$VERSION" = 0.8.0-beta ]; then
-  python3 - "$STAGE" <<'PYTHON'
+if [[ -n "$sdk_version" ]]; then
+  python3 - "$STAGE" "$VERSION" "$sdk_version" <<'PYTHON'
 import re
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
 for rel, before, after in (
-    ("core/vade/__init__.py", "0.2.0-beta.1", "0.8.0-beta"),
-    ("sdk/python/vade_sdk/__init__.py", "0.8.0+b00", "0.8.0+b00"),
+    ("core/vade/__init__.py", "0.2.0-beta.1", sys.argv[2]),
+    ("sdk/python/vade_sdk/__init__.py", sys.argv[3], sys.argv[3]),
 ):
     path = root / rel
     if not path.is_file() or path.resolve() != root.resolve() / rel:
@@ -55,8 +62,8 @@ PYTHON
 fi
 
 # The admin plane serves this prebuilt bundle; no Node.js on the target.
-if [ "$VERSION" = 0.8.0-beta ] && [ ! -s admin-ui/dist/index.html ]; then
-  echo "package_core: 0.8.0-beta requires a built admin UI" >&2
+if [[ -n "$sdk_version" ]] && [ ! -s admin-ui/dist/index.html ]; then
+  echo "package_core: $VERSION requires a built admin UI" >&2
   exit 1
 fi
 if [ -d admin-ui/dist ]; then

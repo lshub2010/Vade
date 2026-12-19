@@ -11,11 +11,17 @@ from pathlib import Path
 COORDINATED_BETA = "v0.8.0-beta"
 BETA_SDK = "0.8.0+b00"
 BETA_MODULE = "1.0.0+sdk080b00"
+NUMBERED_BETA = "v0.8.0-beta.1"
+# Exact reviewed pairs only; no prerelease regex may opt into this lane.
+COORDINATED = {
+    COORDINATED_BETA: (BETA_SDK, BETA_MODULE),
+    NUMBERED_BETA: ("0.8.0+b01", "1.0.0+sdk080b01"),
+}
 BASELINE = frozenset({"echo", "fs", "shell", "web", "model", "memory", "mcp-bridge"})
 
 
 def release_pin(tag: str) -> str:
-    pin = "==0.8.*" if tag == COORDINATED_BETA else "==0.2.*"
+    pin = "==0.8.*" if tag in COORDINATED else "==0.2.*"
     sdk_version(tag, pin)
     return pin
 
@@ -25,6 +31,8 @@ def sdk_version(tag: str, module_pin: str) -> str:
     base, _, suffix = tag.removeprefix("v").partition("-")
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", base):
         raise ValueError("expected a release tag with a numeric major.minor.patch")
+    if base.startswith("0.8.") and tag not in COORDINATED:
+        raise ValueError("unreviewed coordinated SDK tag")
     if module_pin != f"=={base.rsplit('.', 1)[0]}.*":
         raise ValueError(f"{base} does not match the module pin {module_pin}")
     # A PEP 440 local version, not a prerelease, satisfies the modules' ==0.2.*.
@@ -70,8 +78,9 @@ def stage_module(root: Path, tag: str, module: str, installed_sdk: str) -> None:
     expected = sdk_version(tag, release_pin(tag))
     if module not in BASELINE or installed_sdk != expected:
         raise ValueError("unexpected module or SDK artifact")
-    if tag != COORDINATED_BETA:
+    if tag not in COORDINATED:
         return
+    sdk, module_version = COORDINATED[tag]
     import tomllib  # release runner uses Python 3.12
     path = root / "pyproject.toml"
     if path.is_symlink() or not path.is_file():
@@ -79,19 +88,19 @@ def stage_module(root: Path, tag: str, module: str, installed_sdk: str) -> None:
     source = path.read_text(encoding="utf-8")
     config = tomllib.loads(source)
     project = config.get("project", {})
-    if (expected != BETA_SDK or project.get("name") != module + "-module"
+    if (expected != sdk or project.get("name") != module + "-module"
             or project.get("version") != "1.0.0"
             or project.get("dependencies") != ["vade-sdk==0.2.*"]
             or project.get("optional-dependencies", {}).get("core") != ["vade-sdk[core]"]):
         raise ValueError("unexpected module metadata, review source before staging")
     staged = source
-    for key, old, new in (("version", '"1.0.0"', f'"{BETA_MODULE}"'),
+    for key, old, new in (("version", '"1.0.0"', f'"{module_version}"'),
                           ("dependencies", '["vade-sdk==0.2.*"]', f'["vade-sdk=={expected}"]')):
         staged, count = re.subn(rf"^{key} = {re.escape(old)}$", f"{key} = {new}",
                                 staged, flags=re.MULTILINE)
         if count != 1:
             raise ValueError(f"expected one module {key} placeholder")
-    project["version"] = BETA_MODULE
+    project["version"] = module_version
     project["dependencies"] = [f"vade-sdk=={expected}"]
     if tomllib.loads(staged) != config:
         raise ValueError("unrelated metadata changed while staging")

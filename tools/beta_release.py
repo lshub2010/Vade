@@ -10,19 +10,34 @@ import subprocess
 import sys
 import tarfile
 
+from check_beta_packages import inspect_python_packages
 from checkout_ci_module import REPOS, commit, distinct, validate
-from stamp_sdk_version import BASELINE, BETA_MODULE, BETA_SDK, COORDINATED_BETA as TAG
+from stamp_sdk_version import BASELINE, COORDINATED, COORDINATED_BETA, NUMBERED_BETA
 
-MANIFEST = "vade-ui-0.8.0-beta-manifest.json"
-CLIENT = {
-    "vade-ui-0.8.0-beta-" + suffix
-    for suffix in ("android.apk", "windows-x64.zip", "windows-x64.msi", "web.zip")
-}
-CORES = {arch: f"vade-core-0.8.0-beta-linux-{arch}.tar.gz" for arch in ("x86_64", "aarch64")}
 RECEIPT = "release-sources.json"
 SUMS = "SHA256SUMS"
 SERVER = "server-sources.json"
-SERVER_NAME = "vade-0.8.0-beta-server"
+NUMBERED_BRANCH = "release/v0.8.0-beta.1"
+
+
+def select_lane(tag):
+    """Process-local CLI policy selected by the operator, never by a downloaded receipt."""
+    global TAG, BETA_SDK, BETA_MODULE, MANIFEST, CLIENT, CORES, SERVER_NAME
+    if tag not in COORDINATED:
+        raise ValueError("unknown coordinated release")
+    TAG = tag
+    BETA_SDK, BETA_MODULE = COORDINATED[tag]
+    version = tag[1:]
+    MANIFEST = f"vade-ui-{version}-manifest.json"
+    CLIENT = {f"vade-ui-{version}-{suffix}" for suffix in
+              ("android.apk", "windows-x64.zip", "windows-x64.msi", "web.zip")}
+    CORES = {arch: f"vade-core-{version}-linux-{arch}.tar.gz" for arch in ("x86_64", "aarch64")}
+    SERVER_NAME = f"vade-{version}-server"
+
+
+# Existing unsuffixed commands keep their historical behavior. Numbered CLI
+# usage must explicitly pass --tag before the operation.
+select_lane(COORDINATED_BETA)
 
 
 def require(ok, message):
@@ -149,6 +164,8 @@ def verify(root, expected, core):
     require(re.fullmatch(r"[1-9][0-9]*", receipt["ci_run_id"]), "missing CI run")
     validate(receipt["modules"])
     check_client(root, receipt["client_manifest_sha256"], core, receipt["client"])
+    if TAG == NUMBERED_BETA:
+        inspect_python_packages(root, BETA_SDK, BETA_MODULE, BASELINE)
     for arch, name in CORES.items():
         check_core(root / name, arch)
 
@@ -191,6 +208,8 @@ def server_receipt(root, core, run):
     validate(result["modules"])
     require(result["files"] == {name: digest(root / name) for name in server_files()},
             "server asset mismatch")
+    if TAG == NUMBERED_BETA:
+        inspect_python_packages(root, BETA_SDK, BETA_MODULE, BASELINE)
     for arch, name in CORES.items():
         check_core(root / name, arch)
     return result
@@ -253,7 +272,32 @@ def assemble(src, out, core, client_digest, ci_run_id):
 
 
 if __name__ == "__main__":
-    match sys.argv[1:]:
+    argv = sys.argv[1:]
+    if argv[:1] == ["--tag"] and len(argv) >= 2:
+        select_lane(argv[1])
+        argv = argv[2:]
+    match argv:
+        case ["ci-pins", root, core] if TAG == NUMBERED_BETA:
+            path = Path(root)
+            exact(path, {"module-shas.json"})
+            print(json.dumps(check_ci(read(path / "module-shas.json"), core), sort_keys=True,
+                             separators=(",", ":")))
+        case ["promotion-tags", server, core, run, approved] if TAG == NUMBERED_BETA:
+            path = Path(server)
+            require(digest(path / SERVER) == approved, "unapproved server receipt")
+            info = server_receipt(path, core, run)
+            require(tag_commit("Vade") == commit(core), "Core tag differs from candidate")
+            for repo, module in sorted(REPOS.items()):
+                require(tag_commit(repo) == info["modules"][module], "module tag differs from CI")
+
+        case ["verify-tags", root, expected, core] if TAG == NUMBERED_BETA:
+            path = Path(root)
+            verify(path, expected, core)
+            receipt = read(path / RECEIPT)
+            pins = {"Vade": core, "vade-client": receipt["client"]}
+            pins.update({repo: receipt["modules"][module] for repo, module in REPOS.items()})
+            for repo, sha in pins.items():
+                require(tag_commit(repo) == sha, f"{repo} tag differs from approved candidate")
         case ["preflight", root, core]:
             print(json.dumps(preflight(Path(root), core), separators=(",", ":"), sort_keys=True))
         case ["client", root, expected, core, checkout]:

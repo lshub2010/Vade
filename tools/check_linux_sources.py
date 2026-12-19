@@ -42,11 +42,16 @@ PUBLIC = {
     "core.toml.example", "docker-compose.yml", "env.example", "docker-compose.modules.yml",
     "modules.env.example", "nginx.conf", "systemd/vade-core.service",
 )}
-STAMPS = {
-    "core/vade/__init__.py": ("__version__", "0.2.0-beta.1", beta.TAG[1:]),
-    "sdk/python/pyproject.toml": ("version", "0.1.0", beta.BETA_SDK),
-    "sdk/python/vade_sdk/__init__.py": ("__version__", "0.1.0", beta.BETA_SDK),
-}
+
+
+def stamps():
+    return {
+        "core/vade/__init__.py": ("__version__", "0.2.0-beta.1", beta.TAG[1:]),
+        "sdk/python/pyproject.toml": ("version", "0.1.0", beta.BETA_SDK),
+        "sdk/python/vade_sdk/__init__.py": ("__version__", "0.1.0", beta.BETA_SDK),
+    }
+
+
 NATIVE = "protocol/core/python/libvade_protocol.so"
 
 
@@ -70,7 +75,7 @@ def expected_sources(root: Path, sha: str) -> dict[str, bytes]:
                 "unexpected Git path in Linux runtime")
         records[name] = (oid, int(length))
         size += int(length)
-    require(PUBLIC | set(STAMPS) | {"core/vade/__main__.py", "schema/manifest.schema.json"}
+    require(PUBLIC | set(stamps()) | {"core/vade/__main__.py", "schema/manifest.schema.json"}
             <= records.keys(), "missing required source for Linux runtime")
     require(size <= 32 * 1024**2 and len(records) <= 4096, "review changed runtime size limits")
     request = b"".join(oid + b"\n" for oid, _ in records.values())
@@ -82,7 +87,7 @@ def expected_sources(root: Path, sha: str) -> dict[str, bytes]:
         require(batch.read(1) == b"\n", "incomplete Git payload")
     require(not batch.read(1), "trailing Git data")
 
-    for name, (key, old, new) in STAMPS.items():
+    for name, (key, old, new) in stamps().items():
         original = f'{key} = "{old}"'.encode()
         require(re.findall(rb"^" + key.encode() + rb"\s*=.*$", files[name], re.M) == [original],
                 f"unexpected version marker in {name}")
@@ -128,7 +133,9 @@ def main():
     parser.add_argument("commit", help="independently reviewed full Core commit")
     parser.add_argument("archive", type=Path)
     parser.add_argument("--sha256", required=True, help="independently obtained archive SHA-256")
+    parser.add_argument("--tag", choices=tuple(beta.COORDINATED), default=beta.COORDINATED_BETA)
     args = parser.parse_args()
+    beta.select_lane(args.tag)
     names = {name: arch for arch, name in beta.CORES.items()}
     require(args.archive.name in names, "expected the original Linux archive name")
     arch = names[args.archive.name]

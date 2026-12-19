@@ -20,6 +20,7 @@ on:
       # 不要收窄成 `v*`：那会连 `v1`、`vault` 这种 tag 一起触发。
       - "v*.*.*"
       - "v*.*.*-*"
+      - "!v0.8.0-beta.1"
       - "!v0.8.0-beta"
   workflow_dispatch:
     inputs:
@@ -40,7 +41,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  group: >-
+    ${{ (contains(fromJSON('["v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) && format('rejected-numbered-{0}', github.run_id) || format('release-{0}', inputs.tag || github.ref_name) }}
   cancel-in-progress: false
 
 env:
@@ -56,10 +58,18 @@ jobs:
     steps:
       - name: Refuse unbound beta builds; keep legacy release path separate
         env:
+          REQUESTED_TAG: ${{ inputs.tag }}
           CI_RUN: ${{ inputs.ci_run_id }}
           CLIENT_DIGEST: ${{ inputs.client_manifest_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The numbered lane has a separate read-only workflow and promoter.
+          # Fail even if a manual caller uses a different target on its tag.
+          case "${RELEASE_TAG,,}" in v0.8.0-beta.1|refs/tags/v0.8.0-beta.1) exit 1 ;; esac
+          [[ "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta.1 ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ -n "$REQUESTED_TAG" ]]
+          fi
           if [[ "$RELEASE_TAG" != v0.8.0-beta ]]; then
             test "$GITHUB_REF" != refs/tags/v0.8.0-beta
             exit 0
@@ -336,7 +346,7 @@ jobs:
           if-no-files-found: error
 
   client:
-    if: inputs.tag != 'v0.8.0-beta' && github.ref != 'refs/tags/v0.8.0-beta'
+    if: inputs.tag != 'v0.8.0-beta' && github.ref != 'refs/tags/v0.8.0-beta' && !contains(fromJSON('["v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) && github.ref != 'refs/tags/v0.8.0-beta.1'
     needs: source
     name: client / release assets
     runs-on: ubuntu-latest
@@ -389,7 +399,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: inputs.tag != 'v0.8.0-beta' && github.ref != 'refs/tags/v0.8.0-beta'
+    if: inputs.tag != 'v0.8.0-beta' && github.ref != 'refs/tags/v0.8.0-beta' && !contains(fromJSON('["v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) && github.ref != 'refs/tags/v0.8.0-beta.1'
     permissions:
       contents: write
     name: publish release

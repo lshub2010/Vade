@@ -77,7 +77,8 @@ core = ["vade-sdk[core]"]
         from stamp_sdk_version import release_pin, stage_module
         self.assertEqual(release_pin("v0.2.0-beta.1"), PIN)
         self.assertEqual(release_pin("v0.8.0-beta"), "==0.8.*")
-        for reserved in ("v0.8.0", "v0.8.0-beta.1", "v0.8.1-beta", "v0.3.0"):
+        self.assertEqual(release_pin("v0.8.0-beta.1"), "==0.8.*")
+        for reserved in ("v0.8.0", "v0.8.0-beta.2", "v0.8.1-beta", "v0.3.0"):
             with self.subTest(tag=reserved), self.assertRaises(ValueError):
                 release_pin(reserved)
         stage_module(self.root, "v0.2.0-beta.1", "echo", "0.2.0+b01")

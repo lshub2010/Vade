@@ -157,3 +157,20 @@ def test_server_candidate_and_32_file_handoff(numbered, tmp_path, bad):
     assert call("--tag", TAG, "verify", approved, expected, CORE).returncode == 0
     assert call("verify", approved, expected, CORE).returncode != 0
     assert call("--tag", TAG, "verify", approved, "0"*64, CORE).returncode != 0
+
+
+def test_numbered_client_receipt_rejects_other_workflow_and_branch(numbered, tmp_path):
+    import beta_handoff as handoff
+    from test_beta_handoff import write_packet
+    write_packet(tmp_path, "client", handoff.CLIENT, CLIENT, 19, {"probe": b"receipt fixture"})
+    packet = tmp_path / "client"
+    path = packet / "run.json"
+    run = json.loads(path.read_text())
+    for branch, workflow, works in ((BRANCH, 419144835, True),
+                                     ("main", 419144835, False), (BRANCH, 419144836, False)):
+        path.write_text(json.dumps(dict(run, head_branch=branch, workflow_id=workflow)))
+        if works:
+            assert handoff.envelope(packet, handoff.CLIENT, CLIENT)["commit"] == CLIENT
+        else:
+            with pytest.raises(ValueError):
+                handoff.envelope(packet, handoff.CLIENT, CLIENT)

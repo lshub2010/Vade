@@ -159,8 +159,9 @@ def envelope(directory, repo, sha, *, server=False):
         workflow = "beta1-candidate"
     if beta.TAG == beta.NUMBERED_BETA:
         require(run["run_attempt"] == 1, "numbered handoff must use first-attempt inputs")
-        if repo == CORE:
-            require(run["head_branch"] == beta.NUMBERED_BRANCH, "wrong numbered Core branch")
+        require(run["head_branch"] == beta.NUMBERED_BRANCH, "wrong numbered candidate branch")
+        if repo == CLIENT:
+            require(run["workflow_id"] == 419144835, "wrong registered client candidate workflow")
     require(run["path"] == f".github/workflows/{workflow}.yml" and run["head_sha"] == sha
             and run["event"] == "workflow_dispatch" and run["status"] == "completed"
             and run["conclusion"] == "success", "wrong workflow, source or outcome")

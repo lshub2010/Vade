@@ -134,7 +134,11 @@ def test_defaults_are_read_from_the_schema_not_a_copy(tmp_path):
     for key, item in items.items():
         leaf = schema_leaf(key)
         assert item["default"] == leaf["default"], f"{key}: default drifted from the schema"
-        if "minimum" in leaf:
+        if key == "evolve.nudge_interval":
+            assert (item["min"], item["max"]) == (5, 50)
+        elif key == "memory.session_inject_char_limit":
+            assert (item["min"], item["max"]) == (600, 20_000)
+        elif "minimum" in leaf:
             assert item["min"] == leaf["minimum"], key
         if "maximum" in leaf:
             assert item["max"] == leaf["maximum"], key
@@ -153,7 +157,7 @@ def test_put_writes_nested_overrides_and_the_next_load_succeeds(tmp_path):
         client = client_for(app)
         token = await token_for(client, ctx)
         response = await client.put("/admin/api/config",
-                                    json={"key": "evolve.nudge_interval", "value": 5},
+                                    json={"key": "evolve.nudge_interval", "value": 5, "confirm": True},
                                     headers=bearer(token))
         assert response.status_code == 200, response.text
 
@@ -306,7 +310,9 @@ def test_get_reports_the_budget_override_to_the_usage_bar(tmp_path):
 def test_hot_labels_are_backed_by_appliers():
     """The anti-fake-hot pin: a `hot` badge must have code behind it."""
     hot = {key for key in CONFIG_ITEMS if item_mode(key) == "hot"}
-    assert hot == {"core.log_level", "policy.approval_timeout_s"}, hot
+    assert hot == {"core.log_level", "policy.approval_timeout_s", "llm.default_model", "evolve.enabled",
+                   "evolve.nudge_interval", "compaction.threshold", "compaction.target_ratio",
+                   "compaction.protect_last_n", "memory.session_inject_char_limit"}, hot
     assert set(HOT_APPLIERS) == hot
     # Everything else must not claim hot, whatever x-vade says.
     for key in CONFIG_ITEMS:
@@ -420,3 +426,114 @@ def test_evolve_keys_do_not_claim_a_hot_apply_without_a_consumer(tmp_path):
 
     asyncio.run(scenario())
     ctx.audit.close()
+
+
+def test_evolve_switch_hot_apply_requires_real_bus_and_preserves_confirmation(tmp_path):
+    from types import SimpleNamespace
+    from vade.events import EventBus
+
+    ctx, app = wire(tmp_path)
+    bus = EventBus(evolve_enabled=False, allow_transcript=True)
+    ctx._app = SimpleNamespace(event_bus=bus)
+
+    async def scenario():
+        client = client_for(app)
+        token = await token_for(client, ctx)
+
+        async def put(value, **kwargs):
+            return await client.put("/admin/api/config", headers=bearer(token),
+                                    json={"key": "evolve.enabled", "value": value, **kwargs})
+
+        assert (await put(True)).json()["applied"] is True
+        assert bus.evolve_enabled
+        assert (await put(False)).status_code == 409
+        assert bus.evolve_enabled
+        assert (await put(False, confirm=True)).json()["needs_restart"] is False
+        assert not bus.evolve_enabled
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        bus.close()
+        ctx.audit.close()
+
+
+def test_review_interval_real_admin_live_config_audit_and_reload(tmp_path):
+    """AC-69: GET/PUT, actual RFC-0018 dispatch and reloading the saved override."""
+    from vade.app import App
+    from vade.audit.reader import AuditReader
+    from vade.events import EventBus
+    from vade.registry.manifest import validate_manifest
+    from vade.registry.table import Registry
+    from tests.events.helpers import ALLOWED_FP, FakeConnection, make_store
+    from tests.integration.test_c3d_registration_chain import manifest_dict
+
+    toml = '[evolve]\nenabled = true\nallow_transcript = true\nnudge_interval = 5\n'
+    ctx, admin = wire(tmp_path, toml=toml)
+    app = App(ctx.app_config)
+    app.registry = Registry()
+    ctx._app = app
+    node = validate_manifest(manifest_dict(capabilities={"tools": [], "config": {"properties": {
+        "nudge_interval": {"type": "integer", "minimum": 5, "maximum": 50},
+        "evolve_enabled": {"type": "boolean"},
+    }}}))
+    conn = FakeConnection("evolve-live", module_id=node.module_id, instance_id=node.instance_id)
+    notifications = []
+
+    async def notify(method, params):
+        assert method == "module/config"
+        notifications.append(params)
+
+    conn.notify = notify
+    app.transport = {"connections": {conn.connection_id: conn}}
+    app.registry.register(node, fingerprint=ALLOWED_FP, connection_id=conn.connection_id)
+    app.module_config_source = lambda _id: {"nudge_interval": 6, "evolve_enabled": True}
+    store = make_store(tmp_path)
+    app.event_bus = EventBus(app=app, store=store, allow_transcript=True,
+                             allowlist=[(node.module_id, ALLOWED_FP)])
+
+    async def scenario():
+        client = client_for(admin)
+        token = await token_for(client, ctx)
+        headers = bearer(token)
+
+        async def put(value, key="evolve.nudge_interval", **opts):
+            return await client.put("/admin/api/config", headers=headers,
+                                    json={"key": key, "value": value, **opts})
+
+        await app.push_module_config(conn, node)
+        assert notifications[-1]["values"] == {"evolve_enabled": True, "nudge_interval": 5}
+        for invalid in (4, 51, True):
+            assert (await put(invalid, confirm=True)).status_code == 400
+        saved = await put(10)
+        assert saved.status_code == 200 and saved.json()["applied"] is True
+        assert notifications[-1] == {
+            "revision": 2, "values": {"evolve_enabled": True, "nudge_interval": 10}}
+        items = items_of((await client.get("/admin/api/config", headers=headers)).json())
+        assert items["evolve.nudge_interval"]["value"] == 10
+        assert items["evolve.nudge_interval"]["source"] == "overrides"
+        assert (await put(5)).status_code == 409
+        assert len(notifications) == 2
+        assert (await put(False, "evolve.enabled", confirm=True)).json()["applied"]
+        # A per-module value cannot re-enable consent.
+        assert notifications[-1]["values"] == {"evolve_enabled": False, "nudge_interval": 10}
+        rows = AuditReader(ctx.audit.path).query(kind="config.changed")["items"]
+        row = next(r for r in rows if r["extra"].get("key") == "evolve.nudge_interval")
+        assert row["actor"] and row["extra"]["source"] == "overrides"
+        assert row["extra"]["old"] == 5 and row["extra"]["new"] == 10
+        assert token not in json.dumps(rows) and ALLOWED_FP not in json.dumps(rows)
+        # No live consumer: a durable write must not claim immediate application.
+        app.registry.mark_disconnected(node.module_id, node.instance_id)
+        assert (await put(10)).json()["needs_restart"] is True
+
+    try:
+        asyncio.run(scenario())
+        assert (tmp_path / "core.toml").read_text() == toml
+        assert json.loads(overrides_at(tmp_path).read_text())["evolve"]["nudge_interval"] == 10
+        restarted = load_config(toml_path=tmp_path / "core.toml",
+                                overrides_path=overrides_at(tmp_path), environ={})
+        assert restarted.get("evolve.nudge_interval") == 10
+    finally:
+        app.event_bus.close()
+        store.close()
+        ctx.audit.close()

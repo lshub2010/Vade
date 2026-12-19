@@ -48,6 +48,7 @@ from .parts import (
     resolve_attachments,
 )
 from .queue import TurnQueue
+from .quote import QUOTE, verify_quote
 from .replay import ReplayBuffer
 from .seq import SeqAllocator
 from .store import UNSET, SessionStore
@@ -964,7 +965,7 @@ class SessionLog:
 
         # Not covered (or a fresh client, or a backlog too large for the sink
         # queue): snapshot is the only honest answer.
-        snapshot = self.snapshot(session_id)
+        snapshot = self.snapshot(session_id, quote_v1=getattr(sink, "quote_v1", False) is True)
         worker = self._register_sink(session_id, sink)
         event = await self.emit(
             session_id,
@@ -1014,7 +1015,7 @@ class SessionLog:
         return tuple(session_id for session_id, workers in self._sinks.items() if workers)
 
     # ------------------------------------------------------------------ snapshot
-    def snapshot(self, session_id: str) -> dict[str, Any]:
+    def snapshot(self, session_id: str, *, quote_v1: bool = False) -> dict[str, Any]:
         """The wire truth for one session, bounded to fit ONE RPC frame.
 
         `ui/attach` is the only channel that returns history (C-05 has no
@@ -1110,7 +1111,7 @@ class SessionLog:
                 # must not have to call session/model.get first.
                 "model": self._model_block(session),
             },
-            "messages": [message.to_snapshot() for message in session.messages],
+            "messages": [message.to_snapshot(quote_v1=quote_v1) for message in session.messages],
             # RFC-0006 §6.1: the version chain is stored, not a client-side
             # "greyed out" set — a refresh has to show the same thing.
             "turns": [turn.to_snapshot() for turn in session.turns],
@@ -1702,6 +1703,7 @@ class SessionLog:
         client_msg_id: str,
         *,
         device_id: str | None = None,
+        quote_v1: bool = False,
     ) -> tuple[Turn, int]:
         """Store a user message and queue its turn (RFC-0004 §6.4, in order).
 
@@ -1751,7 +1753,9 @@ class SessionLog:
         check_content_limits(blocks)
 
         # 3. Part types, required fields, per-turn text budget and part count.
-        parts = normalize(blocks, self.limits)
+        parts = normalize(blocks, self.limits, quote_v1=quote_v1)
+        if parts[0]["type"] == QUOTE:
+            parts = (verify_quote(parts[0], self._require_session(session_id)), *parts[1:])
 
         # 4. Every file_id: shape, exists, visible, owned, unexpired, scanned.
         records = resolve_attachments(self._blob_service(), parts, device_id=device_id)
@@ -1957,7 +1961,7 @@ class SessionLog:
             queue.release(claim)
             raise
         pos = await self._enqueue_and_refresh(
-            queue, new_turn, [{"type": "text", "text": user_message.content}],
+            queue, new_turn, user_message.wire_parts(),
             claim=claim,
         )
         return {
@@ -1979,6 +1983,8 @@ class SessionLog:
         if not isinstance(content, (list, tuple)):
             raise VadeError("INVALID_ARGUMENT", "content must be an array of blocks")
         blocks = tuple(dict(block) for block in content)
+        if any(block.get("type") == QUOTE for block in blocks):
+            raise VadeError("INVALID_ARGUMENT", "editing cannot replace a quote", data={"field": "content"})
         check_content_limits(blocks)
         new_text = _text_of(blocks)
         if not new_text.strip():
@@ -2032,6 +2038,16 @@ class SessionLog:
             raise VadeError("INVALID_ARGUMENT", "turn has already been superseded",
                             data={"reason": "not_head", "head_turn_id": old_turn.superseded_by})
 
+        # A text edit preserves the original quoted snapshot; it cannot
+        # swap its id/body or silently discard attachments. The event remains
+        # text-only: a fresh attach is authoritative for structured parts.
+        edition_parts: tuple[dict[str, Any], ...] = ()
+        if message.parts and message.parts[0].get("type") == QUOTE:
+            if old_turn.user_parts or any(b.get("type") != "text" for b in blocks):
+                raise VadeError("UNSUPPORTED", "only text replies to quotes can be edited")
+            edition_parts = normalize((message.parts[0], *blocks), self.limits, quote_v1=True)
+            blocks = edition_parts
+
         # Capacity is CLAIMED before `message.edited`/`turn.superseded` are
         # persisted: a queue that is ALREADY full is refused here, so the old
         # message and turn are never tombstoned for a version that was not even
@@ -2042,11 +2058,11 @@ class SessionLog:
         new_turn_id = new_id()
         edition = Message(
             id=new_message_id, session_id=session_id, turn_id=new_turn_id,
-            role="user", content=new_text,
+            role="user", content=new_text, parts=edition_parts,
         )
         new_turn = Turn(
             id=new_turn_id, session_id=session_id, state=TurnState.QUEUED,
-            client_msg_id=client_msg_id, user_text=new_text,
+            client_msg_id=client_msg_id, user_text=edition.content,
             root_turn_id=old_turn.root_id, parent_turn_id=old_turn.id,
             version=(old_turn.version or 1) + 1, user_message_id=new_message_id,
             user_parts=_parts_of(blocks),
@@ -2416,6 +2432,8 @@ def _parts_of(blocks: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     seen: list[str] = []
     for block in blocks:
         kind = str(block.get("type", "text"))
-        if kind != "text" and kind not in seen:
+        # A quote is reconstructible from the immutable message itself.
+        # This list only tracks parts that block regeneration (attachments).
+        if kind not in ("text", QUOTE) and kind not in seen:
             seen.append(kind)
     return tuple(seen)

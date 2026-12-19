@@ -21,14 +21,17 @@ lines and a live pair code must not reach a log sink.
 The admin plane (C5a) shares this process and this event loop. `_serve` starts
 a second uvicorn listener on `[core].admin_host` (default `127.0.0.1:8444`)
 next to the data plane, and one SIGTERM sets `should_exit` on both. A
-non-loopback admin bind without `[tls].cert`/`[tls].key` is refused before any
+non-loopback bind on either plane without `[tls].cert`/`[tls].key` is refused before any
 socket exists: `/admin` carries the password and the setup token, so plain
 HTTP there is not a "dev mode", it is the whole credential on the wire.
+A non-loopback admin listener also requires a usable setup token before
+initialisation, or a nonempty device table after it (AC-40).
 
 First-run setup: on every start of an uninitialised core, `setup.token` is
 regenerated (D59) — unless `VADE_SETUP_TOKEN` pins it — and its **masked**
-form is printed with the listener banner. The plaintext is only in the file
-(0600) or via `python -m vade admin print-setup-token`.
+form is printed with the listener banner. To read the value use the file
+(0600) or `python -m vade admin print-setup-token`. Only the complete startup
+flag `--print-setup-token` also prints the current value on a separate stdout line.
 """
 
 from __future__ import annotations
@@ -37,10 +40,12 @@ import argparse
 import json
 import signal
 import sys
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
 from .app import App, create_app
+from . import _startup_security as security
 from .config import ConfigError, load_config
 from .identity import tls as tls_module
 from .identity.pairing import Purpose
@@ -65,7 +70,8 @@ PAIR_BANNER_TTL = 600
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vade", description="Vade core")
+    # Never let an abbreviated diagnostic option reveal a setup credential.
+    parser = argparse.ArgumentParser(prog="vade", description="Vade core", allow_abbrev=False)
     parser.add_argument("--config", default=None, help="path to core.toml")
     parser.add_argument("--bind", default=None, help="override [core].listen, e.g. 0.0.0.0:8443")
     parser.add_argument("--admin-bind", default=None, help="override [core].admin_host (C5a listener)")
@@ -81,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-pair-banner",
         action="store_true",
         help="do not mint/print the browser pair code on startup (scripts and tests)",
+    )
+    parser.add_argument(
+        "--print-setup-token",
+        action="store_true",
+        help="print this startup's setup secret to stdout once, before initialisation only; "
+             "do not use when stdout is logged or shared",
     )
     parser.add_argument("--strict", action="store_true", help="refuse to start when core components are missing")
 
@@ -214,10 +226,8 @@ def install_shutdown_handlers(loop: Any, servers: list[Any] | tuple[Any, ...]) -
     """Route SIGTERM/SIGINT to **every** listener, not just the last one.
 
     `uvicorn.Server.serve()` installs its own handler per server, and the second
-    install silently replaces the first. With two servers in one process that
-    means SIGTERM leaves one plane running (or kills the process mid-shutdown
-    via the signal re-raise). Installing after both are serving makes one signal
-    set `should_exit` on all of them, so `serve()` returns normally in both.
+    install silently replaces the first. The composed CLI disables per-listener
+    signal ownership and installs this before either listener can bind.
     """
     def request_exit(*_args: Any) -> None:
         for server in servers:
@@ -287,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     app = App(config)
     if args.print_fingerprint:
         try:
+            security.protect_process()
             print(app.print_fingerprint())
         except VadeError as exc:
             print(f"vade: {exc.code}: {exc}", file=sys.stderr)
@@ -295,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_tls_fingerprint:
         cert = config.get("tls.cert")
         if not cert:
-            print("vade: [tls].cert is not configured (self-signed material is generated on first start)", file=sys.stderr)
+            print("vade: [tls].cert is not configured; supply a PEM certificate to print its pin", file=sys.stderr)
             return 2
         # The `tls=` pin is SHA-256(SPKI)[:16] (D78), the SAME value `/admin/setup`
         # shows and the App stores. Hashing the certificate DER instead produced
@@ -321,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     try:
-        return int(_serve(app, uvicorn, strict=args.strict, pair_banner=not args.no_pair_banner))
+        return int(_serve(app, uvicorn, strict=args.strict, pair_banner=not args.no_pair_banner,
+                          print_setup_token=args.print_setup_token))
     except VadeError as exc:
         # A refused admin bind (non-loopback without TLS, port clash) is an
         # operator mistake, not a crash: one readable line, exit 2.
@@ -356,12 +368,50 @@ def build_module_crypto(app: App) -> Any:
     return make_crypto
 
 
+def _prepare_admin_token(ctx: Any, data_dir: Path, host: str) -> str | None:
+    """AC-40: check the appropriate startup credential, not the login mode."""
+    from .admin.server import is_loopback_host
+    from .admin.setup_token import compare, ensure_setup_token, read_token
+
+    remote = not is_loopback_host(host)
+    if ctx is None:
+        if remote:
+            raise VadeError("INTERNAL", "cannot verify remote admin credentials: admin plane unavailable")
+        return None
+
+    initialized = ctx.setup.initialized()
+    try:
+        # D59 applies even when devices.json is empty: a leftover token is
+        # never a fallback after setup. Before setup the file is what unlock()
+        # reads, including when the operator pins its value via the environment.
+        token = ensure_setup_token(data_dir, initialized=initialized)
+        if remote and not initialized and not compare(read_token(data_dir), token):
+            raise VadeError("INTERNAL", "cannot verify setup.token for remote admin setup")
+    except (OSError, UnicodeError):
+        action = "remove stale" if initialized else "write or verify"
+        raise VadeError("INTERNAL", f"refusing to start: cannot {action} setup.token") from None
+
+    if remote and initialized:
+        try:
+            empty = len(ctx.devices) == 0
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            raise VadeError("INTERNAL", "cannot read devices.json for remote admin startup") from None
+        if empty:
+            raise VadeError(
+                "INVALID_ARGUMENT",
+                "refusing non-loopback admin startup: devices.json has no registered devices; "
+                "use a loopback admin bind or register a rescue device with offline admin trust-key",
+            )
+    return token
+
+
 def _serve(
     app: App,
     uvicorn: Any,
     *,
     strict: bool,
     pair_banner: bool = True,
+    print_setup_token: bool = False,
     on_ready: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Run both listeners on one loop until a signal (or a test) stops them.
@@ -375,28 +425,32 @@ def _serve(
     from .admin import server as admin_server
     from .admin.app import create_admin_app
     from .admin.locks import acquire_instance_lock
-    from .admin.setup_token import ensure_setup_token
+    from .admin.setup_token import compare, read_token
     from .app import install_components, make_rpc_handler
     from .transport.server import CoreApp
 
     data_dir = Path(str(app.config.get("core.data_dir", "./data")))
 
     admin_host, admin_port = admin_server.parse_bind(app.config.get("core.admin_host"))
-    data_host_raw, _, data_port_text = str(app.config.get("core.listen")).rpartition(":")
-    data_host = data_host_raw or "127.0.0.1"
-    data_port = int(data_port_text)
-    cert, key = app.config.get("tls.cert"), app.config.get("tls.key")
-    tls_cert, tls_key = (cert, key) if cert and key else (None, None)
+    data_host, data_port = security.data_bind(app.config.get("core.listen"))
+    tls_cert, tls_key = app.config.get("tls.cert"), app.config.get("tls.key")
     # Before any side effect: a remote admin bind without TLS would serve
     # /admin (password, bearer, setup token) over plain HTTP. Refusing here
     # also means no data listener and no data-dir mutation on a bad config.
     admin_server.require_tls(admin_host, tls_cert, tls_key)
+    security.require_data_tls(data_host, tls_cert, tls_key)
     if admin_port != 0 and (admin_host, admin_port) == (data_host, data_port):
         raise VadeError(
             "INVALID_ARGUMENT",
             f"the admin plane and the data plane cannot share {data_host}:{data_port}; "
             "set [core].admin_host to a different port",
         )
+
+    # TLS preflight itself loads the private key. Set and verify the
+    # process-only dump guard first; neither step may create the data dir.
+    security.protect_process()
+    if tls_cert and tls_key:
+        security.validate_tls_pair(tls_cert, tls_key)
 
     # design.md:899 / 31 §T4: exactly one core per data directory. Acquired
     # after the cheap config refusals above (which must not create `data/`) and
@@ -428,12 +482,15 @@ def _serve(
         if admin_ctx is not None
         else None
     )
-    setup_token_value: str | None = None
-    if admin_ctx is not None:
-        # D59: uninitialised ⇒ rotate on every start; initialised ⇒ delete any
-        # leftover file; VADE_SETUP_TOKEN pinned ⇒ keep exactly that value.
-        setup_token_value = ensure_setup_token(data_dir, initialized=admin_ctx.setup.initialized())
-    else:
+    try:
+        setup_token_value = _prepare_admin_token(admin_ctx, data_dir, admin_host)
+    except VadeError:
+        # Components are installed, but the listener shutdown block is not
+        # active yet. Release their resources without masking the refusal.
+        with suppress(Exception):
+            asyncio.run(app.shutdown())
+        raise
+    if admin_ctx is None:
         print(
             "vade: admin plane was not assembled; /admin will not listen",
             file=sys.stderr,
@@ -465,8 +522,14 @@ def _serve(
         data_dir=data_dir,
     )
 
-    tls_opts = {"ssl_certfile": cert, "ssl_keyfile": key} if tls_cert else {}
-    data_server = uvicorn.Server(
+    tls_opts = {"ssl_certfile": tls_cert, "ssl_keyfile": tls_key} if tls_cert else {}
+    class ManagedListener(uvicorn.Server):
+        def capture_signals(self):
+            # The CLI owns process signals across both listeners, including
+            # the interval between the first bound socket and the ready banner.
+            return nullcontext()
+
+    data_server = ManagedListener(
         uvicorn.Config(
             core_app,
             host=data_host,
@@ -487,6 +550,7 @@ def _serve(
     if admin_app is not None:
         admin_server_obj = admin_server.make_server(
             admin_app, host=admin_host, port=admin_port, cert=tls_cert, key=tls_key,
+            server_factory=ManagedListener,
         )
         servers.append(admin_server_obj)
 
@@ -498,8 +562,8 @@ def _serve(
         # and announce only once every socket is bound: a failed bind must
         # never advertise a live pair code / setup token pointing at nothing.
         loop = asyncio.get_running_loop()
+        installed = install_shutdown_handlers(loop, servers)
         tasks = [loop.create_task(server.serve()) for server in servers]
-        installed: list[int] = []
         try:
             while not all(server.started for server in servers) and not any(t.done() for t in tasks):
                 await asyncio.sleep(0.02)
@@ -523,6 +587,13 @@ def _serve(
                         setup_token_value, admin_url=admin_url,
                         token_file=data_dir / "setup.token",
                     )
+                    # AC-39: both listeners are up and this process holds core.lock.
+                    # Never expose a stale token if setup finished during startup. Keep the
+                    # normal banner, JSON logs and the readiness callback masked even here.
+                    if (print_setup_token and setup_token_value and admin_ctx is not None
+                            and not admin_ctx.setup.initialized()
+                            and compare(setup_token_value, read_token(data_dir))):
+                        print(setup_token_value, flush=True)
                 ready.update({
                     "data": data_server, "admin": admin_server_obj,
                     "data_host": data_host, "data_port": data_actual,
@@ -530,10 +601,6 @@ def _serve(
                     "admin_url": admin_url, "servers": servers,
                     "setup_token": _mask_setup_token(setup_token_value) if setup_token_value else None,
                 })
-                # After both `serve()` coroutines installed their own handlers:
-                # ours must be the process handler, otherwise SIGTERM only stops
-                # whichever plane started last.
-                installed = install_shutdown_handlers(loop, servers)
                 if on_ready is not None:
                     on_ready(ready)
             await asyncio.gather(*tasks)

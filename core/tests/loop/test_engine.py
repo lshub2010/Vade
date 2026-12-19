@@ -392,3 +392,27 @@ def test_skills_addition_is_additive_for_old_clients():
                         .read_text(encoding="utf-8"))
     payload = set(schema["events"]["turn.completed"]["payload"])
     assert payload == {"turn_id", "state", "usage", "stopped_reason", "skills"}
+
+
+def test_turn_audit_has_ordered_model_tool_chain_and_skill_names_only():
+    from types import SimpleNamespace
+
+    async def scenario():
+        llm = MockLLMProvider([
+            [Delta(tool_calls=(ToolCallDelta(index=0, id="t", name="fs__read_file",
+                                             arguments='{"path":"private-value"}'),))],
+            [Delta(text="done")],
+        ])
+        rows = []
+        engine = LoopEngine(FakeRouter(), llm, FakeSnapshot, Recorder(),
+                            audit=SimpleNamespace(record=rows.append),
+                            prompt_hooks=lambda: [_skill_hook(("kb-guide",))])
+        await engine.run_turn(_turn(), ())
+        assert [r["kind"] for r in rows] == ["llm.call", "tool_call", "llm.call", "turn_completed"]
+        assert all(r["turn_id"] == "t1" and r["session_id"] == "s1" for r in rows)
+        assert rows[1]["duration_ms"] == 0 and rows[1]["step"] == 1
+        assert rows[1]["module_id"] == "com.example.fs" and rows[1]["status"] == "ok"
+        assert rows[1]["args_digest"] and rows[-1]["skills"] == ["kb-guide"]
+        assert "private-value" not in json.dumps(rows)
+
+    asyncio.run(scenario())

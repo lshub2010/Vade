@@ -25,6 +25,8 @@ import ssl
 import struct
 import sys
 import time
+import weakref
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -49,6 +51,23 @@ PROTOCOL = "vade/v1"
 HEARTBEAT_S = 10.0
 BACKOFF_MIN = 0.5
 BACKOFF_MAX = 30.0
+
+
+# Only the inbound notification callback can test current-grant provenance.
+# No credentials or strong references to links/tasks; child tasks are excluded.
+_CONFIG_CALL = ContextVar("_CONFIG_CALL", default=None)
+
+
+def in_live_config_grant(app: Any) -> bool:
+    """True only on the receiving task and its original, still-live grant."""
+    mark = _CONFIG_CALL.get()
+    if mark is None:
+        return False
+    client = getattr(app, "_transport", None)
+    return (client is not None and client is mark[0]() and client.app is app
+            and not client._closed.is_set()
+            and mark[1]() is asyncio.current_task() and not app.draining
+            and app._subscription_generation == mark[2] and bool(app._granted_topics))
 
 
 class TransportError(Exception):
@@ -410,6 +429,9 @@ class Client:
                     raise TransportError("PROTOCOL_MISMATCH", "core sent a text frame on the module channel", fatal=True)
                 header = _peek(bytes(wire))
                 if header["type"] == FT_HEARTBEAT:
+                    # An empty heartbeat is still an authenticated transport frame.
+                    # Consume it in order so the next RPC uses the right Noise nonce.
+                    self._noise.open(bytes(wire))
                     continue
                 if header["type"] == FT_REKEY:
                     self._noise.open(bytes(wire))  # advances the receive generation
@@ -455,11 +477,18 @@ class Client:
             else:
                 future.set_result(message.get("result"))
             return
-        task = asyncio.create_task(self._handle_request(message))
+        if (method == "module/config" and "id" not in message
+                and getattr(self.app, "_transport", None) is self
+                and getattr(self.app, "_granted_topics", None)):
+            task = asyncio.create_task(self._handle_request(
+                message, grant_epoch=self.app._subscription_generation
+            ))
+        else:
+            task = asyncio.create_task(self._handle_request(message))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _handle_request(self, message: Mapping[str, Any]) -> None:
+    async def _handle_request(self, message: Mapping[str, Any], *, grant_epoch: int | None = None) -> None:
         method = str(message.get("method"))
         params = message.get("params") or {}
         request_id = message.get("id")
@@ -498,7 +527,14 @@ class Client:
                 revision_int = int(revision)
             except (TypeError, ValueError):
                 revision_int = 0
-            await self.app.dispatch_config(revision_int, params.get("values"))
+            if grant_epoch is None or type(revision) is not int or revision <= 0:
+                await self.app.dispatch_config(revision_int, params.get("values"))
+                return
+            mark = _CONFIG_CALL.set((weakref.ref(self), weakref.ref(asyncio.current_task()), grant_epoch))
+            try:
+                await self.app.dispatch_config(revision_int, params.get("values"))
+            finally:
+                _CONFIG_CALL.reset(mark)
             return
         if method == "events/deliver":
             topic = str(params.get("topic") or "")
@@ -667,6 +703,7 @@ async def serve(app, url: str, *, pair_code: str | None = None) -> int:
                 fingerprint=fingerprint_of(public_key),
             )
             app._transport = client
+            await app._start_event_delivery()
             backoff = BACKOFF_MIN
             attempts = 0
             drain_task = asyncio.create_task(client.wait_closed())
@@ -681,6 +718,7 @@ async def serve(app, url: str, *, pair_code: str | None = None) -> int:
             await client.close()
         finally:
             app._transport = None
+            await app._stop_event_delivery()
 
         if app.draining or (app._stopped is not None and app._stopped.is_set()):
             break

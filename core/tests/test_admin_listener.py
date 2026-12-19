@@ -10,7 +10,7 @@ This module pins behaviour, not pieces:
 * a non-loopback admin bind without TLS refuses to start at all;
 * `setup.token` is generated on first start, rotated on every uninitialised
   start, pinned by `VADE_SETUP_TOKEN`, and removed once `admin.json` exists;
-* the startup banner carries only the mask — never the plaintext token.
+* the banner is masked; only an explicit opt-in adds a separate plaintext line.
 """
 
 from __future__ import annotations
@@ -57,7 +57,8 @@ def _config(tmp_path: Path, *, admin_host: str = "127.0.0.1:0", listen: str = "1
     })
 
 
-def _start_core(tmp_path: Path, *, admin_host: str = "127.0.0.1:0") -> tuple[dict[str, Any], threading.Thread, list[BaseException]]:
+def _start_core(tmp_path: Path, *, admin_host: str = "127.0.0.1:0",
+                print_setup_token: bool = False) -> tuple[dict[str, Any], threading.Thread, list[BaseException]]:
     """Run `_serve` in a worker thread; return once both sockets are bound."""
     import uvicorn
 
@@ -72,7 +73,8 @@ def _start_core(tmp_path: Path, *, admin_host: str = "127.0.0.1:0") -> tuple[dic
 
     def run() -> None:
         try:
-            _serve(app, uvicorn, strict=False, pair_banner=False, on_ready=on_ready)
+            _serve(app, uvicorn, strict=False, pair_banner=False, on_ready=on_ready,
+                   print_setup_token=print_setup_token)
         except BaseException as exc:  # noqa: BLE001 - surfaced by the test
             errors.append(exc)
             event.set()
@@ -232,6 +234,36 @@ def test_setup_banner_prints_the_mask_never_the_token():
     assert "http://127.0.0.1:8444/admin/setup" in text
 
 
+def test_startup_plaintext_requires_the_complete_option():
+    from vade.__main__ import build_parser
+
+    parser = build_parser()
+    assert not parser.parse_args([]).print_setup_token
+    assert parser.parse_args(["--print-setup-token"]).print_setup_token
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--print-setup-to"])
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+@pytest.mark.usefixtures("disposable_process_guard")
+def test_setup_stdout_opt_in_never_changes_banner_logs_or_ready(tmp_path, monkeypatch, capsys, caplog, opt_in):
+    monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
+    ready, thread, errors = _start_core(tmp_path, print_setup_token=opt_in)
+    try:
+        token = setup_token.read_token(tmp_path)
+        assert token is not None
+        masked = setup_token.mask(token)
+        assert ready["setup_token"] == masked
+    finally:
+        _stop_core(ready, thread, errors)
+    streams = capsys.readouterr()
+    exact_line = streams.out.splitlines().count(token) == int(opt_in)
+    no_duplicates = streams.out.count(token) == int(opt_in)
+    no_other_output = token not in streams.err and token not in caplog.text
+    assert exact_line and no_duplicates and no_other_output
+    assert f"setup_token={masked}" in streams.out
+
+
 def test_setup_banner_is_silent_once_initialised():
     out = io.StringIO()
     assert announce_setup_token(None, admin_url="https://127.0.0.1:8444",
@@ -287,6 +319,7 @@ def test_a_sigint_also_stops_every_listener():
 
 
 # --------------------------------------------------- both listeners on one loop
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, monkeypatch):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     ready, thread, errors = _start_core(tmp_path)
@@ -295,14 +328,14 @@ def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, m
         data_port = ready["data_port"]
         assert admin_port != data_port
 
-        health = httpx.get(f"http://127.0.0.1:{admin_port}/admin/api/health", timeout=10)
+        health = httpx.get(f"http://127.0.0.1:{admin_port}/admin/api/health", timeout=10, trust_env=False)
         assert health.status_code == 200, health.text
         assert health.json()["ok"] is True
         # The Host allow-list must have followed the kernel-assigned port; a
         # stale `127.0.0.1:0` would answer 403 ORIGIN_MISMATCH here.
-        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=10).status_code == 200
+        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=10, trust_env=False).status_code == 200
 
-        setup = httpx.get(f"http://127.0.0.1:{admin_port}/admin/setup", timeout=10)
+        setup = httpx.get(f"http://127.0.0.1:{admin_port}/admin/setup", timeout=10, trust_env=False)
         assert setup.status_code == 200
         body = setup.json()
         assert body["setup_required"] is True and body["requires_token"] is False
@@ -318,6 +351,7 @@ def test_serve_starts_a_working_admin_listener_beside_the_data_plane(tmp_path, m
     assert _port_closed(ready["admin_port"]) and _port_closed(ready["data_port"])
 
 
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_initialised_core_does_not_banner_or_keep_a_stale_token(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("VADE_SETUP_TOKEN", raising=False)
     (tmp_path / "admin").mkdir(parents=True)
@@ -327,7 +361,7 @@ def test_initialised_core_does_not_banner_or_keep_a_stale_token(tmp_path, monkey
     ready, thread, errors = _start_core(tmp_path)
     try:
         assert not (tmp_path / "setup.token").exists(), "a token left over after setup must be removed"
-        health = httpx.get(f"http://127.0.0.1:{ready['admin_port']}/admin/api/health", timeout=10)
+        health = httpx.get(f"http://127.0.0.1:{ready['admin_port']}/admin/api/health", timeout=10, trust_env=False)
         assert health.status_code == 200
     finally:
         _stop_core(ready, thread, errors)
@@ -336,14 +370,27 @@ def test_initialised_core_does_not_banner_or_keep_a_stale_token(tmp_path, monkey
 
 
 # ------------------------------------------------------------- real SIGTERM e2e
-def _spawn_core(cwd: Path, data_port: int, admin_port: int) -> subprocess.Popen[str]:
+def _spawn_core(
+    cwd: Path, data_port: int, admin_port: int, *, pause_announcement: bool = False,
+) -> subprocess.Popen[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "core"), str(ROOT / "protocol" / "core" / "python")])
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("VADE_SETUP_TOKEN", None)
+    entry = ["-m", "vade"]
+    if pause_announcement:
+        entry = ["-c", """import sys, time
+from pathlib import Path
+import vade.__main__ as cli
+def pause(*args, **kwargs):
+    # Both listeners are already bound; keep the ready callback in flight.
+    Path("before-banner").touch()
+    time.sleep(0.6)
+cli.announce_pair_code = pause
+raise SystemExit(cli.main(sys.argv[1:]))
+"""]
     return subprocess.Popen(
-        [sys.executable, "-m", "vade",
-         "--bind", f"127.0.0.1:{data_port}",
+        [sys.executable, *entry, "--bind", f"127.0.0.1:{data_port}",
          "--admin-bind", f"127.0.0.1:{admin_port}",
          "--no-pair-banner"],
         cwd=str(cwd), env=env,
@@ -358,7 +405,7 @@ def _wait_for_http(url: str, proc: subprocess.Popen[str], timeout: float = 60.0)
         if proc.poll() is not None:
             raise AssertionError(f"core exited before {url} answered (rc={proc.returncode})")
         try:
-            if httpx.get(url, timeout=1).status_code == 200:
+            if httpx.get(url, timeout=1, trust_env=False).status_code == 200:
                 return
         except httpx.HTTPError:
             pass
@@ -371,10 +418,25 @@ def test_python_m_vade_admin_listener_stops_cleanly_on_sigterm(tmp_path):
     proc = _spawn_core(tmp_path, data_port, admin_port)
     try:
         _wait_for_http(f"http://127.0.0.1:{admin_port}/admin/api/health", proc)
-        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=5).status_code == 200
+        assert httpx.get(f"http://127.0.0.1:{data_port}/healthz", timeout=5, trust_env=False).status_code == 200
+        # HTTP sockets may answer briefly before the announcement. This test
+        # checks the banner as well as healthy shutdown, so wait for the banner.
+        prefix: list[str] = []
+        shown = threading.Event()
+
+        def wait_banner() -> None:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                prefix.append(line)
+                if "setup_token=" in line:
+                    shown.set()
+                    return
+
+        threading.Thread(target=wait_banner, daemon=True).start()
+        assert shown.wait(15), "masked setup banner did not appear"
         proc.terminate()
         assert proc.wait(timeout=30) == 0, "SIGTERM must be a graceful stop for both planes"
-        out = proc.stdout.read() if proc.stdout is not None else ""
+        out = "".join(prefix) + (proc.stdout.read() if proc.stdout is not None else "")
         # The banner exists, is masked, and the real token is not in stdout.
         token = (tmp_path / "data" / "setup.token").read_text(encoding="ascii")
         assert f"setup_token={setup_token.mask(token)}" in out
@@ -384,4 +446,22 @@ def test_python_m_vade_admin_listener_stops_cleanly_on_sigterm(tmp_path):
             proc.kill()
             proc.wait(timeout=10)
 
+    assert _port_closed(data_port) and _port_closed(admin_port)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX SIGTERM")
+def test_sigterm_between_listener_bind_and_ready_banner(tmp_path):
+    data_port, admin_port = _free_port(), _free_port()
+    proc = _spawn_core(tmp_path, data_port, admin_port, pause_announcement=True)
+    try:
+        deadline = time.monotonic() + 20
+        while not (tmp_path / "before-banner").exists():
+            assert proc.poll() is None and time.monotonic() < deadline, "listeners never started"
+            time.sleep(0.01)
+        proc.terminate()
+        assert proc.wait(timeout=30) == 0, "one shared signal owner must stop both listeners"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
     assert _port_closed(data_port) and _port_closed(admin_port)

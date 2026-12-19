@@ -206,3 +206,40 @@ async def test_private_rpc_that_never_returns_is_a_timeout():
     client._reply_error = reply_error
     await client._handle_request({"id": 4, "method": "memory/admin_list", "params": {}})
     assert errors and errors[-1][1] == "TIMEOUT"
+
+
+async def test_received_heartbeat_is_authenticated_before_next_rpc():
+    """The authenticated empty frame advances the same receive stream as RPC."""
+    from unittest.mock import Mock
+
+    from vade_sdk.transport import FT_HEARTBEAT, FT_RPC
+
+    def received(kind, seq):
+        header = bytearray(_frame(kind, b"ciphertext"))
+        header[12:20] = seq.to_bytes(8, "big")
+        return bytes(header)
+
+    heartbeat = received(FT_HEARTBEAT, 1)
+    rpc = received(FT_RPC, 2)
+    stream = iter((heartbeat, rpc))
+    calls = []
+
+    class Socket:
+        async def recv(self):
+            try:
+                return next(stream)
+            except StopIteration:
+                raise EOFError from None
+
+    class Noise:
+        def open(self, wire):
+            calls.append(wire)
+            return b"" if wire == heartbeat else b'{"jsonrpc":"2.0","method":"after"}'
+
+    c = Client(Mock(), "ws://127.0.0.1", Socket(), Noise())
+    dispatched = []
+    c._dispatch = dispatched.append
+    await c._read_loop()
+
+    assert calls == [heartbeat, rpc]
+    assert dispatched == [{"jsonrpc": "2.0", "method": "after"}]

@@ -18,6 +18,7 @@ on:
       # 不要收窄成 `v*`：那会连 `v1`、`vault` 这种 tag 一起触发。
       - "v*.*.*"
       - "v*.*.*-*"
+      - "!v0.8.0-beta.1"
       - "!v0.8.0-beta"  # reviewed artifacts only; never use the legacy publisher
   workflow_dispatch:
     inputs:
@@ -33,7 +34,7 @@ concurrency:
   # Actions folds case and replaces pending runs even when cancel-in-progress is
   # false. Never queue a refused beta request in a legacy/promotion group.
   group: >-
-    ${{ ((contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || (github.event_name == 'workflow_dispatch' && inputs.tag == ''))
+    ${{ ((contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta","v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == ''))
     && format('reserved-v080-legacy-core-{0}', github.run_id))
     || format('release-{0}', github.event.release.tag_name || inputs.tag || github.ref_name) }}
   cancel-in-progress: false
@@ -53,9 +54,11 @@ jobs:
         env:
           TARGET: ${{ inputs.tag || github.ref_name }}
           REQUESTED_TAG: ${{ inputs.tag }}
-          IS_RESERVED: ${{ (contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) }}
+          IS_RESERVED: ${{ (contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta","v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) }}
         run: |
           set -euo pipefail
+          case "${TARGET,,}" in v0.8.0-beta.1|refs/tags/v0.8.0-beta.1) exit 1 ;; esac
+          [[ "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta.1 ]]
           reserved=v0.8.0-beta
           # Match the case-insensitive scheduler reservation. Fail closed if
           # the scheduler classification is missing or disagrees with this gate.

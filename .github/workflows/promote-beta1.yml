@@ -110,5 +110,5 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 tools/beta_release.py --tag v0.8.0-beta.1 verify-tags approved "$EXPECTED" "$GITHUB_SHA"
-          gh release create v0.8.0-beta.1 --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+          gh release create v0.8.0-beta.1 --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
             --title 'Vade v0.8.0-beta.1' --notes-file docs/release/v0.8.0-beta.1.md approved/*

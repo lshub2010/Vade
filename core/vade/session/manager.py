@@ -712,6 +712,25 @@ class SessionLog:
         self.store.set_session_model(session_id, model_id)
         return self.resolve_model(session_id)
 
+    def reasoning_state(self, session_id: str) -> dict[str, Any]:
+        from ..llm.reasoning import options
+
+        selection = self.resolve_model(session_id)
+        if selection is None:
+            raise VadeError("UNAVAILABLE", "the model catalog is not wired")
+        model = selection.effective.id if selection.resolved and selection.effective else None
+        choices = options(self.models.config, model)
+        effort = self.store.get_reasoning(session_id, model) if choices else None
+        return {"session_id": session_id, "model_id": model, "options": list(choices),
+                "effort": effort if effort in choices else None, "effective_at": "next_turn"}
+
+    def _dequeue_effort(self, session_id: str, model_id: str | None) -> str | None:
+        from ..llm.reasoning import options
+
+        choices = options(self.models.config, model_id)
+        effort = self.store.get_reasoning(session_id, model_id) if choices else None
+        return effort if effort in choices else None
+
     def _resolve_turn_model(self, turn: Turn) -> tuple[str | None, str | None]:
         """Turn-dequeue resolution hook (§5.3).
 
@@ -1706,6 +1725,7 @@ class SessionLog:
                 cancel_clear_hook=self._cancel_clear_hook,
                 max_pending=self._max_pending,
                 resolve_model=self._resolve_turn_model if self.models is not None else None,
+                resolve_effort=self._dequeue_effort if self.models is not None else None,
                 pre_terminal_hook=self._turn_ending(session_id),
                 partial_provider=self.partial_text,
             )

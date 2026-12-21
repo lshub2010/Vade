@@ -643,7 +643,7 @@ def test_rpc_schema_and_handlers_agree_on_the_ten_methods():
     # owned 1.9.0; f15 deliberately does not bump it (no field removed, no method
     # added). The TEN_METHODS assertions below are the real subject of this test
     # and did not move.
-    assert rpc_data["version"] == "1.16.0"  # C-05 head; existing append versions pinned separately
+    assert rpc_data["version"] == "1.17.0"  # C-05 head; existing append versions pinned separately
     ui = rpc_data["directions"]["ui_to_core"]
     registered = set(SessionRPC(None).handlers())
     for name in TEN_METHODS:

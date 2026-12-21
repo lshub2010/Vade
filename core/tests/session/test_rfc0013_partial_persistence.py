@@ -486,5 +486,5 @@ def test_rpc_json_documents_the_partial_field():
     # 1.8.0; RFC-0018 (module/config) owns 1.9.0. Assert against whoever last
     # appended, so this test keeps guarding the real invariant ("RFC-0013 adds
     # no top-level bump") instead of a stale number.
-    assert data["version"] == "1.16.0"  # C-05 head; existing append versions pinned separately
+    assert data["version"] == "1.17.0"  # C-05 head; existing append versions pinned separately
     assert data["x-vade"]["appends"][0]["rewrites"] == "none"

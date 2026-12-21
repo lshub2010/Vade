@@ -116,6 +116,7 @@ from .models import (
 )
 from .search import LIMIT_DEFAULT, SearchHit, escape_like, find_ascii_ci, make_snippet
 from .store import UNSET, SessionStore
+from .workspaces import SCHEMA as WORKSPACE_SCHEMA
 
 __all__ = ["SQLiteStore", "WAL_CHECKPOINT_BYTES"]
 
@@ -237,6 +238,8 @@ _APPENDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     #: defaults; `updated_at` is backfilled to `created_at` right after the
     #: ALTERs (below), so pre-RFC sessions sort by their last-known activity.
     "sessions": (
+        ("reasoning_model", "TEXT"),
+        ("reasoning_effort", "TEXT"),
         ("group_id", "TEXT"),
         ("icon", "TEXT"),
         ("color", "TEXT"),
@@ -399,7 +402,7 @@ class SQLiteStore(SessionStore):
             # WAL-only: on log restart (after a completed checkpoint) the writer
             # truncates the sidecar instead of leaving it at its high-water mark.
             self._conn.execute("PRAGMA journal_size_limit=0")
-            self._conn.executescript(_SCHEMA)
+            self._conn.executescript(_SCHEMA + WORKSPACE_SCHEMA)
             # RFC-0005 §5.3: two nullable columns, added idempotently so an
             # existing sessions.db keeps working (PRAGMA first, ALTER only when
             # the column is really missing). NULL = "no override".
@@ -465,6 +468,10 @@ class SQLiteStore(SessionStore):
     def _message_columns(self) -> set[str]:
         rows = self._conn.execute("PRAGMA table_info(messages)").fetchall()
         return {str(row[1]) for row in rows}
+
+    def workspace_transaction(self):
+        """Use the session database so membership and document capture are atomic."""
+        return self._transaction()
 
     # ------------------------------------------------------------------ txn
     @contextmanager
@@ -1084,10 +1091,27 @@ class SQLiteStore(SessionStore):
         """Persist (or clear, with None) the session-level model override."""
         with self._lock:
             cursor = self._conn.execute(
-                "UPDATE sessions SET model_id=? WHERE id=?", (model_id, sess_id)
+                "UPDATE sessions SET model_id=?, reasoning_model=NULL, reasoning_effort=NULL WHERE id=?", (model_id, sess_id)
             )
             if cursor.rowcount == 0:
                 raise VadeError("NOT_FOUND", f"session {sess_id!r} does not exist")
+
+    def get_reasoning(self, sess_id: str, model_id: str | None) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT reasoning_effort FROM sessions WHERE id=? AND reasoning_model=?",
+                (sess_id, model_id),
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_reasoning(self, sess_id: str, model_id: str, effort: str | None) -> None:
+        with self._lock:
+            updated = self._conn.execute(
+                "UPDATE sessions SET reasoning_model=?, reasoning_effort=? WHERE id=? AND state='open'",
+                (model_id if effort is not None else None, effort, sess_id),
+            )
+            if updated.rowcount != 1:
+                raise VadeError("READ_ONLY_SESSION", "session is not writable")
 
     def close_session(self, sess_id: str) -> None:
         with self._lock:
@@ -1250,6 +1274,9 @@ class SQLiteStore(SessionStore):
     def delete_session(self, sess_id: str) -> None:
         """RFC-0010 §8.2: hard-delete every row of one session, atomically."""
         with self._transaction() as conn:
+            conn.execute("DELETE FROM ws_documents WHERE session_id=?", (sess_id,))
+            conn.execute("DELETE FROM ws_members WHERE session_id=?", (sess_id,))
+            conn.execute("DELETE FROM ws_origins WHERE session_id=?", (sess_id,))
             conn.execute("DELETE FROM messages WHERE session_id=?", (sess_id,))
             conn.execute("DELETE FROM turns WHERE session_id=?", (sess_id,))
             conn.execute("DELETE FROM events WHERE session_id=?", (sess_id,))

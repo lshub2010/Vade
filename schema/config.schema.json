@@ -785,7 +785,7 @@
           "x-vade": {
             "apply": "restart",
             "owner": "C3",
-            "note": "v1 is closed: subagent/message answers UNSUPPORTED (§6.4)."
+            "note": "Off by default. A live paired UI may queue a text turn for an active task with an open child session (§6.4)."
           }
         }
       }

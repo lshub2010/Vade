@@ -171,3 +171,76 @@ def test_install_publishes_the_four_handlers():
     app2.session = log
     tasks_package.install(app2)
     assert log.tasks is app2.tasks, "install() wires the log for snapshot/interrupt"
+
+
+def test_installed_message_uses_real_child_queue_and_current_pairing():
+    import hashlib
+    from types import SimpleNamespace
+    from vade.tasks import install
+
+    async def scenario():
+        seen = []
+
+        async def run(turn, content):
+            from vade.loop.engine import TurnOutcome
+            seen.append((turn.session_id, turn.id, content))
+            return TurnOutcome(assistant_text="ok")
+
+        log = make_log(executor=run)
+        parent, child = log.create_session(), log.create_session()
+        app = install(SimpleNamespace(session=log, config={"tasks.subagent_message": True}, session_handlers={}))
+        task = await app.tasks.spawn(kind="subagent", name="research", session_id=parent.id,
+                                     child_session_id=child.id)
+        send = app.session_handlers["subagent/message"]
+        conn = FakeConnection()
+        conn.auth_mode = "browser_session"
+        conn.browser_session = conn.csrf_required = True
+        conn.browser_ui_live = lambda: True
+        conn.csrf_hash = hashlib.sha256(b"fixture").hexdigest()
+        params = {"task_id": task.task_id, "text": "additional context", "csrf": "fixture"}
+        with pytest.raises(VadeError) as stale:
+            await send(conn, {**params, "csrf": "wrong"})
+        assert stale.value.code == "ORIGIN_MISMATCH"
+        result = await send(conn, params)
+        assert result["ok"] and result["delivery"] == "queued"
+        from .helpers import wait_until
+        await wait_until(lambda: bool(seen))
+        assert len(seen) == 1 and seen[0][:2] == (child.id, result["turn_id"])
+        assert seen[0][2][0]["text"] == "additional context"
+        conn.browser_ui_live = lambda: False
+        with pytest.raises(VadeError) as gone:
+            await send(conn, params)
+        assert gone.value.code == "PERMISSION_DENIED"
+
+    asyncio.run(scenario())
+
+
+def test_message_rechecks_device_at_commit_and_rejects_ended_task():
+    async def scenario():
+        log = make_log()
+        parent, child = log.create_session(), log.create_session()
+        registry = make_registry(log, subagent_message=True)
+        rpc = TaskRPC(registry, session_log=log)
+        task = await registry.spawn(kind="subagent", name="helper", session_id=parent.id,
+                                    child_session_id=child.id)
+        conn = FakeConnection()
+        conn.auth_mode = "device_key"
+        conn.native_ui_live = lambda: True
+        payload = {"task_id": task.task_id, "text": "hello"}
+        original = log.submit
+
+        async def replace_device(*args, **kwargs):
+            conn.device_id = "different-device"
+            return await original(*args, **kwargs)
+
+        log.submit = replace_device
+        with pytest.raises(VadeError) as stale:
+            await rpc.subagent_message(conn, payload)
+        assert stale.value.code == "READ_ONLY_SESSION"
+        log.submit = original
+        await registry.cancel(task.task_id)
+        with pytest.raises(VadeError) as cancelled:
+            await rpc.subagent_message(conn, payload)
+        assert cancelled.value.code == "INVALID_ARGUMENT"
+
+    asyncio.run(scenario())

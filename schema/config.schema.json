@@ -785,7 +785,7 @@
           "x-vade": {
             "apply": "restart",
             "owner": "C3",
-            "note": "v1 is closed: subagent/message answers UNSUPPORTED (§6.4)."
+            "note": "Off by default. A live paired UI may queue a text turn for an active task with an open child session (§6.4)."
           }
         }
       }
@@ -1349,6 +1349,21 @@
             "apply": "hot",
             "owner": "C3",
             "note": "RFC-0005 §7.5. Global default as a full `<provider>/<model>` id; empty = manifest priority decides. Resolved per turn, so pointing at a not-yet-registered module is not a startup error."
+          }
+        },
+        "reasoning_efforts_by_model": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "array",
+            "items": {"type":"string", "enum":["none","minimal","low","medium","high","xhigh","max"]},
+            "maxItems": 7,
+            "uniqueItems": true
+          },
+          "x-vade": {
+            "apply": "restart",
+            "owner": "C3",
+            "note": "Optional operator-verified Chat Completions reasoning choices keyed by exact builtin/model ID for this endpoint. Empty means no advertised capability."
           }
         },
         "capabilities": {

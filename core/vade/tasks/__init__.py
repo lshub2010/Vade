@@ -48,7 +48,7 @@ def install(app: Any) -> Any:
         # one way, so `session` still works with the tasks component absent.
         log.tasks = registry
 
-    rpc = TaskRPC(registry)
+    rpc = TaskRPC(registry, session_log=log)
     app.task_rpc = rpc
     handlers = getattr(app, "session_handlers", None)
     if isinstance(handlers, dict):

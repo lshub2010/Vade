@@ -1,6 +1,6 @@
 {
   "id": "C-05",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "status": "frozen",
   "frozen_at": "2026-11-14",
   "owner": "C2",
@@ -320,6 +320,36 @@
           "Named writable UI attachment only. Each marked plain text submit rechecks the active attachment and identity; browser pages require the same-origin CSRF proof. No implicit retries or grants to legacy peers."
         ],
         "rewrites": "none"
+      },
+      {
+        "contract": "C-05",
+        "version": "1.17.0",
+        "owner": "C2/C3",
+        "doc": "docs/preview/workspace-client.md",
+        "adds": [
+          "session/reasoning.get",
+          "session/reasoning.set",
+          "workspace/list",
+          "workspace/create",
+          "workspace/select",
+          "workspace/sessions.add",
+          "workspace/sessions.list",
+          "workspace/artifacts.list",
+          "workspace/artifacts.save",
+          "workspace/artifacts.get"
+        ],
+        "fields": {
+          "ui/attach": [
+            "params.workspace_id",
+            "result.workspace_id",
+            "params.workspace_shared_origin_v1",
+            "result.workspace_shared_origin_v1"
+          ]
+        },
+        "notes": [
+          "Device-private collections of already-shared chats; opt-in creator attribution, explicit membership and committed-text save. No filesystem or authority expansion."
+        ],
+        "rewrites": "none"
       }
     ],
     "rfc0005_append": {
@@ -619,6 +649,8 @@
           "session_id": "string|null",
           "last_seq": "int|null",
           "quote_v1": "optional; literal true requests structured quote parts for this live sink",
+          "workspace_id": "optional; active collection id for named attach only",
+          "workspace_shared_origin_v1": "optional; literal true requests verified origin of an explicitly shared conversation",
           "text_outbox_v1": "optional; literal true requests a write check on this named UI attachment only",
           "queued_user_v1": "optional; literal true requests live turn.queued user messages for this authenticated UI sink",
           "native_approval_v1": "optional; literal true requests a fresh snapshot and lease for this named session on an enrolled native IK connection"
@@ -628,6 +660,8 @@
           "from_seq": "int",
           "snapshot": "object|null",
           "quote_v1": "optional; literal true only when negotiated, absent otherwise",
+          "workspace_id": "optional; verified active collection id for named member",
+          "workspace_shared_origin_v1": "optional; literal true only if the current device created the attributed shared conversation",
           "text_outbox_v1": "optional; literal true only on a negotiated writable named UI attachment; false denies; absent never enables replay",
           "queued_user_v1": "optional; literal true only when negotiated, absent otherwise",
           "native_approval_v1": "optional; literal true only when negotiated, absent otherwise",
@@ -912,6 +946,16 @@
         "errors": ["UNAVAILABLE", "INTERNAL"],
         "notes": "0.0.3 discovery (C-05 1.8.0). Asks the builtin upstream `GET {base_url}/models` and appends every returned id to `model/list` as `builtin/<upstream-id>` (`display_name` = the upstream id; capability fields stay `null` — nothing is inferred from a model name). Discoverable only when `llm.provider` is `builtin`/`openai`/`openai_compatible` AND `llm.base_url` is non-empty; any other mode answers UNAVAILABLE (`data.reason=\"not_discoverable\"`) because a module declares its own list and core does not probe it. The last good list is persisted in `core.data_dir/models_discovered.json` (0600, ids and timestamp only; no key or base_url) and replaced ONLY on success: a failed/timed-out/gated upstream answers UNAVAILABLE (`data.reason=\"upstream_error\"`, message carries the cause) and KEEPS the last good list — the client must show the failure and must NOT clear its picker, because an empty list would read as 'the upstream has no models'. `cached=true` means this call was answered from the 2 s cooldown instead of the upstream (a refresh button is not a request amplifier). A successful discovery bumps `revision`; the client re-pulls `model/list` (or uses `if_revision`) to pick up the new entries, and those entries are selectable through `session/model.set` like any other. `params` is exactly `{}` on purpose: the catalog is a process-level fact, never a caller-supplied session. Read-only viewers may call it (no READ_ONLY_SESSION: it refreshes a bounded, derived cache; the file is not authoritative user state). A core without this method answers C-04 NOT_FOUND with an `unknown method` message (JSON-RPC -32601 is the standard form for an unregistered method, which clients should recognize); the client then hides/grays the refresh control."
       },
+      "session/reasoning.get": {
+        "params": {"session_id":"string"},
+        "result": {"session_id":"string", "model_id":"string|null", "options":"string[]", "effort":"string|null", "effective_at":"next_turn"},
+        "errors": ["INVALID_ARGUMENT", "NOT_FOUND", "PERMISSION_DENIED", "UNAVAILABLE"]
+      },
+      "session/reasoning.set": {
+        "params": {"session_id":"string", "model_id":"string", "effort":"string|null"},
+        "result": {"session_id":"string", "model_id":"string|null", "options":"string[]", "effort":"string|null", "effective_at":"next_turn"},
+        "errors": ["INVALID_ARGUMENT", "NOT_FOUND", "PERMISSION_DENIED", "READ_ONLY_SESSION", "ORIGIN_MISMATCH", "UNAVAILABLE"]
+      },
       "session/model.get": {
         "params": {"session_id": "string"},
         "result": {"model_id": "string|null", "source": "session|global|priority|none", "resolved": "bool", "effective": "object|null", "global_default": "string|null", "reason": "string|null"},
@@ -923,6 +967,46 @@
         "result": {"model_id": "string|null", "source": "session|global|priority|none", "effective_at": "next_turn"},
         "errors": ["INVALID_ARGUMENT", "NOT_FOUND", "UNAVAILABLE", "READ_ONLY_SESSION"],
         "notes": "RFC-0005 append. `model_id: null` clears the override and falls back to the global default / priority; the returned `source` is the source AFTER clearing. Validation: must appear in the current model/list and be available=true — malformed id -> INVALID_ARGUMENT, unknown id -> NOT_FOUND (data.reason=\"unknown_model\"), known but no healthy instance -> UNAVAILABLE (data.reason=\"model_unavailable\"). A write: an explicitly read-only session gets READ_ONLY_SESSION (get and list stay readable). Takes effect at the next turn's dequeue, so a queued turn that has not started uses the new model and a running turn finishes on the old one; it never touches the queue, never rebuilds the session."
+      },
+      "workspace/list": {
+        "params": {},
+        "result": {"workspaces": [{"workspace_id": "opaque id", "title": "string"}], "active_workspace_id": "opaque id|null"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE"]
+      },
+      "workspace/create": {
+        "params": {"title": "bounded nonblank label"},
+        "result": {"workspace_id": "opaque id"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE", "READ_ONLY_SESSION", "ORIGIN_MISMATCH", "OVERLOADED"]
+      },
+      "workspace/select": {
+        "params": {"workspace_id": "owned id"},
+        "result": {"workspace_id": "opaque id"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE", "READ_ONLY_SESSION", "ORIGIN_MISMATCH", "OVERLOADED"]
+      },
+      "workspace/sessions.add": {
+        "params": {"workspace_id": "active workspace id", "session_id": "attached shared chat id"},
+        "result": {"workspace_id": "active workspace id", "session_id": "shared chat id"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE", "READ_ONLY_SESSION", "ORIGIN_MISMATCH", "OVERLOADED"]
+      },
+      "workspace/sessions.list": {
+        "params": {"workspace_id": "active workspace id", "limit": "optional integer 1..50", "offset": "optional integer 0..10000"},
+        "result": {"workspace_id": "active workspace id", "sessions": [{"session_id": "opaque id", "title": "string"}], "has_more": "bool"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE"]
+      },
+      "workspace/artifacts.list": {
+        "params": {"workspace_id": "active workspace id", "limit": "optional integer 1..50", "offset": "optional integer 0..10000"},
+        "result": {"workspace_id": "active workspace id", "artifacts": [{"artifact_id": "opaque id", "kind": "document", "title": "string"}], "has_more": "bool"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE"]
+      },
+      "workspace/artifacts.save": {
+        "params": {"workspace_id": "active workspace id", "session_id": "attached shared chat id", "message_id": "committed assistant message id", "title": "bounded label"},
+        "result": {"workspace_id": "active workspace id", "artifact_id": "opaque id"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE", "READ_ONLY_SESSION", "ORIGIN_MISMATCH", "OVERLOADED", "PAYLOAD_TOO_LARGE"]
+      },
+      "workspace/artifacts.get": {
+        "params": {"workspace_id": "active workspace id", "artifact_id": "opaque id"},
+        "result": {"workspace_id": "active workspace id", "artifact_id": "opaque id", "kind": "document", "title": "string", "content": "inert document text: at most 16384 UTF-8 bytes"},
+        "errors": ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND", "UNAVAILABLE"]
       },
       "session/usage.get": {
         "params": {"session_id": "string"},

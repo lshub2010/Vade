@@ -279,6 +279,8 @@ class Turn:
     #: so `regenerate` cannot rebuild the rest yet and must refuse instead of
     #: silently dropping an attachment. Empty for a text-only turn.
     user_parts: tuple[str, ...] = ()
+    # Immutable runtime snapshot for this turn; session preference is persisted.
+    reasoning_effort: str | None = None
 
     def with_state(self, state: TurnState, **changes: Any) -> "Turn":
         return replace(self, state=state, **changes)

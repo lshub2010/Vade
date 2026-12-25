@@ -82,7 +82,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "schema"
 # Exact head pins are shared by every historical gate. Append-block versions
 # remain independently pinned to the RFC that introduced each change.
-RPC_HEAD = "1.16.0"
+RPC_HEAD = "1.17.0"
 EVENTS_HEAD = "2.4.0"
 CONTRACTS = ROOT / "docs" / "agents" / "01-contracts.md"
 ERROR_RS = ROOT / "protocol" / "core" / "src" / "error.rs"

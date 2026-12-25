@@ -52,6 +52,7 @@ class TurnQueue:
         max_pending: int = 100,
         clock: Callable[[], int] = now_ms,
         resolve_model: Callable[[Turn], tuple[str | None, str | None]] | None = None,
+        resolve_effort: Callable[[str, str | None], str | None] | None = None,
         pre_terminal_hook: Callable[[str, TurnState, "str | None"], Awaitable[Any]] | None = None,
         partial_provider: Callable[[str], str] | None = None,
     ) -> None:
@@ -69,6 +70,7 @@ class TurnQueue:
         #: running turn keeps the model it started with. `None` = no resolver
         #: installed (unit tests and an unwired core keep the old behaviour).
         self._resolve_model = resolve_model
+        self._resolve_effort = resolve_effort
         #: RFC-0006 §4.2: reads the text already streamed for a turn so an
         #: interrupt can persist it. A callable, not a back-reference to the
         #: engine, keeps the queue free of loop-level state.
@@ -348,6 +350,7 @@ class TurnQueue:
         if self._resolve_model is not None:
             try:
                 model_id, model_source = self._resolve_model(turn)
+                effort = self._resolve_effort(turn.session_id, model_id) if self._resolve_effort else None
             except VadeError as exc:
                 # A dangling explicit selection must fail loudly, never quietly
                 # fall back to another model (§5.2 row 1 / A11).
@@ -365,7 +368,7 @@ class TurnQueue:
                     data={"reason": reason} if reason else None,
                 )
                 return
-            turn = turn.with_state(TurnState.RUNNING, model_id=model_id)
+            turn = turn.with_state(TurnState.RUNNING, model_id=model_id, reasoning_effort=effort)
         item = item.with_turn(turn)
         self._running = item
         self._save_turn(self.session_id, turn)

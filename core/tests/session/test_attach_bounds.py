@@ -985,7 +985,7 @@ def test_rpc_json_keeps_the_snapshot_contract_compliant():
 
     root = Path(__file__).resolve().parents[3]
     rpc = json.loads((root / "schema" / "rpc.json").read_text(encoding="utf-8"))
-    assert rpc["version"] == "1.16.0"  # C-05 head; existing append versions pinned separately
+    assert rpc["version"] == "1.17.0"  # C-05 head; existing append versions pinned separately
     assert not [
         block for block in rpc["x-vade"]["appends"]
         if "f15-snapshot-contract" in str(block.get("doc") or "")

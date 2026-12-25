@@ -23,6 +23,7 @@ from ..transport.connection import RpcError
 from .manager import SessionLog
 from .search import LIMIT_DEFAULT, LIMIT_MAX
 from .store import UNSET
+from .workspaces import Workspaces, WRITE as WORKSPACE_WRITES, require_proof as workspace_proof, live_owner as workspace_owner
 
 __all__ = ["SessionRPC", "ConnectionSink", "WRITE_METHODS", "CSRF_PARAM"]
 
@@ -38,12 +39,13 @@ __all__ = ["SessionRPC", "ConnectionSink", "WRITE_METHODS", "CSRF_PARAM"]
 #: non-authoritative cache (`models_discovered.json`) so a selected upstream id
 #: survives restart; it is bounded by the 2 s cooldown and does not change the
 #: user's session/model data, so read-only viewers may refresh it.
-WRITE_METHODS: frozenset[str] = frozenset({
+WRITE_METHODS: frozenset[str] = WORKSPACE_WRITES | frozenset({
     "ui/submit",
     "ui/interrupt",
     "ui/queue.cancel",
     "approval/decide",
     "session/model.set",
+    "session/reasoning.set",
     "session/rename",
     "session/pin",
     "session/archive",
@@ -157,6 +159,7 @@ class SessionRPC:
     def __init__(self, log: SessionLog, approval: Callable[[], Any] | None = None,
                  input_port: Callable[[], Any] | None = None) -> None:
         self.log = log
+        self.workspaces = Workspaces(self)
         self._approval = approval or (lambda: None)
         #: RFC-0008: resolved lazily for the same reason `approval` is — the
         #: ask-user component may install before or after the session component.
@@ -181,7 +184,14 @@ class SessionRPC:
                     # The submit handler checks the marked proof before the usual
                     # CSRF verifier removes it and binds this exact sink to commit.
                     return await self.ui_submit(connection, arguments)
-                self._require_csrf(connection, arguments, mandatory=method == "session/close")
+                if method in WORKSPACE_WRITES:
+                    workspace_proof(connection, arguments)
+                if method == "session/reasoning.set":
+                    if getattr(connection, "auth_mode", None) == "browser_session":
+                        self._require_current_csrf(connection, arguments)
+                    arguments.pop(CSRF_PARAM, None)
+                else:
+                    self._require_csrf(connection, arguments, mandatory=method == "session/close")
             return await handler(connection, arguments)
         except VadeError as exc:
             # `data` is part of C-04's envelope (`error.data.field`); dropping
@@ -208,6 +218,8 @@ class SessionRPC:
             # provider. Read-only for the caller: it refreshes a derived, persisted
             # cache, so a read-only viewer may look at the real list too.
             "model/discover": self.model_discover,
+            "session/reasoning.get": self.session_reasoning_get,
+            "session/reasoning.set": self.session_reasoning_set,
             "session/model.get": self.session_model_get,
             "session/model.set": self.session_model_set,
             "session/usage.get": self.session_usage_get,
@@ -221,6 +233,7 @@ class SessionRPC:
             "turn/input": self.turn_input,
             "turn/input.cancel": self.turn_input_cancel,
             # RFC-0010 §5 (C-05 1.3.0): session metadata — list / verbs / groups.
+            **self.workspaces.handlers(),
             "session/list": self.session_list,
             "session/rename": self.session_rename,
             "session/pin": self.session_pin,
@@ -252,6 +265,18 @@ class SessionRPC:
             # it comes from.
             self._require_writable(connection)
             self._require_csrf(connection, dict(params))
+        # A collection is private to the paired device. The source chat remains
+        # a normal shared Core conversation and is never implicitly claimed.
+        wants_origin = params.get("workspace_shared_origin_v1") is True
+        created_shared = session_id is None
+        origin_owner = workspace_owner(connection) if wants_origin else None
+        if wants_origin and created_shared:
+            workspace_proof(connection, params)
+            # Check store support before creating a shared chat.
+            _ = self.workspaces.store
+        scoped = "workspace_id" in params
+        if scoped:
+            session_id = self.workspaces.attach(connection, params, session_id)
         if session_id is not None:
             # A second attach for the same (connection, session) used to leave
             # the first SinkWorker registered: it kept delivering every event
@@ -290,6 +315,11 @@ class SessionRPC:
             bind(result.session_id, partial(self._retire_sink, connection_key,
                                             result.session_id, expected=result.sink_id))
         response = {"session_id": result.session_id, "from_seq": result.from_seq, "snapshot": result.snapshot}
+        if wants_origin and self.workspaces.resolve_origin(
+                connection, result.session_id, created=created_shared, original_owner=origin_owner):
+            response["workspace_shared_origin_v1"] = True
+        if scoped:
+            response["workspace_id"] = params["workspace_id"]
         if result.snapshot is not None:
             sink.project_snapshot(result.snapshot)
             if native and self.native_binding(connection, result.session_id) is sink.binding:
@@ -643,6 +673,50 @@ class SessionRPC:
             "discovered_at": getattr(resolver, "discovered_at", None),
             "cached": int(getattr(resolver, "discovery_generation", 0) or 0) == before,
         }
+
+    @staticmethod
+    def _require_current_csrf(connection: Any, params: Mapping[str, Any]) -> None:
+        # Unlike legacy cached frame checks, each browser write proves the current pairing.
+        token = params.get(CSRF_PARAM)
+        expected = getattr(connection, "csrf_hash", None)
+        if (not isinstance(token, str) or not token or not isinstance(expected, str)
+                or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected)):
+            raise VadeError("ORIGIN_MISMATCH", "this write needs the session's current CSRF proof")
+
+    def _reasoning_session(self, connection: Any, params: Mapping[str, Any]) -> str:
+        sid = params.get("session_id")
+        if not isinstance(sid, str) or not sid:
+            raise VadeError("INVALID_ARGUMENT", "session_id is required")
+        browser_live = getattr(connection, "browser_ui_live", None)
+        verified = (_live_native(connection) or
+                    (getattr(connection, "auth_mode", None) == "browser_session" and
+                     getattr(connection, "browser_session", False) is True and
+                     bool(getattr(connection, "device_id", None)) and
+                     callable(browser_live) and browser_live() is True))
+        if not verified or self._active_sink(connection, sid) is None:
+            raise VadeError("PERMISSION_DENIED", "a current UI session attachment is required")
+        return sid
+
+    async def session_reasoning_get(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        return self.log.reasoning_state(self._reasoning_session(connection, params))
+
+    async def session_reasoning_set(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        sid = self._reasoning_session(connection, params)
+        if not self._outbox_writable(connection, sid):
+            raise VadeError("PERMISSION_DENIED", "a live writable UI attachment is required")
+        state = self.log.reasoning_state(sid)
+        model, effort = params.get("model_id"), params.get("effort")
+        if not isinstance(model, str) or "effort" not in params:
+            raise VadeError("INVALID_ARGUMENT", "expected model_id and effort (null clears)")
+        if model != state["model_id"]:
+            raise VadeError("UNAVAILABLE", "effective model changed", data={"reason": "model_changed"})
+        if not state["options"]:
+            raise VadeError("UNAVAILABLE", "model has no declared reasoning controls")
+        if effort is not None and (not isinstance(effort, str) or effort not in state["options"]):
+            raise VadeError("INVALID_ARGUMENT", "effort not supported by the selected model")
+        # No suspension between checking the live attachment/model and writing.
+        self.log.store.set_reasoning(sid, model, effort)
+        return {**state, "effort": effort}
 
     async def session_model_get(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         session_id = params.get("session_id")

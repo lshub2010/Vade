@@ -320,7 +320,7 @@ class LoopEngine:
                 # RFC-0008 §14: core-owned tools are appended after the frozen
                 # module table, so their position never shifts a module entry.
                 tools.extend(self.builtins.schemas())
-            stream = self._chat(messages, tools, turn.model_id, attribution)
+            stream = self._chat(messages, tools, turn.model_id, attribution, getattr(turn, "reasoning_effort", None))
             try:
                 async for delta in stream:
                     # A provider whose `chat()` swallows the cancellation (or answers
@@ -783,6 +783,7 @@ class LoopEngine:
         tools: Sequence[Mapping[str, Any]],
         model_id: str | None,
         attribution: dict[str, Any],
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[Any]:
         """One provider call, with the RFC-0005 append applied by capability.
 
@@ -803,6 +804,10 @@ class LoopEngine:
             kwargs["model"] = model_id
         if "attribution" in params:
             kwargs["attribution"] = attribution
+        if reasoning_effort is not None:
+            if "reasoning_effort" not in params:
+                raise VadeError("UNAVAILABLE", "provider cannot apply the selected reasoning effort")
+            kwargs["reasoning_effort"] = reasoning_effort
         return fn(messages, **kwargs)
 
     def _audit_llm_call(

@@ -164,7 +164,7 @@ class TurnQueue:
             self._finalized.popitem(last=False)
 
     def enqueue(self, turn: Turn, content: Sequence[Mapping[str, Any]], *,
-                claim: int | None = None) -> int:
+                claim: int | None = None, can_start: Callable[[], bool] | None = None) -> int:
         """Insert `turn`; `claim` is the slot `claim()` already reserved for it.
 
         With a claim the capacity decision was already made (and taken), so this
@@ -180,7 +180,8 @@ class TurnQueue:
                 )
         elif len(self._pending) + len(self._claims) >= self._max_pending:
             raise VadeError("OVERLOADED", f"queue is full ({self._max_pending} pending turns)")
-        item = QueueItem(turn=turn, content=tuple(dict(b) for b in content), enqueued_at=self._clock())
+        item = QueueItem(turn=turn, content=tuple(dict(b) for b in content),
+                         enqueued_at=self._clock(), can_start=can_start)
         self._pending.append(item)
         return len(self._pending)
 
@@ -342,7 +343,21 @@ class TurnQueue:
         `_finalize` owns the release (it is the only writer), and it keeps the
         id in the bounded `_finalized` FIFO so late finishers stay refused.
         """
+        if item.can_start is not None and not item.can_start():
+            await self._finalize(
+                item.turn, TurnState.CANCELLED,
+                {"turn_id": item.turn_id, "by": "system", "state": TurnState.CANCELLED.value},
+            )
+            self._forget_turn(item.turn_id)  # no executor will consume the cancel flag
+            return
         await self._execute_one(item)
+
+    async def _guarded_execute(self, item: QueueItem) -> Any:
+        # Both start events and create_task can yield before the executor runs.
+        # A started turn must end as interrupted, via the task.cancelled() path.
+        if item.can_start is not None and not item.can_start():
+            raise asyncio.CancelledError
+        return await self._executor(item.turn, item.content)
 
     async def _execute_one(self, item: QueueItem) -> None:
         turn = item.turn.with_state(TurnState.RUNNING, started_at=self._clock())
@@ -381,7 +396,9 @@ class TurnQueue:
 
         finish = asyncio.Event()
         self._finish = finish
-        task = asyncio.create_task(self._executor(turn, item.content), name=f"turn-{turn.id[:8]}")
+        work = (self._guarded_execute(item) if item.can_start is not None
+                else self._executor(turn, item.content))
+        task = asyncio.create_task(work, name=f"turn-{turn.id[:8]}")
         self._turn_task = task
         self._turn_tasks[turn.id] = task
         task.add_done_callback(lambda _t: finish.set())

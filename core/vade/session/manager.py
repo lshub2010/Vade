@@ -1789,6 +1789,7 @@ class SessionLog:
         *,
         claim: int,
         pinned: Sequence[str] = (),
+        can_start: Callable[[], bool] | None = None,
     ) -> int:
         """Insert the turn, then publish the new queue state — one step.
 
@@ -1810,7 +1811,7 @@ class SessionLog:
         cancellation must still propagate).
         """
         try:
-            pos = queue.enqueue(turn, content, claim=claim)
+            pos = queue.enqueue(turn, content, claim=claim, can_start=can_start)
         except BaseException:
             queue.release(claim)
             self._unpin(pinned)
@@ -1859,6 +1860,7 @@ class SessionLog:
         device_id: str | None = None,
         quote_v1: bool = False,
         before_commit: Callable[[], None] | None = None,
+        can_start: Callable[[], bool] | None = None,
     ) -> tuple[Turn, int]:
         """Store a user message and queue its turn (RFC-0004 §6.4, in order).
 
@@ -1883,11 +1885,14 @@ class SessionLog:
         async with lock:
             if before_commit is not None:
                 before_commit()  # also guard idempotent replies after waiting
-            return await self._submit(session_id, blocks, client_msg_id, device_id, quote_v1, before_commit)
+            return await self._submit(
+                session_id, blocks, client_msg_id, device_id, quote_v1, before_commit, can_start,
+            )
 
     async def _submit(
         self, session_id: str, blocks: Sequence[Mapping[str, Any]], client_msg_id: str,
         device_id: str | None, quote_v1: bool, before_commit: Callable[[], None] | None,
+        can_start: Callable[[], bool] | None,
     ) -> tuple[Turn, int]:
         # 2. Idempotency BEFORE validation. A retry of the same submit must
         #    return the original turn even if a TTL expired or the effective
@@ -2000,7 +2005,7 @@ class SessionLog:
             self._unpin(pinned)
             raise
         pos = await self._enqueue_and_refresh(
-            queue, turn, parts, claim=claim, pinned=pinned,
+            queue, turn, parts, claim=claim, pinned=pinned, can_start=can_start,
         )
         return turn, pos
 

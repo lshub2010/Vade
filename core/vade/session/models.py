@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .parts import parts_text
 from .quote import QUOTE, quote_text
@@ -418,6 +418,7 @@ class QueueItem:
     content: tuple[dict[str, Any], ...] = ()
     enqueued_at: int = field(default_factory=now_ms)
     interrupt_requested: bool = False
+    can_start: Callable[[], bool] | None = None
 
     @property
     def turn_id(self) -> str:

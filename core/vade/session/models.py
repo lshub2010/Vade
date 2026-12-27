@@ -24,6 +24,10 @@ __all__ = [
 ]
 
 
+# A guarded turn interrupted before executor entry, even if already announced as started.
+CANCELLED_BEFORE_EXECUTION = "cancelled_before_execution"
+
+
 Role = str  # "system" | "user" | "assistant" | "tool"
 
 
@@ -418,6 +422,7 @@ class QueueItem:
     content: tuple[dict[str, Any], ...] = ()
     enqueued_at: int = field(default_factory=now_ms)
     interrupt_requested: bool = False
+    # Cleared on the running item at executor entry.
     can_start: Callable[[], bool] | None = None
 
     @property

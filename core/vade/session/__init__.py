@@ -15,7 +15,7 @@ from ..errors import VadeError
 from ..logging import get_logger
 
 from .manager import SessionLog
-from .models import Message, Session, TurnState
+from .models import CANCELLED_BEFORE_EXECUTION, Message, Session, TurnState
 from .queue import TurnQueue
 from .rpc import SessionRPC
 from .sqlite_store import SQLiteStore
@@ -349,10 +349,14 @@ def _prompt_history(session: Session) -> list[Message]:
     for turn in session.turns:
         if turn.state == TurnState.QUEUED:
             continue
-        # A cancelled pending submission was never executed. Regeneration
-        # may still reuse its original user row (RFC-0006 §6.2).
-        if (turn.state == TurnState.CANCELLED and turn.started_at is None
-                and turn.superseded_by is None):
+        # Both cases precede executor entry. A real interruption, even
+        # without a first delta, must retain the user's input. Explicit
+        # regeneration reuses the superseded turn's user row (RFC-0006 §6.2).
+        never_executed = (
+            (turn.state == TurnState.CANCELLED and turn.started_at is None)
+            or (turn.state == TurnState.INTERRUPTED and turn.stopped_reason == CANCELLED_BEFORE_EXECUTION)
+        )
+        if never_executed and turn.superseded_by is None:
             continue
         buckets[turn.id] = []
         if turn.state in (TurnState.RUNNING, TurnState.WAITING_INPUT, TurnState.WAITING_APPROVAL):

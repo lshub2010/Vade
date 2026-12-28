@@ -200,13 +200,12 @@ def looks_like_secret_value(value: Any) -> bool:
       `urlsplit` keeps in a separate field, so both are parsed.
     * an auth header value (`Bearer ...`, `Basic ...`, `Digest ...`,
       `Negotiate ...`), including a templated base64 blob after `Basic`.
-    * a PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
+    * a PEM private key, including an RSA private key header.
     * a value starting with a known key prefix (`sk-`, `ghp_`, `AKIA`, ...).
 
     Every line is checked, not just the first: a module setting is a string,
-    and `"foo\nBearer x"` or `"note\n-----BEGIN RSA PRIVATE KEY-----"` are
-    multi-line values where the credential is on line two. Checking only the
-    head left those through.
+    and `"foo\nBearer x"` or a note followed by a PEM block can place the
+    credential on the second line.
     """
     if not isinstance(value, str):
         return False

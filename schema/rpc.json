@@ -1169,7 +1169,8 @@
       "subagent/message": {
         "params": {
           "task_id": "string",
-          "text": "string 1..2000"
+          "text": "string 1..2000",
+          "csrf": "string 1..1024 required on every browser_session write; omitted on device_key"
         },
         "result": {
           "ok": true,
@@ -1181,9 +1182,12 @@
           "INVALID_ARGUMENT",
           "UNSUPPORTED",
           "READ_ONLY_SESSION",
-          "OVERLOADED"
+          "OVERLOADED",
+          "PERMISSION_DENIED",
+          "ORIGIN_MISMATCH",
+          "BUDGET_EXCEEDED"
         ],
-        "notes": "RFC-0007 §6.4. Only for kind=subagent with a non-null child_session_id, and only when tasks.subagent_message=true (default false → UNSUPPORTED, which is the v1 answer). delivery=queued means the child handles it as a new message after its current turn; steering (injecting a running turn) is reserved and answers UNSUPPORTED."
+        "notes": "RFC-0007 §6.4. Only for kind=subagent with a non-null child_session_id, and only when tasks.subagent_message=true (default false → UNSUPPORTED, which is the v1 answer). Requires a live paired UI (PERMISSION_DENIED otherwise). Missing or stale per-request browser proof returns ORIGIN_MISMATCH. delivery=queued means the child handles it as a new message after its current turn; steering (injecting a running turn) is reserved and answers UNSUPPORTED."
       },
       "subagent/list": {
         "params": {

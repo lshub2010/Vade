@@ -1726,8 +1726,10 @@ def check_session_search(rpc: dict) -> None:
               f"(metacharacters only; quote/-- are parameterization's job)")
     # §4.10: the store binds the pattern — the source may not interpolate it.
     store_text = (CORE / "session" / "sqlite_store.py").read_text(encoding="utf-8")
-    check("LIKE ? ESCAPE" in store_text,
-          "sqlite_store.search_sessions: the LIKE pattern must be a bound parameter (LIKE ? ESCAPE)")
+    search_body = store_text.split("def search_sessions(", 1)[-1].split("\n    def ", 1)[0]
+    patterns = re.findall(r"\bLIKE\s+(\S+)\s+ESCAPE", search_body)
+    check(bool(patterns) and all(token in ("?", ":pattern") for token in patterns),
+          "sqlite_store.search_sessions: every LIKE pattern must be a bound parameter")
     check("LIKE '%" not in store_text,
           "sqlite_store.search_sessions: found a literal-quote LIKE — the pattern must never enter SQL text")
 
@@ -2224,6 +2226,10 @@ def main() -> int:
     for direction in rpc.get("directions", {}).values():
         declared |= set(direction)
     check(methods <= declared, f"rpc.json missing methods: {sorted(methods - declared)}")
+    message = rpc.get("directions", {}).get("ui_to_core", {}).get("subagent/message", {})
+    check("csrf" in message.get("params", {}), "subagent/message missing browser CSRF proof")
+    check({"ORIGIN_MISMATCH", "PERMISSION_DENIED", "BUDGET_EXCEEDED"} <= set(message.get("errors", [])),
+          "subagent/message missing browser, live device or budget errors")
     check_model_methods(rpc)
     check_model_discover(rpc)
     check(errors.get("codes", {}).get("MANIFEST_INVALID", {}).get("http") == 400, "MANIFEST_INVALID http must be 400")

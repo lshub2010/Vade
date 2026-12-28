@@ -70,10 +70,13 @@ def require_proof(conn, params):
     if getattr(conn, "csrf_required", False):
         value = params.get("csrf")
         expected = getattr(conn, "csrf_hash", None)
-        if (not isinstance(value, str) or not 1 <= len(value) <= 1024
-                or not isinstance(expected, str)
-                or not hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(), expected)):
-            fail("ORIGIN_MISMATCH", "workspace change needs the current CSRF proof")
+        if isinstance(value, str) and 1 <= len(value) <= 1024 and isinstance(expected, str):
+            try:
+                if hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(), expected):
+                    return
+            except (UnicodeEncodeError, TypeError):
+                pass  # malformed JSON strings are never valid proof
+        fail("ORIGIN_MISMATCH", "this write needs the current CSRF proof")
 
 
 def active(db, owner, ws):

@@ -12,7 +12,7 @@
 | Python | 3.11+（CI 与本文实测均为 3.12） |
 | Rust | stable —— **仅**在需要自行重编 `libvade_protocol.so` 时；发布包已带 |
 | init | systemd（样例见 `deploy/systemd/`） |
-| 监听 1 | 数据面 `127.0.0.1:8443` —— `/healthz`、`/ui/session`、`/ws`、`/ui/blob*` |
+| 监听 1 | 数据面 `127.0.0.1:8443` —— `/healthz`、`/readyz`、`/ui/session`、`/ws`、`/ui/blob*` |
 | 监听 2 | 管理面 `127.0.0.1:8444` —— `/admin/*`、`/login` |
 | 状态 | 每进程一个 `data_dir`，由 `data/core.lock` 独占 |
 
@@ -32,7 +32,7 @@
 
 | 进程 | 默认端口 | 协议 | 提供 |
 |---|---|---|---|
-| core 数据面 | 8443 | HTTP + WebSocket | `/healthz`、`POST/DELETE /ui/session`、`/ws`、`/ui/blob*` |
+| core 数据面 | 8443 | HTTP + WebSocket | `/healthz`、`/readyz`、`POST/DELETE /ui/session`、`/ws`、`/ui/blob*` |
 | core 管理面 | 8444 | HTTP（回环）或 HTTPS | `/admin/setup`、`/admin/bind`、`/admin/api/*`、`/login` |
 | 模块 | 只出站 | `ws://` / `wss://` 连 8443 | 连上来、声明 manifest、处理 RPC |
 | 客户端 | 只出站 | `wss://…/ws` | 配对一次后 attach |
@@ -42,7 +42,7 @@
 core，第二个会以 `another core is already running with data dir … (held:
 …/core.lock)` 拒绝启动。
 
-最小可用配置只有三个键，其余都有 schema 默认值。
+首次部署请先配置持久化目录和模型路由，按 §10 用服务身份运行生产预检。
 
 ---
 
@@ -55,7 +55,7 @@ core，第二个会以 `another core is already running with data dir … (held:
 | 内存 | 1 GiB | Argon2id 每次 64 MiB；SQLite 页缓存；WS 缓冲 |
 | 磁盘 | 程序 + venv 约 250 MiB，另加数据 | blob 默认配额 **每设备** 2 GiB |
 | 端口 | 回环 8443/8444，或反代只开 443 | 8444 绝不对外 |
-| 时间 | NTP 同步 | 配对码、setup token 都是时间敏感 |
+| 时间 | NTP 同步 | 配对码有时限，未初始化的默认令牌重启会轮换 |
 
 精简镜像上补齐 wheel 所需的系统包：
 
@@ -220,7 +220,7 @@ api_key_env = "VADE_LLM_API_KEY"             # 环境变量“名字”，不是
 | `llm.provider` | `openai_compatible` | 重启 | `openai_compatible` / `module` / `mock` |
 | `llm.base_url` | `""` | 重启 | 端点根，**含** `/v1` |
 | `llm.model` | `""` | 热 | 默认模型名 |
-| `llm.api_key_env` | `""` → `VADE_LLM_API_KEY` | 重启 | 存放密钥的环境变量名 |
+| `llm.api_key_env` | `""` | 重启 | 密钥环境变量名。留空时，模型发现与对话请求均不带密钥 |
 | `llm.default_model` | `""` | 热 | 会话未选模型时的全局 `<provider>/<model>` |
 | `llm.model_module` | `""` | 重启 | `provider="module"` 时限定单个模块 |
 | `llm.fallback_to_builtin` | `true` | 重启 | 模块离线时回落内置适配器 |
@@ -263,13 +263,13 @@ VADE_SERVER__UI_ORIGINS='["https://vade.example.com"]'
 新默认；选择「按模型优先级自动选择」会把 `llm.default_model` 设为空字符串。
 浏览器、环境变量或 CLI 覆盖时仅可查看。遇到冲突请刷新并核对，不要直接重试。
 
-### 5.5 两个加载陷阱
+### 5.5 启动前确认路径
 
-* `--config` 指向**不存在的文件不会报错**：toml 被跳过，core 用默认值启动
-  （`127.0.0.1:8443`、`./data`）。端口对不上时先看
-  `vade: listeners up — data ws://…` 这行，或 `systemctl show -p ExecStart`。
-* `data_dir` 相对**工作目录**。永远写绝对路径，否则状态落在 systemd 启动时
-  所在的位置。
+* 显式传入的 `--config` 必须存在，服务账户必须能读取和解析它。预检或启动失败时，
+  对照 `systemctl show -p ExecStart vade-core` 检查绝对路径与文件权限。
+* `--production` 和 `--check-config` 都要求指定配置文件。生产模式还要求
+  `core.data_dir` 为绝对路径，避免启动目录变化导致服务打开另一份数据。
+* 若实际端口与配置不同，请检查 `--bind`、`--admin-bind` 和环境变量覆盖。
 
 ---
 
@@ -494,27 +494,15 @@ curl -s -X POST http://<管理面地址>:8444/admin/setup/unlock \
 
 ## 8. 客户端配对
 
-### 8.1 启动横幅
+### 8.1 获取一次性浏览器码
 
-每次启动、且**两个** socket 都绑定成功后，core 铸一个一次性浏览器码，
-往 **stdout** 打两行：
+生产模式和随附的 systemd 服务都关闭启动配对码。由已授权的管理员设备向
+`POST /admin/api/invites` 提交 `{"purpose":"browser","ttl":180}`，私下把一次性码
+交给用户。过期或已兑换时重新签发，服务可以持续运行。浏览器只读会话不能签发。
 
-```text
-pair_code=幕峡-DVN25E purpose=browser expires_in=600s
-vade: first-run pairing — enter this code in the app/browser (it redeems via POST /ui/session). Single-use, expires in 600s; restart the core for a fresh one. Pass --no-pair-banner to hide this.
-```
-
-* 横幅的 `purpose` 恒为 `browser`；`expires_in` 单位是秒（600）。
-* 码形如 `2 个汉字-6 位 base32`。`pairing.sqlite3` 保存带密钥的查询索引与
-  Argon2id 校验值，不保存明文码。旧的 scrypt 校验记录仍可读取。
-* `--no-pair-banner` 同时关掉“打印”和“铸码”（脚本、测试、以及走别的通道
-  配对的部署）。
-* 服务管理器可能记录标准输出。请限制日志访问；配对码十分钟后过期，但日志可能保留更久。
-  关闭新横幅不会清除历史记录。
-
-```bash
-sudo journalctl -u vade-core -o cat | grep '^pair_code=' | tail -1
-```
+仅在本机交互试用时，未指定 `--production` 和 `--no-pair-banner` 的 Core 会在
+两个监听器就绪后向标准输出写入 `pair_code=… purpose=browser expires_in=600s`。
+限制终端和历史日志访问，避免复制到工单。详见[配对指南](PAIRING.md)。
 
 ### 8.2 兑换
 
@@ -919,7 +907,7 @@ Core 状态及全部模块数据。在隔离环境重核授权与身份，重新
 |---|---|---|
 | `No module named vade` | `PYTHONPATH` 少了 `core` | 两个路径都用绝对路径导出 |
 | `protocol core python binding is not importable` | 少了 `protocol/core/python`、架构不符或 `.so` 缺失 | 装对应 `ARCH` 的发布包 |
-| 端口不是配置的端口 | `--config` 指向的文件不存在（被静默跳过） | 看 `vade: listeners up` 这行；用绝对路径 |
+| 配置预检失败 | 配置文件缺失、无权读取或配置无效 | 核对 §5.5，用服务账户复跑 §10 的预检 |
 | `UNKNOWN_CONFIG_KEY: llm.xxx` | 键名拼错或多写 | 只保留 schema 里的键 |
 | `refusing to start the admin plane on non-loopback host` | 远程 `admin_host` 没配 TLS | 配 `[tls].cert`+`key`，或绑回环 |
 | `refusing to start the data plane` | 非回环 `core.listen` 未配 TLS | 配齐证书和私钥，或让同机反代连接回环地址 |
@@ -930,7 +918,7 @@ Core 状态及全部模块数据。在隔离环境重核授权与身份，重新
 | 8443 上访问 `/admin` 得到 `404` | 设计如此 | 用 8444 |
 | 配对后浏览器立刻掉会话 | 明文 HTTP 下的 `Secure` cookie | 上 HTTPS，或用 `http://127.0.0.1` |
 | `POST /ui/session` → `400 pair_code is required` | body 不是合法 UTF-8 JSON（常是中文码被 shell 转码） | 把 body 写成 UTF-8 文件，用 `--data-binary @body.json` |
-| 新码也 `CODE_INVALID` | 已兑换过，或 `--no-pair-banner` 根本没铸 | 重启拿新码 |
+| 兑换返回 `CODE_INVALID` | 配对码过期、用途不符或已使用 | 由授权设备按 §8.1 重新签发浏览器码 |
 | `CODE_EXPIRED` | 超过 600 秒 | 重启拿新码 |
 | 初始化 `ADMIN_LOCKED` | 该 IP 5 分钟内错 5 次 | 等 5 分钟 |
 | 反代后所有人配对都被锁 | 客户端都是 `127.0.0.1`（§11.4） | 等待；不要连续试码 |
@@ -953,23 +941,22 @@ Core 状态及全部模块数据。在隔离环境重核授权与身份，重新
       `whitelist.json` / `admin.json` 0600，unit 里 `UMask=0077`。
 - [ ] `/etc/vade/core.toml` 0640 `root:vade`，没有密钥字面量（加载器会拦，
       但仍要自查）。
-- [ ] LLM 密钥只在 `/etc/vade/vade.env`（0600）或编排器 secret 里；
+- [ ] LLM 密钥只在 `/etc/vade/vade.env`（按 §4 限制访问）或编排器 secret 里；
       `api_key_env` 只写变量名。
 - [ ] 两个面都绑回环，公网只开 443。
 - [ ] TLS 在反代终止且用正式证书，HTTP 跳 HTTPS。
 - [ ] 管理面**不**由反代发布；保留回环绑定，或在受限内网使用 Core TLS 和防火墙。
-- [ ] `[dev].allow_all = false`，unit 带 `--strict`。
+- [ ] `[dev].allow_all = false`，unit 带 `--production`，且预检成功。
 - [ ] 初始化已完成（`admin/admin.json` 存在、`setup.token` 已删），口令 ≥12
       字符且只以 Argon2id 存储。
-- [ ] 本次启动不需要浏览器配对时用 `--no-pair-banner`；否则重启后立刻配对。
-- [ ] `journalctl` 访问受限（配对码是 10 分钟凭据）。
+- [ ] 管理设备可以按需签发配对码，服务启动日志不含明文凭据，日志访问受限。
 - [ ] `audit.retention_days`（默认 30）符合合规要求，`audit/audit.db`
       所在卷空间充足。
 - [ ] 备份加密、异地，且演练过恢复。
 - [ ] 发布包按 `SHA256SUMS` 校验。
 - [ ] 防火墙：8443/8444 对不可信网络关闭；模块密钥逐个白名单。
 - [ ] 已知“删除 `ui_sessions.json` = 所有浏览器下线”。
-- [ ] 监控 `/healthz` 与 `/admin/api/health`；对反复重启告警
+- [ ] 监控 `/healthz`、`/readyz` 与 `/admin/api/health`；对反复重启告警
       （`Restart=on-failure` 会把崩溃循环藏起来）。
 
 ---
@@ -1007,9 +994,9 @@ data/
 
 | 检查 | 结果 |
 |---|---|
-| `python -m vade --help` / `admin --help` | 参数与 11 个子命令与上文一致 |
+| `python -m vade --help` / `admin --help` | 列出可用参数与管理子命令 |
 | 最小 `core.toml` 启动 | `vade: listeners up — data ws://127.0.0.1:18443 admin http://127.0.0.1:18444` |
-| 启动横幅 | `pair_code=… purpose=browser expires_in=600s` + `setup_token=acs_…` |
+| 交互式启动横幅（未启用生产模式） | `pair_code=… purpose=browser expires_in=600s` + `setup_token=acs_…` |
 | `GET /healthz` | `{"ok": true, "version": "<build-version>", "policy_mode": "default"}` |
 | `GET /admin/api/health` | `200`，带审计计数 |
 | `GET /login`、`GET /` | `200 text/html`（`admin-ui/dist/index.html`） |

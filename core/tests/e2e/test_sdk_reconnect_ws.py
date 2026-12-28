@@ -100,3 +100,64 @@ async def test_serve_reconnects_over_trusted_wss_and_ik(live_core, monkeypatch):
         if not task.done():
             module.request_stop()
             await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("live_core", ["wss"], indirect=True)
+@pytest.mark.asyncio
+async def test_other_module_responds_while_slow_call_times_out(live_core, monkeypatch):
+    """NFR-5: the second result must arrive while the first call is in flight."""
+    monkeypatch.syspath_prepend(str(ROOT / "sdk" / "python"))
+    from vade_sdk import ModuleApp, ToolSpec
+    from vade_sdk.transport import load_or_create_key, serve
+
+    core, _, url, base = live_core
+    for var in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(var, "127.0.0.1,localhost")
+    for var in ("CORE_FINGERPRINT", "CORE_TLS_FINGERPRINT", "CORE_NOISE_FINGERPRINT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("CORE_PUBLIC_KEY", core.identity.public_key.hex())
+    monkeypatch.setenv("CORE_TLS_CA_FILE", str(base / "tls" / "server.crt"))
+    entered = asyncio.Event()
+    modules = []
+
+    async def slow():
+        entered.set()
+        await asyncio.sleep(5)
+        return {"late": True}
+
+    async def fast():
+        return {"alive": True}
+
+    async def start(name, tool, handler):
+        path = base / "sdk" / name / "module.key"
+        _, public = load_or_create_key(path)
+        core.whitelist.enroll_module(name, "main", public)
+        module = ModuleApp(name, "1.0.0")
+        module.add_tool(ToolSpec(tool, handler, "Local isolation test"))
+        monkeypatch.setenv("MODULE_KEY_PATH", str(path))
+        task = asyncio.create_task(serve(module, url))
+        modules.append((module, task))
+        # Each SDK instance reads its identity from the environment at startup.
+        assert await wait_until(lambda: module._transport is not None or task.done(), timeout=5)
+        assert not task.done()
+
+    def call(tool):
+        request = core.router.call(tool, {}, session_id="isolation", deadline_ms=3000)
+        return asyncio.wrap_future(asyncio.run_coroutine_threadsafe(request, core._test_data_loop))
+
+    try:
+        await start("org.example.slow", "delay", slow)
+        await start("org.example.fast", "ping", fast)
+        pending = call("org.example.slow/delay")
+        await asyncio.wait_for(entered.wait(), 3)
+        result = await asyncio.wait_for(call("org.example.fast/ping"), 4)
+        assert result.ok and result.result == {"alive": True}
+        assert not pending.done()
+        timeout = await asyncio.wait_for(pending, 5)
+        assert not timeout.ok and timeout.code == "TIMEOUT"
+        assert (await asyncio.wait_for(call("org.example.fast/ping"), 4)).ok
+    finally:
+        for module, task in modules:
+            if not task.done():
+                module.request_stop()
+        await asyncio.wait_for(asyncio.gather(*(task for _, task in modules)), 5)

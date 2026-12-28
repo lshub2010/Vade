@@ -638,3 +638,37 @@ def test_live_admin_source_filter_is_not_a_login_or_a_data_plane_filter(tmp_path
             assert data.status_code == 404
     finally:
         _stop_core(ready, thread, errors)
+
+
+@pytest.mark.usefixtures("disposable_process_guard")
+def test_lost_admin_listener_stops_data_plane(tmp_path):
+    ready, thread, errors = _start_core(tmp_path)
+    try:
+        data = f"http://127.0.0.1:{ready['data_port']}"
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            probe = client.get(data + "/readyz")
+            assert probe.status_code == 200 and probe.json() == {"ok": True}
+            assert probe.headers["cache-control"] == "no-store"
+            assert client.post(data + "/readyz").status_code == 405
+        ready["admin"].should_exit = True
+        thread.join(10)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], VadeError) and errors[0].code == "UNAVAILABLE"
+        assert _port_closed(ready["admin_port"]) and _port_closed(ready["data_port"])
+    finally:
+        if thread.is_alive():
+            _stop_core(ready, thread, errors)
+
+
+@pytest.mark.asyncio
+async def test_readiness_fails_closed_before_start_and_during_drain():
+    from vade.transport.server import CoreApp
+
+    accepting = False
+    app = CoreApp(config={}, ready_for_traffic=lambda: accepting)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for accepting in (False, True, False):
+            assert (await client.get("/healthz")).status_code == 200
+            probe = await client.get("/readyz")
+            assert probe.status_code == (200 if accepting else 503)
+            assert probe.json() == {"ok": accepting}

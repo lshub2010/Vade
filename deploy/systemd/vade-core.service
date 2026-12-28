@@ -28,12 +28,14 @@ Group=vade
 # are what actually matter, so a wrong cwd cannot break the import.
 WorkingDirectory=/opt/vade/current
 Environment=PYTHONPATH=/opt/vade/current/core:/opt/vade/current/protocol/core/python
-# Leading '-' = the file may be absent (core works without an LLM key).
+# Optional for a module-only deployment. Configured key names must resolve.
 EnvironmentFile=-/etc/vade/vade.env
 
-# --strict: abort if session/policy/audit components are missing instead of
+# --production validates the effective model route and suppresses pairing codes.
+# --strict aborts if session/policy/audit components are missing instead of
 # logging "dev mode only". SIGTERM is handled by the core; both listeners stop.
-ExecStart=/opt/vade/current/.venv/bin/python -m vade --config /etc/vade/core.toml --strict
+ExecStartPre=/opt/vade/current/.venv/bin/python -m vade --config /etc/vade/core.toml --production --check-config
+ExecStart=/opt/vade/current/.venv/bin/python -m vade --config /etc/vade/core.toml --production --strict --no-pair-banner
 KillSignal=SIGTERM
 TimeoutStopSec=30
 

@@ -15,7 +15,7 @@ def ready(cafile: str = CA_CERT, port: int = 8443) -> bool:
         context = ssl.create_default_context(cafile=cafile)
         conn = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=3)
         try:
-            conn.request("GET", "/healthz")
+            conn.request("GET", "/readyz")
             response = conn.getresponse()
             if response.status != 200:
                 return False

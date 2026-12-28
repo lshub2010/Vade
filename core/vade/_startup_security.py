@@ -132,3 +132,40 @@ def protect_process() -> None:
             "cannot verify process core-dump protection; refusing to load private keys",
         ) from None
     raise VadeError("UNSUPPORTED", "Core dump protection requires Linux or macOS")
+
+
+def production_settings(config) -> None:
+    """Validate the effective service settings. Never contact the upstream."""
+    import os
+    import re
+    from urllib.parse import urlsplit
+
+    def reject(message: str) -> None:
+        raise VadeError("INVALID_ARGUMENT", message)
+
+    if config.get("dev.allow_all"):
+        reject("production requires dev.allow_all=false")
+    if not Path(config.get("core.data_dir")).is_absolute():
+        reject("production requires an absolute core.data_dir")
+    provider = config.get("llm.provider")
+    if provider == "module" and not config.get("llm.fallback_to_builtin", True):
+        return  # modules may register after Core starts
+    if provider not in ("module", "openai", "openai_compatible", "builtin"):
+        reject("production requires a supported model provider")
+    if not config.get("llm.model", "").strip():
+        reject("configure llm.model or disable the module's builtin fallback")
+    value = config.get("llm.base_url", "")
+    try:
+        url = urlsplit(value)
+        valid = (url.scheme == "https" and url.hostname and url.port != 0
+                 and url.username is None and not url.query and not url.fragment
+                 and "\\" not in value and not any(c.isspace() or ord(c) < 32 for c in value))
+    except ValueError:
+        valid = False
+    if not valid:
+        reject("production requires an HTTPS llm.base_url without credentials, query or fragment")
+    key = config.get("llm.api_key_env", "")
+    # An empty name explicitly selects a credential-free private endpoint.
+    if key and (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                or os.environ.get(key, "").strip() in ("", "[REDACTED]")):
+        reject("the variable named by llm.api_key_env is missing or invalid")

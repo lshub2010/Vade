@@ -1,6 +1,6 @@
 """Data-plane ASGI app: HTTPS helpers + WS upgrade. Pure ASGI, no framework.
 
-Routes on this listener: `/healthz`, `/ui/session` (`POST` mints a browser
+Routes on this listener: `/healthz`, `/readyz`, `/ui/session` (`POST` mints a browser
 session, `DELETE` revokes the one that presented its cookie), `/ws` and an
 isolated first-enrollment exchange at `/ws/module-pair/v1`. Nothing
 else — in particular `/admin*` **does not exist here** (404, not 403): running
@@ -498,6 +498,7 @@ class CoreApp:
         close_connection: Callable[[str], None] | None = None,
         policy_mode: str = "default",
         version: str = CORE_VERSION,
+        ready_for_traffic: Callable[[], bool] | None = None,
         trust_forwarded_for: bool = False,
         connections: dict[str, Connection] | None = None,
         blob: Any | None = None,
@@ -520,6 +521,7 @@ class CoreApp:
         self._close_connection = close_connection
         self._policy_mode = policy_mode
         self._version = version
+        self._ready_for_traffic = ready_for_traffic
         self._trust_forwarded_for = trust_forwarded_for
         self._ui_origins = tuple(config.get("server.ui_origins", []) or [])
         self._listen_hosts = tuple(config.get("server.listen_hosts", []) or [])
@@ -617,16 +619,19 @@ class CoreApp:
             else:
                 await self._blob(scope, receive, send)
             return
-        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-
-        if path == "/healthz":
+        if path in ("/healthz", "/readyz"):
             if method != "GET":
                 await self._json(send, 405, {"code": "INVALID_ARGUMENT", "message": "method not allowed"})
+                return
+            if path == "/readyz":
+                ready = self._ready_for_traffic is not None and self._ready_for_traffic()
+                await self._json(send, 200 if ready else 503, {"ok": ready})
                 return
             # No config, no fingerprints, no module info: this endpoint is unauthenticated.
             await self._json(send, 200, {"ok": True, "version": self._version, "policy_mode": self._policy_mode})
             return
 
+        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         if path == "/ui/session":
             if method == "POST":
                 await self._ui_session(scope, receive, send, headers)

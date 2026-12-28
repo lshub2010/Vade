@@ -522,7 +522,7 @@ class ModelResolver:
             provider = OpenAICompatProvider(
                 base_url=str(self.config.get("llm.base_url", "")),
                 model=str(self.config.get("llm.model", "") or "gpt-4o-mini"),
-                api_key_env=str(self.config.get("llm.api_key_env", "") or "VADE_LLM_API_KEY"),
+                api_key_env=str(self.config.get("llm.api_key_env", "")),
                 timeout_s=min(float(self.config.get("llm.timeout_s", 120) or 120), 10.0),
             )
             try:

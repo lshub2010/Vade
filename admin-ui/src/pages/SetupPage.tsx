@@ -410,8 +410,8 @@ export function SetupPage(): ReactElement {
                 <h2>用 Vade App 扫码</h2>
                 <p className="setup-scan-lede">用 Vade App 扫码，核对指纹一致后继续。</p>
 
-                <div className="setup-fp" aria-label="core 身份指纹">
-                  <div className="fingerprint-label">core 身份指纹 fp8</div>
+                <div className="setup-fp" aria-label="管理面身份指纹（Admin fp8）">
+                  <div className="fingerprint-label">管理面身份指纹（Admin fp8）</div>
                   <div className="setup-fp-value" aria-label={ticket.fp8}>
                     {groups.map((group, index) => (
                       <span className="setup-fp-group" key={`${group}-${index}`}>
@@ -420,7 +420,7 @@ export function SetupPage(): ReactElement {
                     ))}
                   </div>
                   <p className="fingerprint-hint">
-                    与 App 里显示的指纹逐组核对。不一致就停手 —— 说明连到的不是这台 core。
+                    与可信启动终端的 Admin fp8 逐组核对。扫码时也请核对 App 显示的指纹。缺失或不一致时不要继续。
                   </p>
                 </div>
 
@@ -451,7 +451,7 @@ export function SetupPage(): ReactElement {
             <summary>在浏览器里直接配置（备用）</summary>
             <form className="auth-form setup-form" onSubmit={(event) => void submitInitialize(event)} noValidate>
               <p className="hint">
-                不必扫码也能配：这里直接设管理员密码。浏览器没有设备私钥，配完请回登录页用密码进入。
+                请先核对管理面指纹，再设置密码。未显示指纹时，请重新获取二维码。配置完成后可用密码登录只读管理页。
               </p>
 
               {gate === 'loopback' ? (

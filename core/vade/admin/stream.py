@@ -102,8 +102,14 @@ class EventStream:
             # No `Last-Event-ID`: start at the current head. A fresh subscriber
             # must not be handed history it never asked for — the old code sent
             # `[-50:]` on the first wake, so a reconnect saw events twice.
-            cursor = explicit if explicit is not None else self._head_locked()
+            head = self._head_locked()
+            # A cursor from a previous Core process may be higher than
+            # every sequence in this process. Do not silently starve it.
+            reset = explicit is not None and explicit > head
+            cursor = head if explicit is None or reset else explicit
         try:
+            if reset:
+                yield self.format({"type": RESYNC, "data": {"reason": "gap", "cursor": explicit}})
             while True:
                 gap, pending = self._snapshot(cursor)
                 if gap:

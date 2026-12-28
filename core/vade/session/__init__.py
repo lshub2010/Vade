@@ -15,6 +15,7 @@ from ..errors import VadeError
 from ..logging import get_logger
 
 from .manager import SessionLog
+from .models import CANCELLED_BEFORE_EXECUTION, Message, Session, TurnState
 from .queue import TurnQueue
 from .rpc import SessionRPC
 from .sqlite_store import SQLiteStore
@@ -246,6 +247,10 @@ def install(app: Any) -> Any:
         blob_store=BlobStore(data_dir / "blobs"),
         core_tools=core_tools,
         catalog=catalog_port,
+        result_observer=getattr(getattr(app, "event_bus", None), "evidence", None),
+    )
+    engine.context.apply_memory_limit(
+        cfg.get("memory.session_inject_char_limit", engine.context.memory_budget.char_limit)
     )
     log.set_executor(engine.run_turn)
     log.set_cancel_hook(lambda turn_id: router.cancel_turn(turn_id) if router is not None else None)
@@ -268,6 +273,8 @@ def install(app: Any) -> Any:
         hooks = []
         app.on_session_end = hooks
     log.set_session_end_hooks(hooks)
+    log.set_lifecycle_hooks(on_terminal=getattr(app, "on_turn_terminal", ()),
+                            on_delete=getattr(app, "on_session_delete", ()))
 
     rpc = SessionRPC(log, approval=lambda: getattr(app, "approval_port", None),
                      input_port=lambda: getattr(app, "input_port", None))
@@ -325,16 +332,55 @@ def _build_usage(cfg: Any, store: Any, log: Any, data_dir: Path) -> Any:
     return UsageAccounting(config=cfg, store=store, audit_reader=reader, emit=log.emit)
 
 
+def _prompt_history(session: Session) -> list[Message]:
+    """Reconstruct execution order for the provider, not the durable UI log.
+
+    A submit persists its user row immediately; the prior answer can land
+    *after* several such rows. Turns are stored in FIFO order (rowid, even
+    when timestamps tie), so group each visible turn's rows stably and stop
+    at the head. No prompt may include the user text of a future turn.
+    """
+    from ..loop.context import filter_superseded
+
+    known = {turn.id for turn in session.turns}
+    # Pre-versioning rows without a known turn stay with the preceding
+    # visible block, or at the front if they precede all known turns.
+    buckets: dict[str | None, list[Message]] = {None: []}
+    for turn in session.turns:
+        if turn.state == TurnState.QUEUED:
+            continue
+        # Both cases precede executor entry. A real interruption, even
+        # without a first delta, must retain the user's input. Explicit
+        # regeneration reuses the superseded turn's user row (RFC-0006 §6.2).
+        never_executed = (
+            (turn.state == TurnState.CANCELLED and turn.started_at is None)
+            or (turn.state == TurnState.INTERRUPTED and turn.stopped_reason == CANCELLED_BEFORE_EXECUTION)
+        )
+        if never_executed and turn.superseded_by is None:
+            continue
+        buckets[turn.id] = []
+        if turn.state in (TurnState.RUNNING, TurnState.WAITING_INPUT, TurnState.WAITING_APPROVAL):
+            break
+
+    block = buckets[None]
+    for message in filter_superseded(session.messages, session.turns):
+        if message.turn_id in known:
+            if message.turn_id not in buckets:
+                continue
+            block = buckets[message.turn_id]
+        block.append(message)
+    return [message for group in buckets.values() for message in group]
+
+
 def _history_of(log: Any, *, layered: bool = False) -> Any:
     from ..loop.catalog import is_catalog_message
-    from ..loop.context import filter_superseded
 
     def history(session_id: str) -> tuple[Any, ...]:
         session = log.get_session(session_id)
         if session is None:
             return ()
         # RFC-0006 §6.6: drop replaced versions before anything fits the window.
-        kept = filter_superseded(session.messages, session.turns)
+        kept = _prompt_history(session)
         if layered:
             # RFC-0003: the catalog message is part of the model's context.
             return tuple(kept)

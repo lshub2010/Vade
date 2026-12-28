@@ -1,57 +1,34 @@
-# Container image for the Vade core — sample.
-#
-# There is no upstream image on a registry: this builds from the published
-# release tarball. Pin VADE_VERSION and verify the checksum in CI if you
-# rebuild; the Dockerfile below installs the tarball as-is.
-#
-#   docker build -f deploy/Dockerfile -t vade-core:0.0.5-alpha \
-#     --build-arg VADE_VERSION=0.0.5-alpha \
-#     --build-arg VADE_ARCH=x86_64 .
-#
-# Build context is the repository root only so the ARGs resolve; no repo files
-# are copied into the image.
+# Local, reviewed Linux archive plus a matching wheelhouse. Context: deploy/.
+# The caller supplies an independent trusted digest, never a URL or a secret.
+FROM python:3.12-slim AS build
+WORKDIR /opt/vade
+ARG VADE_ARCHIVE_SHA256
+COPY dist/container/vade-core.tar.gz /tmp/vade-core.tar.gz
+COPY container_verify.py /tmp/container_verify.py
+RUN python /tmp/container_verify.py \
+    && tar --no-same-owner -xzf /tmp/vade-core.tar.gz --strip-components=1 -C /opt/vade
+COPY dist/container/wheels/*.whl /wheels/
+RUN python -m venv .venv \
+    && .venv/bin/python -m pip install --no-cache-dir --no-index --find-links=/wheels \
+       --only-binary=:all: -r requirements.txt \
+    && .venv/bin/python -m pip check
 
-# syntax=docker/dockerfile:1
 FROM python:3.12-slim
-
-ARG VADE_VERSION=0.0.5-alpha
-ARG VADE_ARCH=x86_64
-ARG VADE_BASE_URL=https://github.com/lshub2010/Vade/releases/download/v${VADE_VERSION}
-
+WORKDIR /opt/vade
+COPY --from=build /opt/vade /opt/vade
+COPY container_health.py /usr/local/bin/vade_health.py
 ENV PYTHONPATH=/opt/vade/core:/opt/vade/protocol/core/python \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends curl ca-certificates \
- && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /opt/vade
-
-RUN curl -fsSL -o /tmp/vade.tar.gz \
-        "${VADE_BASE_URL}/vade-core-${VADE_VERSION}-linux-${VADE_ARCH}.tar.gz" \
- && tar -xzf /tmp/vade.tar.gz --strip-components=1 -C /opt/vade \
- && rm -f /tmp/vade.tar.gz \
- && ./install.sh \
- && rm -rf /opt/vade/core/tests
-
-# Unprivileged runtime user. UID/GID 10001 must match `user:` in compose if
-# you override it.
 RUN groupadd --system --gid 10001 vade \
- && useradd --system --uid 10001 --gid vade --home-dir /var/lib/vade \
+    && useradd --system --uid 10001 --gid vade --home-dir /var/lib/vade \
         --shell /usr/sbin/nologin vade \
- && install -d -m 0700 -o vade -g vade /var/lib/vade
-
-USER vade
-
-# Data plane inside the container. `--bind` overrides [core].listen, so a
-# loopback core.toml can still be published by the container runtime.
-# The admin plane stays on 127.0.0.1:8444 (loopback inside the container):
-# reach it with `docker compose exec`, not through a published port.
+    && install -d -m 0700 -o vade -g vade /var/lib/vade
+USER 10001:10001
+# Prove the release binding loads on this CPU, not just that the file exists.
+RUN .venv/bin/python -c "import vade, vade_protocol"
 EXPOSE 8443
-
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD ["/opt/vade/.venv/bin/python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8443/healthz', timeout=3).status == 200 else 1)"]
-
+  CMD ["/opt/vade/.venv/bin/python", "/usr/local/bin/vade_health.py"]
 ENTRYPOINT ["/opt/vade/.venv/bin/python", "-m", "vade"]
-CMD ["--config", "/etc/vade/core.toml", "--bind", "0.0.0.0:8443", "--strict"]
+CMD ["--config", "/etc/vade/core.toml", "--strict", "--no-pair-banner"]

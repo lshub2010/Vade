@@ -36,6 +36,8 @@ export interface ParsedEvent {
 /** 归并状态。byId/edgeStates 是不可变的 map，每次变更换一个新对象。 */
 export interface StreamState {
   byId: Record<string, NodeView>;
+  /** Explicit operator state only. Missing entries are unknown, not enabled. */
+  enabledById?: ReadonlyMap<string, boolean>;
   edgeStates: Record<string, EdgeOverlay>;
   /** 已应用的最大 seq；0 = 无水位（新连接 / 刚做过全量快照）。 */
   appliedSeq: number;
@@ -189,6 +191,23 @@ export function applyStreamEvent(state: StreamState, event: ParsedEvent): ApplyR
   const rawId = asString(data.id) ?? asString(data.node_id);
   const id = rawId ? rawId.replace(/^edge[:/]/, '') : '';
 
+  if (id && (event.type === 'node.upsert' || event.type === 'node.remove')) {
+    const changes = isRecord(data.changes) ? data.changes : null;
+    const full = whitelistNode(isRecord(data.node) ? data.node : data);
+    const remove = event.type === 'node.remove' || full?.revoked || full?.state === 'pending'
+      || full?.state === 'rejected';
+    if (remove && base.enabledById?.has(id)) {
+      const updated = new Map(base.enabledById);
+      updated.delete(id);
+      base = { ...base, enabledById: updated, revision: base.revision + 1 };
+    } else if (!remove && typeof changes?.enabled === 'boolean'
+      && (base.byId[id] || full?.id === id)) {
+      const updated = new Map(base.enabledById);
+      updated.set(id, changes.enabled);
+      base = { ...base, enabledById: updated, revision: base.revision + 1 };
+    }
+  }
+
   if (event.type === 'node.remove') {
     if (!id) return { state: base, needsSnapshot: false, refreshId: null };
     const byId = withoutKey(base.byId, id);
@@ -275,6 +294,27 @@ export function ingestStreamEvent(
   return { event, outcome, landed: outcome.state !== current };
 }
 
+/** A second list at SSE open often exactly matches the first. Reuse the
+ * graph inputs in that case, but compare every public field (including
+ * ordered capabilities and tool names) so real changes are never hidden. */
+function sameSnapshot(a: Record<string, NodeView>, b: Record<string, NodeView>): boolean {
+  const ids = Object.keys(a);
+  if (ids.length !== Object.keys(b).length) return false;
+  return ids.every(id => {
+    const one = a[id];
+    const other = b[id];
+    if (!other) return false;
+    if (one === other) return true;
+    const keys = Object.keys(one) as Array<keyof NodeView>;
+    return keys.length === Object.keys(other).length && keys.every(key => {
+      const x = one[key];
+      const y = other[key];
+      return x === y || (Array.isArray(x) && Array.isArray(y) && x.length === y.length &&
+        x.every((value, i) => value === y[i]));
+    });
+  });
+}
+
 /**
  * 快照落地。`buffered` 是快照在途期间已经应用过的增量事件。
  *
@@ -288,9 +328,22 @@ export function applySnapshot(
   state: StreamState,
   snapshotById: Record<string, NodeView>,
   buffered: readonly ParsedEvent[] = [],
+  disabledIds?: unknown,
 ): StreamState {
+  const enabledById = new Map<string, boolean>();
+  // Older C-08 snapshots have no governance marker. A malformed list must
+  // not silently mark every disconnected module as enabled either.
+  if (Array.isArray(disabledIds) && disabledIds.every((id) => typeof id === 'string')) {
+    const disabled = new Set(disabledIds);
+    for (const node of Object.values(snapshotById)) {
+      if (!node.revoked && node.state !== 'rejected' && node.state !== 'pending') {
+        enabledById.set(node.id, !disabled.has(node.id));
+      }
+    }
+  }
   let next: StreamState = {
     byId: { ...snapshotById },
+    enabledById,
     edgeStates: {},
     appliedSeq: 0,
     revision: state.revision + 1,
@@ -302,5 +355,10 @@ export function applySnapshot(
   }
   // 水位回 0：这份快照是服务端当前全量，之后的帧（含服务端重启后重新计数的 seq）
   // 一律照收。去重只服务于「同一条连接上的重复投递」。
-  return { ...next, appliedSeq: 0 };
+  return {
+    ...next, appliedSeq: 0,
+    byId: sameSnapshot(state.byId, next.byId) ? state.byId : next.byId,
+    edgeStates: !Object.keys(state.edgeStates).length && !Object.keys(next.edgeStates).length
+      ? state.edgeStates : next.edgeStates,
+  };
 }

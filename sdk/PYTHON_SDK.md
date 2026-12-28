@@ -63,11 +63,12 @@ picks `--standalone` **or** `--core`. Both at once is a usage error (exit 2).
 | `--check` | validate module id, tool names, descriptions, risk, timeout, schema, ≤64 tools; exit 2 on any problem |
 | `--standalone TOOL --args '{"k":1}'` | run one tool locally, print one JSON object to stdout |
 | `--core URL` | connect (`ws://` or `wss://`); also `VADE_CORE_URL` |
-| `--pair-code CODE` | reserved; fails closed today (see §5) |
+| `--pair-code CODE` | one-time, trusted WSS first enrollment (RFC-0023 candidate; see §5) |
 | `--instance-id ID` | override `VADE_INSTANCE_ID` (default `main`) |
 
 Environment: `VADE_CORE_URL`, `VADE_INSTANCE_ID`, `MODULE_KEY_PATH`,
-`VADE_DATA_DIR`, `CORE_PUBLIC_KEY`, `CORE_FINGERPRINT`.
+`VADE_DATA_DIR`, `CORE_PUBLIC_KEY`, `CORE_TLS_CA_FILE`, `CORE_TLS_FINGERPRINT`,
+`CORE_NOISE_FINGERPRINT` and legacy `CORE_FINGERPRINT`.
 
 ## 2. `ToolSpec` fields
 
@@ -100,6 +101,40 @@ one page is declared: `ui.pages` absent or empty means "no entry anywhere"
 `await app.replace_tools([...])`: it sends `module/capabilities.update` and
 swaps the local table **only after core accepts**; a rejection raises
 `ToolError("MANIFEST_INVALID", ...)` and the old tools stay routable.
+
+### C-19 page readers (RFC-0009)
+
+A static inline page with no `page.state` bindings or refresh interval answers
+`state/get` with `{"rev":0,"state":{}}` unless you registered a reader. This
+is not a fallback for failed reads, bound pages, refreshed pages or opaque
+references. For those, use the existing private RPC interface. Both readers
+receive **only** `{"page_id":"…"}` and may be synchronous (nonblocking) or
+async. With multiple pages, route on the exact ID and handle each one.
+
+```python
+def read_state(params):
+    if params["page_id"] != "summary":
+        raise ToolError("NOT_FOUND", "unknown page")
+    return {"rev": 1, "state": {"status": "ready", "count": 2}}
+
+app.on_rpc("state/get", read_state)
+```
+
+Keep `rev` nonnegative and increase it whenever the public state changes.
+Use at most 64 flat `[a-z0-9_]{1,32}` keys and 8 KiB compact UTF-8 JSON.
+Values must be finite numbers, booleans, null or strings of at most 4096
+characters. Expose only this module’s non-sensitive, page-visible state; the
+SDK checks shape, not whether a string contains private data.
+
+For a declared reference, `app.on_rpc("page/get", read_schema)` returns
+`{"schema": tree}`. Pin its SHA-256 in `schema.ref.sha256` using the UTF-8
+encoding of `json.dumps(tree, ensure_ascii=False, separators=(",", ":"),
+sort_keys=True, allow_nan=False)` and set `schema.ref.page_id` to the same ID.
+The complete RPC envelope must fit the module limit and the 65,519-byte
+C-01 ceiling even when a tree meets the 64 KiB C-19 limit. Invalid or oversized
+outputs are not truncated or logged back to the caller. Core independently
+rechecks the digest, tree, visibility and caller access; readers do not add
+tools, read session content or authorize any UI action.
 
 ## 3. Signature → JSON Schema
 
@@ -163,19 +198,42 @@ frame. Supply it as `CORE_PUBLIC_KEY` (64 hex) or let `data/core_pin.json`
 (`{"core_public_key": "...", "fingerprint": "..."}`, 0600) provide it. Without
 one the SDK exits 2 with `PERMISSION_DENIED` instead of guessing.
 
-**Pairing (`--pair-code`).** `_pairing.normalize()` and the PSK derivation
-(HKDF-SHA256 over `utf8(normalize(code)) || BLAKE2s256(core_pub)`, salt
-`vade/pair/v1`, empty info) are implemented and verified against the four
-equivalent spellings in `protocol/v1/kat.json`. The **handshake path is not
-usable yet**: core's listener builds an IK responder only, and XXpsk3 needs the
-PSK after msg2 while `FfiHandshake` takes it at construction. `--pair-code`
-therefore fails closed with `UNSUPPORTED` and a message telling you to whitelist
-the key out of band. This is a core-side gap (C2), not an SDK switch.
+**First module pairing (RFC-0023 candidate).** Ask an authenticated admin
+device to issue a module invitation for this exact `module_id` (one pending
+invite, maximum 180 seconds). With a trusted CA and the ordinary direct
+`--core wss://host:8443/ws` URL, provide `VADE_PAIR_CODE` once using your
+secret manager. The existing `--pair-code` input is also accepted, but shell
+history or process listings can expose arguments. Remove the code before
+restart. Never copy it to a ticket, log, URL or committed configuration.
 
-**TLS.** `wss://` verifies the system CA store by default. For a self-signed
-core set `CORE_FINGERPRINT` to the TLS certificate's SHA-256 prefix (16 hex);
-the SDK then requires an exact match. The TLS fingerprint is a different value
-from the Noise `fp8` used for pairing — do not compare them.
+Only an explicit code selects the isolated `/ws/module-pair/v1` exchange.
+The SDK validates TLS and existing pins before C-01 XXpsk3, verifies Core's
+static key again before msg3, then accepts only a matching encrypted
+`module/pair.complete` confirmation. It saves the pin in
+`$VADE_DATA_DIR/core_pin.json` (default `data/core_pin.json`), closes this link
+and makes a **new IK connection** to register. Persist both the module key
+and pin. This is a module identity, not UI or admin access. There is no
+automatic fallback, pin replacement or retry of a failed code. The SDK
+returns 2 on failure. If interrupted after consumption, verify the keys
+before retrying ordinary IK or asking for another invitation for the same
+key. A Core restart invalidates pending module codes, not paired keys.
+Older versions require the pre-enrolled IK flow above.
+
+**TLS and Noise.** Use `wss://` with a certificate valid for the host.
+The SDK checks the CA chain, expiration and hostname even when a fingerprint
+is supplied. By default it uses the system roots. To trust a private CA or
+the core's own self-signed certificate, supply the trusted PEM via
+`CORE_TLS_CA_FILE`. Obtain the PEM, fingerprints and static key separately
+from the administrator; do not trust an unverified first connection.
+
+- `CORE_TLS_FINGERPRINT`: SHA-256 of the **whole TLS certificate DER** (not
+  the SPKI value shown by `--print-tls-fingerprint`).
+- `CORE_NOISE_FINGERPRINT`: SHA-256 of the raw static X25519 public key.
+  This optional check **does not replace** `CORE_PUBLIC_KEY` or the pin file.
+- Prefer 64 hex characters. A 16-hex prefix remains supported for compatibility.
+  The legacy `CORE_FINGERPRINT` means the certificate DER on `wss://`, or
+  the Noise key on `ws://`, never both. Conflicting settings fail closed.
+  Explicit TLS trust settings require `wss://`.
 
 **Reconnect.** Every disconnect restarts from IK + `module/register` (core may
 have restarted and lost the table). Backoff is 0.5 s → 30 s, ×2 per attempt,
@@ -186,8 +244,31 @@ side effects).
 
 **Heartbeat / drain.** Every 10 s the SDK sends `module/heartbeat {load,
 inflight}`; three failures in a row close the socket and trigger a reconnect.
+A module may call `app.set_service_health("offline")` (also `"degraded"`,
+`"unknown"` or `"ok"`). Only the latest enum is included in the next
+heartbeat. Keep probes and recovery in the module. This signal downgrades
+the instance's topology display only: it cannot change the registered tool
+table, the connection's health, or any grant. Older modules need no change.
 On `module/drain {grace_ms}` the module stops accepting calls, answers
 `{accepted:true}`, waits up to `grace_ms` for in-flight work, then exits 0.
+
+
+**Tool cancellation.** A known call waiting for a concurrency permit can be
+cancelled before its handler runs. A running async handler is cancelled
+cooperatively. A synchronous handler already submitted to the worker
+executor cannot be interrupted; its result is discarded if cancellation was
+accepted. Unknown or finished call IDs do nothing and create no pending
+state. The SDK does not replay calls across connections.
+
+**Subscriber provenance.** Only inside the active SDK event callback,
+`vade_sdk.transport.in_live_event_grant(app, topic, payload)` can confirm the
+exact payload came from the current authenticated receive task under the
+complete requested grant. `live_event_core_fingerprint(app, topic, payload)`
+returns the Core static key's full SHA-256 hex fingerprint in that scope and
+`None` otherwise. Use the original payload object, not a copy or a child
+task. A closed or changed connection, revocation, drain, synthetic local
+dispatch or older SDK cannot provide this signal. This is a local dispatch
+guard, **not** proof of content, a persistent credential or a new grant.
 
 **Concurrency.** `max_concurrency` (default 4) is an `asyncio.Semaphore`; sync
 tools run in worker threads so one blocking call cannot stall the heartbeat.

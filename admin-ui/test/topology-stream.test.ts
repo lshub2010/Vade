@@ -114,3 +114,42 @@ test('没有在途增量时快照仍是整表替换（服务端已删的节点�
   assert.equal(merged.appliedSeq, 0, '快照落地后水位归 0');
   assert.deepEqual(merged.edgeStates, {}, '全量视图是权威值，旧的 edge 叠加退场');
 });
+
+test('停用清单与离线状态独立；刷新、旧版本与 SSE 在途竞态', () => {
+  const items = { a: node('a', { state: 'offline' }), b: node('b', { state: 'offline' }) };
+  const disabled = applySnapshot(emptyStreamState(), items, [], ['a', 'unknown']);
+  assert.equal(disabled.enabledById?.get('a'), false);
+  assert.equal(disabled.enabledById?.get('b'), true);
+  assert.equal(disabled.enabledById?.has('unknown'), false);
+  assert.equal(applySnapshot(disabled, items).enabledById?.get('a'), undefined);
+  assert.equal(applySnapshot(disabled, items, [], [false]).enabledById?.get('a'), undefined);
+  const enable = frame({ type: 'node.upsert', id: 'a', node: items.a, changes: { enabled: true } }, '10');
+  const disable = frame({ type: 'node.upsert', id: 'b', changes: { enabled: false } });
+  const next = applySnapshot(disabled, items, [enable, disable], ['a']);
+  assert.equal(next.enabledById?.get('a'), true);
+  assert.equal(next.byId.a.state, 'offline');
+  assert.equal(next.enabledById?.get('b'), false);
+  const removed = applyStreamEvent(next, frame({ type: 'node.remove', id: 'b' }, '11')).state;
+  assert.equal(removed.enabledById?.has('b'), false);
+  const stale = applyStreamEvent(removed, enable).state;
+  assert.equal(stale, removed);
+  assert.equal(disabled.enabledById?.get('a'), false);
+});
+
+test('SSE 建连补抓相同快照不重建画布；工具、状态、心跳和权限变化仍可见', () => {
+  const initial = seeded(['a', 'b'], 11);
+  const same = applySnapshot(initial, { a: node('a'), b: node('b') }, [], ['a']);
+  assert.equal(same.byId, initial.byId);
+  assert.equal(same.edgeStates, initial.edgeStates);
+  assert.equal(same.appliedSeq, 0);
+  assert.equal(same.enabledById?.get('a'), false);
+  for (const difference of [
+    { tool_names: ['open'] }, { capabilities: ['tools'] }, { state: 'degraded' }, { last_seen: 1234.5 },
+  ]) {
+    const changed = applySnapshot(initial, { a: node('a', difference), b: node('b') });
+    assert.notEqual(changed.byId, initial.byId);
+  }
+  const replaced = applySnapshot(initial, { a: node('a'), c: node('c') });
+  assert.equal(replaced.byId.b, undefined);
+  assert.ok(replaced.byId.c);
+});

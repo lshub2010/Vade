@@ -36,6 +36,7 @@ export function ModuleNode({ data, selected }: NodeProps<TopoFlowNode>): ReactEl
       state={data.state}
       size={data.size}
       handleType="target"
+      targetSide={data.targetSide}
       ariaLabel={aria}
       selected={selected}
     >

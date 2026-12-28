@@ -1,9 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import { api, onUnauthorized, setAccessToken, setCsrfToken } from './api';
+import { api, getAccessToken, onUnauthorized, setAccessToken, setCsrfToken } from './api';
 import { hostMode, readHost } from './host';
 import type { HostMode } from './host';
-import { injectedSession, nativeLogin } from './nativeBridge';
 import type {
   HealthResponse,
   LoginChallenge,
@@ -23,7 +22,6 @@ export interface AuthApi {
   /** 浏览器 = 只读。写控件一律不渲染。 */
   readOnly: boolean;
   loginWithPassword: (password: string) => Promise<void>;
-  loginWithDevice: () => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -38,6 +36,7 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
   // 身份指纹：宿主注入优先；否则问 /admin/api/health（契约目前不含 fp8，没有就显示「未提供」）。
   useEffect(() => {
     const injected = readHost().fp8;
+    if (hostMode() === 'webview' && !injected) return;
     if (injected) {
       setFp8(injected);
       return;
@@ -65,14 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
   useEffect(() => {
     const host = hostMode();
     if (host === 'webview') {
-      const session = injectedSession();
-      if (session) {
-        setAccessToken(session.access_token);
-        if (session.csrf_token) setCsrfToken(session.csrf_token);
-        setPhase('authed');
-      } else {
-        setPhase('anon');
-      }
+      setPhase(getAccessToken() ? 'authed' : 'anon');
       return;
     }
 
@@ -83,9 +75,9 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
           anonymous: true,
           quietAuthFailure: true,
         });
-        if (!cancelled) setPhase('authed');
+        if (!cancelled) setPhase(current => current === 'checking' ? 'authed' : current);
       } catch {
-        if (!cancelled) setPhase('anon');
+        if (!cancelled) setPhase(current => current === 'checking' ? 'anon' : current);
       }
     })();
     return () => {
@@ -96,14 +88,12 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
   // 任意业务请求 401 → 清 token 回登录页（登录页自己的 401 已 quiet）。
   useEffect(
     () =>
-      onUnauthorized(() => {
-        setAccessToken(null);
-        setPhase('anon');
-      }),
+      onUnauthorized(() => setPhase('anon')),
     [],
   );
 
   const loginWithPassword = useCallback(async (password: string): Promise<void> => {
+    if (hostMode() !== 'browser') throw new Error('请在原生界面登录。');
     const challenge = await api<LoginChallenge>('/admin/api/login/challenge', {
       method: 'POST',
       body: {},
@@ -116,18 +106,11 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
       anonymous: true,
       quietAuthFailure: true,
     });
-    // browser 模式响应体不含 token，鉴权靠 Set-Cookie；device 模式才有 Bearer。
-    // 两种模式都返回 `csrf_token`：非 GET 请求的 double-submit 必须带上它。
-    // 先设 access（null 会清掉 csrf），再设 csrf。
-    setAccessToken('access_token' in result ? result.access_token : null);
-    if (result.csrf_token) setCsrfToken(result.csrf_token);
-    setPhase('authed');
-  }, []);
-
-  const loginWithDevice = useCallback(async (): Promise<void> => {
-    const session = await nativeLogin();
-    setAccessToken(session.access_token);
-    if (session.csrf_token) setCsrfToken(session.csrf_token);
+    if (result?.mode !== 'browser' || 'access_token' in result || 'refresh_token' in result ||
+        typeof result.csrf_token !== 'string' || !result.csrf_token) {
+      throw new Error('浏览器登录响应不符合只读会话契约。');
+    }
+    setCsrfToken(result.csrf_token);
     setPhase('authed');
   }, []);
 
@@ -149,10 +132,9 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
       deviceLabel,
       readOnly: mode === 'browser',
       loginWithPassword,
-      loginWithDevice,
       logout,
     }),
-    [phase, mode, fp8, deviceLabel, loginWithPassword, loginWithDevice, logout],
+    [phase, mode, fp8, deviceLabel, loginWithPassword, logout],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

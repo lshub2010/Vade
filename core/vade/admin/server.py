@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import ipaddress
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..errors import VadeError
 from ..logging import get_logger
@@ -30,6 +30,53 @@ DEFAULT_ADMIN_BIND = f"127.0.0.1:{ADMIN_PORT}"
 
 
 # ----------------------------------------------------------------- configuration
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_source_networks(values: list[str] | None) -> tuple[Network, ...]:
+    """Validate CLI CIDRs before acquiring a lock or creating any data."""
+    networks = []
+    for value in values or ():
+        for item in value.split(","):
+            try:
+                networks.append(ipaddress.ip_network(item.strip(), strict=True))
+            except ValueError:
+                raise VadeError("INVALID_ARGUMENT", "invalid --admin-allow-cidr network") from None
+    return tuple(networks)
+
+
+def restrict_sources(app: Any, networks: tuple[Network, ...]) -> Any:
+    """Optional additional restriction on the direct admin peer (C2 §T6).
+
+    Never trust a forwarded address. This wraps the whole admin plane,
+    including setup, health, SSE and static assets. It grants no access.
+    """
+    if not networks:
+        return app
+
+    async def restricted(scope, receive, send):
+        if scope["type"] not in {"http", "websocket"}:
+            return await app(scope, receive, send)
+        client = scope.get("client")
+        try:
+            peer = ipaddress.ip_address(client[0]) if client else None
+        except (ValueError, TypeError, IndexError):
+            peer = None
+        mapped = getattr(peer, "ipv4_mapped", None)
+        if peer is not None and any(peer in net or (mapped is not None and mapped in net)
+                                    for net in networks):
+            return await app(scope, receive, send)
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        from starlette.responses import JSONResponse
+        response = JSONResponse({"error": {"code": "PERMISSION_DENIED",
+                                            "message": "admin source not allowed"}}, status_code=403)
+        await response(scope, receive, send)
+
+    return restricted
+
+
 def parse_bind(value: object, *, default_host: str = "127.0.0.1", default_port: int = ADMIN_PORT) -> tuple[str, int]:
     """`"host:port"` (or bare `"host"`) → `(host, port)`.
 
@@ -123,12 +170,13 @@ def make_server(
     port: int,
     cert: str | Path | None,
     key: str | Path | None,
+    server_factory: Callable[[Any], Any] | None = None,
 ) -> Any:
     import uvicorn
 
     assert_isolated(host, port)
     require_tls(host, cert, key)
-    return uvicorn.Server(
+    return (server_factory or uvicorn.Server)(
         uvicorn.Config(
             app, host=host, port=port,
             ssl_certfile=str(cert) if cert else None,

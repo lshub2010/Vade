@@ -1,6 +1,6 @@
 # 现在到哪一步了（WHERE-ARE-WE）
 
-> 可直接贴给人的口径页。基线：`tmp/f15-contract`（基于 `fcf638e`，2026-11-22）；契约数字按 `schema/*.json` 重算，`tools/check_ledger.py` 复算通过。
+> **历史快照，不代表当前检出。** 现有入口见[首页](../README.zh-CN.md)。本页基线：`tmp/f15-contract`（基于 `fcf638e`，2026-11-22）；契约数字按 `schema/*.json` 重算，`tools/check_ledger.py` 复算通过。
 > 纪律：每一行带证据来源；核不出的写「未核实」；**不以「代码里存在 X」推断「X 生效」，不以计划充当现状**。
 > 完整对应关系见 `docs/rfc/LEDGER.md`（每条 RFC 一行，`tools/check_ledger.py` 可重跑自检）。
 

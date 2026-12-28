@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { api, describeError } from '../app/api';
+import { LocalModulesPanel } from './LocalModulesPanel';
 import { useAuth } from '../app/auth';
+import { RegistryToolbar } from '../canvas/RegistryToolbar';
+import { registryPage } from '../canvas/state/topologyLimit';
+import { NodeControls } from '../canvas/panel/NodeControls';
 import { ConfirmDialog } from '../app/ConfirmDialog';
 import { absoluteTime, formatRtt, relativeTime } from '../app/format';
 import type {
   NodeListResponse,
   NodePatchResponse,
-  NodeRevokeResponse,
   NodeView,
-  OkResponse,
 } from '../app/types';
 
-type ActionKind = 'disable' | 'enable' | 'disconnect' | 'revoke';
+type ActionKind = 'disable' | 'enable';
 
 interface PendingAction {
   node: NodeView;
@@ -66,10 +68,6 @@ function confirmTitle(kind: ActionKind, node: NodeView): string {
       return `停用 ${name}？`;
     case 'enable':
       return `启用 ${name}？`;
-    case 'disconnect':
-      return `断开 ${name}？`;
-    case 'revoke':
-      return `吊销 ${name}？`;
   }
 }
 
@@ -77,58 +75,51 @@ function ConfirmBody({ kind, node }: { kind: ActionKind; node: NodeView }): Reac
   if (kind === 'disable') {
     return (
       <p>
-        停用 <code>{node.module_id}</code> 将移除 {node.tool_count} 个工具（{toolList(node)}）；
-        当前会话不受影响，下一轮对话起模型将看不到它们。
+        停用 <code>{node.id}</code> 将停止路由至此实例；当前登记 {node.tool_count} 个工具（{toolList(node)}）；
+        同一模块的其他在线实例仍可能提供这些工具。
       </p>
     );
   }
-  if (kind === 'enable') {
-    return (
-      <p>
-        启用 <code>{node.module_id}</code> 后，其 {node.tool_count} 个工具将在下一轮对话起对模型可见。
-      </p>
-    );
-  }
-  if (kind === 'disconnect') {
-    return (
-      <p>
-        断开 <code>{node.module_id}#{node.instance_id}</code> 后该节点会立即掉线并尝试重连；
-        已登记的密钥与能力不受影响。
-      </p>
-    );
-  }
-  return (
-    <p>
-      吊销 <code>{node.module_id}#{node.instance_id}</code> 会立即关闭该节点的全部连接并移除其登记密钥；
-      节点必须重新配对才能接入。<strong>此操作不可撤销。</strong>
-    </p>
-  );
+  return <p>允许 <code>{node.id}</code> 重新接入。此操作不会启动进程，模块重新注册后工具才会恢复。</p>;
 }
 
 export function NodesPage(): ReactElement {
   const { readOnly } = useAuth();
   const [nodes, setNodes] = useState<NodeView[]>([]);
+  const [filter, setFilter] = useState('');
+  const [index, setIndex] = useState(0);
+  const visible = useMemo(() => registryPage(nodes, filter, index), [nodes, filter, index]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
   const [flash, setFlash] = useState('');
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [disabled, setDisabled] = useState<ReadonlySet<string>>(new Set());
+  const [controlId, setControlId] = useState<string | null>(null);
+  const [version, setVersion] = useState<0 | 1 | 2>(0);
+  const issued = useRef(0);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [now, setNow] = useState<number>(() => Date.now());
 
   const load = useCallback(async (signal?: AbortSignal): Promise<void> => {
+    const generation = ++issued.current;
     setLoading(true);
     try {
-      const data = await api<NodeListResponse>('/admin/api/nodes', { signal });
+      const data = await api<NodeListResponse>('/admin/api/nodes?governance_v1=1&governance_v2=1', { signal });
+      if (signal?.aborted || generation !== issued.current) return;
       setNodes(data.items);
+      const known = Array.isArray(data.disabled_ids) && data.disabled_ids.every(id => typeof id === 'string');
+      if (known) setDisabled(new Set(data.disabled_ids));
+      // Never downgrade a preview-aware peer to unconditional mutations on an
+      // incomplete response. A failed preview always stays a failed preview.
+      setVersion(previous => previous === 2 || data.governance_v2 === true ? 2 : known ? 1 : 0);
       setLoadError('');
     } catch (cause) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || generation !== issued.current) return;
       setLoadError(describeError(cause));
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (!signal?.aborted && generation === issued.current) setLoading(false);
     }
   }, []);
 
@@ -156,30 +147,11 @@ export function NodesPage(): ReactElement {
       setBusyId(node.id);
       setActionError('');
       try {
-        if (kind === 'revoke') {
-          const result = await api<NodeRevokeResponse>(`${base}/revoke`, { method: 'POST' });
-          setFlash(
-            `已吊销 ${node.module_id}：关闭 ${result.connections_closed} 个连接` +
-              (result.audit_id ? `（审计 ${result.audit_id}）` : ''),
-          );
-        } else if (kind === 'disconnect') {
-          await api<OkResponse>(`${base}/disconnect`, { method: 'POST' });
-          setFlash(`已断开 ${node.module_id}；节点会自动尝试重连。`);
-        } else {
-          const enabled = kind === 'enable';
-          const result = await api<NodePatchResponse>(base, { method: 'PATCH', body: { enabled } });
-          setDisabled((previous) => {
-            const next = new Set(previous);
-            if (enabled) next.delete(node.id);
-            else next.add(node.id);
-            return next;
-          });
-          setFlash(
-            `已${enabled ? '启用' : '停用'} ${node.module_id}：影响 ${result.impact.tool_count} 个工具、` +
-              `${result.impact.sessions_affected} 个会话` +
-              (result.audit_id ? `；审计 ${result.audit_id}` : ''),
-          );
-        }
+        const enabled = kind === 'enable';
+        const result = await api<NodePatchResponse>(base, { method: 'PATCH', body: { enabled } });
+        if (result.ok !== true || result.id !== node.id) throw new Error('回执不完整，请刷新核对。');
+        setFlash(`已${enabled ? '允许重新接入' : '停用'} ${node.id}` +
+          (result.audit_id ? `；审计 ${result.audit_id}` : ''));
         await load();
       } catch (cause) {
         setActionError(`${node.module_id}：${describeError(cause)}`);
@@ -225,6 +197,8 @@ export function NodesPage(): ReactElement {
         </div>
       ) : null}
 
+      <LocalModulesPanel />
+
       {loadError ? (
         <div className="alert" role="alert">
           <span>读取节点失败：{loadError}</span>
@@ -252,8 +226,14 @@ export function NodesPage(): ReactElement {
         </div>
       ) : null}
 
+      {visible.pages > 1 || filter.length > 0 ? (
+        <RegistryToolbar result={visible} filter={filter}
+          onFilter={value => { setFilter(value); setIndex(0); setControlId(null); }}
+          onPage={next => { setIndex(next); setControlId(null); }} />
+      ) : null}
+      {nodes.length > 0 && visible.total === 0 ? <p className="muted">没有匹配的节点。</p> : null}
       <ul className="node-list">
-        {nodes.map((node) => {
+        {visible.items.map((node) => {
           const isExpanded = expanded.has(node.id);
           const isDisabled = disabled.has(node.id);
           const busy = busyId === node.id;
@@ -326,7 +306,29 @@ export function NodesPage(): ReactElement {
                 </ul>
               ) : null}
 
-              {!readOnly && !node.revoked ? (
+              {!readOnly && !node.revoked && node.kind === 'module' && node.auth_mode === 'module_key'
+                && node.state !== 'pending' && node.state !== 'rejected' && (version === 2 ? (
+                <div className="node-control-slot">
+                  <button className="Button Button-sm" type="button"
+                    aria-expanded={controlId === node.id}
+                    onClick={() => setControlId(value => value === node.id ? null : node.id)}>
+                    {controlId === node.id ? '收起管理' : '管理此实例'}
+                  </button>
+                  {controlId === node.id && (
+                    <NodeControls node={node} enabled={!isDisabled} onRefreshNode={() => load()}
+                      onClose={() => { setControlId(null); void load(); }}
+                      onEnabledChange={(id, enabled) => setDisabled(previous => {
+                        const next = new Set(previous);
+                        if (enabled) next.delete(id); else next.add(id);
+                        return next;
+                      })}
+                      onNotice={(tone, message) => {
+                        setFlash(tone === 'ok' ? message : '');
+                        setActionError(tone === 'error' ? message : '');
+                      }} />
+                  )}
+                </div>
+              ) : version === 1 ? (
                 <div className="node-actions">
                   <button
                     type="button"
@@ -336,42 +338,18 @@ export function NodesPage(): ReactElement {
                   >
                     {isDisabled ? '启用' : '停用'}
                   </button>
-                  <button
-                    type="button"
-                    className="Button Button-sm"
-                    disabled={busy}
-                    onClick={() => setPending({ node, kind: 'disconnect' })}
-                  >
-                    断开
-                  </button>
-                  <button
-                    type="button"
-                    className="Button Button-sm Button-danger-ghost"
-                    disabled={busy}
-                    onClick={() => setPending({ node, kind: 'revoke' })}
-                  >
-                    吊销
-                  </button>
                 </div>
-              ) : null}
+              ) : <p className="muted">未提供管理状态，请使用兼容版本核对。</p>)}
             </li>
           );
         })}
       </ul>
 
-      {pending ? (
+      {pending && version === 1 && !readOnly ? (
         <ConfirmDialog
           title={confirmTitle(pending.kind, pending.node)}
-          confirmLabel={
-            pending.kind === 'disable'
-              ? '停用'
-              : pending.kind === 'enable'
-                ? '启用'
-                : pending.kind === 'disconnect'
-                  ? '断开'
-                  : '吊销'
-          }
-          danger={pending.kind === 'revoke' || pending.kind === 'disable'}
+          confirmLabel={pending.kind === 'disable' ? '停用' : '启用'}
+          danger={pending.kind === 'disable'}
           onCancel={() => setPending(null)}
           onConfirm={() => {
             const action = pending;

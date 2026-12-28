@@ -136,7 +136,7 @@ def new_device(ctx: AdminContext, *, label: str = "phone", hardware_backed: bool
 
 
 async def login_with_device(client: httpx.AsyncClient, ctx: AdminContext, device, key,
-                            *, origin: str = ORIGIN):
+                            *, origin: str = ORIGIN, password: str = PASSWORD):
     response = await client.post("/admin/api/login/challenge", json={})
     assert response.status_code == 200, response.text
     challenge = response.json()
@@ -144,7 +144,7 @@ async def login_with_device(client: httpx.AsyncClient, ctx: AdminContext, device
     return await client.post(
         "/admin/api/login",
         json={
-            "challenge_id": challenge["challenge_id"], "password": PASSWORD,
+            "challenge_id": challenge["challenge_id"], "password": password,
             "device_id": device.device_id, "signature": signature,
         },
         headers={"Origin": origin},

@@ -45,6 +45,8 @@ class Identity:
 
     @property
     def ffi(self) -> Any:
+        if self._ffi is None:
+            raise VadeError("UNAVAILABLE", "identity is closed")
         return self._ffi
 
     @property
@@ -65,7 +67,19 @@ class Identity:
 
     def secret_hex(self) -> str:
         """Only caller: `save()`. Kept explicit so nothing serialises it by accident."""
+        if self._ffi is None:
+            raise VadeError("UNAVAILABLE", "identity is closed")
         return self._secret_hex
+
+    def close(self) -> None:
+        """Drop our references before interpreter teardown, retaining public metadata.
+
+        The generated binding owns the handle and its destructor. Never call
+        its free function manually: a live transport may own a separate reference.
+        Python cannot reliably zero an immutable string; just stop retaining it.
+        """
+        self._secret_hex = ""
+        self._ffi = None
 
 
 def _protect(path: Path) -> None:

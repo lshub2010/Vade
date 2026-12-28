@@ -21,16 +21,37 @@ __all__ = [
 ]
 
 
+def build_engine(app: Any) -> PolicyEngine:
+    def live_risk(tool_id: str) -> str | None:
+        read = getattr(getattr(app, "registry", None), "registered_risk", None)
+        return read(tool_id) if callable(read) else None
+
+    return PolicyEngine(
+        app.config.get("policy.tool_risk", {}),
+        require_registration=True,
+        medium_requires_approval=bool(app.config.get("policy.medium_requires_approval", False)),
+        live_risk=live_risk,
+    )
+
+
 def install(app: Any) -> None:
     if getattr(app, "approval_port", None) is not None:
         return
     timeout_s = float(app.config.get("policy.approval_timeout_s", 60))
-    engine = PolicyEngine(
-        app.config.get("policy.tool_risk", {}) or {},
-        medium_requires_approval=bool(app.config.get("policy.medium_requires_approval", False)),
-    )
+    engine = getattr(app, "policy", None)
+    if not isinstance(engine, PolicyEngine):
+        engine = build_engine(app)
+
+    def approval_epoch(module_id: str) -> int:
+        # The registry may be installed after policy. Resolve on each read,
+        # including a decision received on the independent admin listener.
+        registry = getattr(app, "registry", None)
+        read = getattr(registry, "approval_epoch", None)
+        return read(module_id) if callable(read) else 0
+
     manager = ApprovalManager(
         timeout_s=timeout_s, engine=engine, audit=getattr(app, "audit", None),
+        approval_epoch=approval_epoch,
     )
     # `waiting_approval` is only observable if somebody writes it: the queue
     # owns turn state, so the hook is the same seam `input` uses. It is resolved
@@ -44,15 +65,12 @@ def install(app: Any) -> None:
     app.policy = engine
     app.approvals = manager
 
-    def _session_closed(event: Any) -> None:
+    async def _session_closed(event: Any) -> None:
         session_id = getattr(event, "session_id", None) or (event if isinstance(event, str) else None)
-        if not session_id:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        loop.create_task(manager.on_session_end(str(session_id)))
+        if session_id:
+            # Finish clearing the grants before deletion is acknowledged or
+            # the data loop exits; a detached task could be cancelled first.
+            await manager.on_session_end(str(session_id))
 
     hooks = getattr(app, "on_session_end", None)
     if isinstance(hooks, list):

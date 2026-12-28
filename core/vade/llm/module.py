@@ -12,6 +12,7 @@ complete OpenAI-shaped message and this adapter yields it as a single `Delta`.
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..errors import VadeError
@@ -123,8 +124,10 @@ class ModuleLLMProvider:
         args["temperature"] = self.temperature
         tool_id = f"{record.manifest.module_id}/{MODEL_TOOL}"
         # A model module is not session scoped: no `injects` on M6, so no ctx.
+        # Concurrent turns share the same instance. The SDK keys cancellation
+        # by call_id, so each dispatch needs its own opaque ID, even on retry.
         result = await self.router.call(
-            tool_id, args, session_id="", call_id=f"llm-{record.instance_id}", deadline_ms=self.timeout_ms
+            tool_id, args, session_id="", call_id=f"llm-{uuid.uuid4().hex}", deadline_ms=self.timeout_ms
         )
         if not result.ok:
             raise VadeError(result.code or "UNAVAILABLE", result.message or "model module call failed")

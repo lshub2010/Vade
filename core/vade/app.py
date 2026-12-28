@@ -18,6 +18,7 @@ import importlib
 import inspect
 import pkgutil
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,9 @@ class App:
         self.prompt_hooks: list[Any] = []
         self.tool_failure_hooks: list[Any] = []
         self.on_session_end: list[Any] = []
+        self.on_turn_terminal: list[Any] = []
+        self.on_session_delete: list[Any] = []
+        self.stopping = False
         self.approval_port: Any = None
         #: C3's `MemoryPort` adapter (`vade.memory`). Optional: a core without a
         #: registered memory module keeps it as an adapter that answers
@@ -83,7 +87,13 @@ class App:
 
     # ------------------------------------------------------------------ lifecycle
     async def startup(self) -> None:
+        self.stopping = False
         cfg = self.config
+        # Compile C-18 before opening any files or accepting a registration.
+        # C-02 and the approval adapter must use one immutable configuration.
+        from .policy import build_engine
+
+        self.policy = build_engine(self)
         vade_logging.setup_logging(str(cfg.get("core.log_level", "info")))
         data_dir = Path(str(cfg.get("core.data_dir", "./data")))
 
@@ -92,21 +102,31 @@ class App:
             "core identity loaded",
             extra={"code": None, "msg": f"fingerprint={self.identity.fp8}"},
         )
+        self.whitelist = Whitelist(data_dir / "identity" / "whitelist.json", on_revoke=self._revoke_connection)
         self.registry = Registry(
+            configured_risk=self.policy.configured_risk,
             heartbeat_interval_s=self.heartbeat_interval_s,
             close_connection=self._close_connection,
+            drain_connection=self._drain_connection,
             paired_fingerprint=self._paired_fingerprint,
+            persist_enabled=self.whitelist.set_module_enabled,
         )
         # Every revoke path — the whitelist callback and the admin route that
         # calls the registry directly — must close handshaken-but-unregistered
         # sockets too. The registry cannot see them; this wrapper can.
         self._install_revoke_sweep()
         self.registry_api = RegistryAPI(self.registry)
-        self.whitelist = Whitelist(data_dir / "identity" / "whitelist.json", on_revoke=self._revoke_connection)
+        for entry in self.whitelist.entries():
+            if entry.module_only or entry.module_disabled:
+                self.registry.restore_enrolled_module(entry.module_id, entry.instance_id, entry.fingerprint,
+                                                      enabled=not entry.module_disabled)
         self.pairing = PairingStore(
             data_dir / "pairing.sqlite3",
             existing_fingerprint=self._existing_module_fingerprint,
+            core_public_key=self.identity.public_key,
+            on_invalidate=self._audit_module_invite,
         )
+        self.pairing.add_slot_listener(self.registry.invitation_slot)
 
         install_slots(self)
         # Import first, then let the package replace the attribute with its
@@ -128,7 +148,45 @@ class App:
         self.module_caller = ConnectionCaller(self._connections)
         self.started = True
 
+    async def quiesce(self) -> None:
+        """Publish terminal/close notifications before transport teardown.
+
+        Stop accepting new RPCs, keep the store and sockets alive, and give
+        bounded best-effort subscriber queues a single shared flush deadline.
+        """
+        if self.stopping:
+            return
+        self.stopping = True
+        finish = getattr(getattr(self, "session", None), "quiesce", None)
+        if callable(finish):
+            await finish()
+        bus = getattr(self, "event_bus", None)
+        if bus is not None:
+            try:
+                await asyncio.wait_for(bus.drain(), timeout=5.0)
+            except Exception as exc:
+                log.warning("event flush incomplete", extra={
+                    "code": "UNAVAILABLE", "msg": type(exc).__name__,
+                })
+            finally:
+                bus.close()
+
     async def shutdown(self) -> None:
+        try:
+            await self._shutdown_components()
+        finally:
+            # Listener/factory closures can keep the App graph alive after
+            # asyncio.run returns. Release the native owner while its library
+            # and runtime are still available, even if component cleanup failed.
+            if isinstance(self.identity, Identity):
+                self.identity.close()
+            self.started = False
+
+    async def _shutdown_components(self) -> None:
+        await self.quiesce()
+        managed = getattr(getattr(self, "admin", None), "local_modules", None)
+        if managed is not None:
+            await managed.close()
         # C5a retention first: it is the one thread that touches the audit
         # store without a caller asking. Left running, a sweep could DROP a day
         # table while the next process holds the same file — and a joined stop
@@ -165,7 +223,11 @@ class App:
                 result = closer()
                 if inspect.isawaitable(result):
                     await result
-        self.started = False
+        # The last session may have queued rows in its close hooks. Drain
+        # both audit queues after those producers stop and before process exit.
+        writer = getattr(self, "audit_writer", None)
+        if writer is not None and callable(getattr(writer, "close", None)):
+            await asyncio.to_thread(writer.close)
 
     # ------------------------------------------------------------------ hooks
     def _connections(self) -> dict[str, Any]:
@@ -185,6 +247,28 @@ class App:
         connection = self._connections().get(connection_id)
         if connection is not None:
             connection.request_close(1001, "closed by core")
+
+    def _drain_connection(self, connection_id: str) -> None:
+        """Graceful operator disable only; revocation never calls this."""
+        connection = self._connections().get(connection_id)
+        request = getattr(connection, "request_drain", None)
+        if callable(request):
+            managed = getattr(getattr(self, "admin", None), "local_modules", None)
+            if managed is not None:
+                managed.on_drain(connection, getattr(getattr(connection, "crypto", None), "remote_fingerprint", ""))
+            request()
+        else:
+            self._close_connection(connection_id)
+
+    def _audit_module_invite(self, module_id: str, reason: str) -> None:
+        audit = getattr(self, "audit", None)
+        if audit is not None:
+            try:
+                audit.record({"kind": "module.invite.invalidated", "status": "denied",
+                              "code": "CODE_EXPIRED" if reason == "expired" else "CODE_INVALID",
+                              "module_id": module_id, "extra": {"reason": reason}})
+            except Exception:
+                log.error("module invitation audit unavailable")
 
     def _existing_module_fingerprint(self, module_id: str) -> str | None:
         """Constraint 5 input: the key already paired to this module, if any."""
@@ -232,8 +316,8 @@ class App:
             return
         original = registry.revoke_fingerprint
 
-        def revoke_and_sweep(fingerprint: str) -> tuple[str, ...]:
-            closed = tuple(original(fingerprint))
+        def revoke_and_sweep(fingerprint: str, *, guard=None) -> tuple[str, ...]:
+            closed = tuple(original(fingerprint) if guard is None else original(fingerprint, guard=guard))
             self._close_matching_connections(fingerprint, skip=set(closed))
             return closed
 
@@ -330,6 +414,8 @@ class App:
         # must fail closed — a paired module A declaring itself as B would
         # otherwise inherit B's tools and approval surface (review D1).
         fingerprint = self._peer_fingerprint(connection)
+        if getattr(connection, "module_only", False) and manifest.role == "ui":
+            return RpcError("PERMISSION_DENIED", "module pairing does not grant a UI device identity")
         claimed = f"{manifest.module_id}#{manifest.instance_id}"
         allowed = self._paired_devices(fingerprint)
         if not allowed:
@@ -345,6 +431,9 @@ class App:
                 f"(paired to {sorted(allowed)!r})",
                 fatal=True,
             )
+        managed = getattr(getattr(self, "admin", None), "local_modules", None)
+        if managed is not None and not managed.accepts(manifest, fingerprint, connection.connection_id):
+            return RpcError("PERMISSION_DENIED", "local module does not match the approved release")
         # The claim is now proven by the pairing record, so bind it: blob
         # tokens and `ui/*` page authorisation read `connection.device_id`, and
         # a pooled worker must carry its own name, not a sibling's.
@@ -371,6 +460,12 @@ class App:
             )
         except VadeError as exc:
             return RpcError(exc.code, exc.message)
+        # Only a successful, verified registration may name a node for
+        # liveness, disconnect and audit. Neither heartbeat params nor an
+        # untrusted manifest on a rejected registration can select a node.
+        connection.registered_node = (manifest.module_id, manifest.instance_id)
+        if managed is not None:
+            managed.registered(manifest, fingerprint, connection.connection_id)
         # A successful register is a new link: clear the old failure window so a
         # reconnect after a restart is not refused by a circuit opened during
         # the outage (see CircuitBreaker.reset).
@@ -414,7 +509,50 @@ class App:
             # the push is best-effort, so skipping it is correct.
             return
 
-    async def push_module_config(self, connection: Any, manifest: Any) -> None:
+    def _evolve_consumer(self, connection: Any, manifest: Any) -> bool:
+        """No policy disclosure to a role claim, stale socket or undeclared peer."""
+        bus = getattr(self, "event_bus", None)
+        if bus is None or getattr(manifest, "role", None) != "evolve":
+            return False
+        who = bus.identify(connection)
+        return (who.module_id == manifest.module_id and who.instance_id == manifest.instance_id
+                and who.role == "evolve" and bool({"session.turn", "session.closed"} & set(who.declared))
+                and bus.table.is_allowlisted(who.module_id, who.fingerprint))
+
+    def refresh_evolve(self, key: str) -> list[asyncio.Task[Any]]:
+        """Schedule only for the currently authenticated, opted-in consumers."""
+        wire_key = {"evolve.enabled": "evolve_enabled", "evolve.nudge_interval": "nudge_interval"}[key]
+        tasks: list[asyncio.Task[Any]] = []
+        if self.registry is None:
+            return tasks
+        for record in self.registry.snapshot():
+            if not record.enabled or not record.connection_id or record.role != "evolve":
+                continue
+            conn = self._connections().get(record.connection_id)
+            if conn is None or not self._evolve_consumer(conn, record.manifest):
+                continue
+            declared = record.manifest.config_schema or {}
+            if wire_key not in declared:
+                if wire_key == "evolve_enabled" and not self.event_bus.evolve_enabled:
+                    # Older consumers have no stop notification. Disconnect an
+                    # active subscription once so its background jobs stop;
+                    # registration may resume, but transcript access may not.
+                    sub = self.event_bus.table.get(record.connection_id)
+                    if sub and sub.topics and callable(getattr(conn, "request_close", None)):
+                        conn.request_close(1001, "evolve disabled")
+                continue
+            from .registry.limit_delivery import on_connection_loop
+
+            task = asyncio.create_task(on_connection_loop(
+                conn, lambda link=conn, manifest=record.manifest: self.push_module_config(link, manifest),
+            ))
+            self._config_tasks.add(task)
+            task.add_done_callback(self._config_tasks.discard)
+            task.add_done_callback(_log_config_push_failure)
+            tasks.append(task)
+        return tasks
+
+    async def push_module_config(self, connection: Any, manifest: Any) -> frozenset[str]:
         """Send `module/config` when the module declared keys core has values for.
 
         Never raises: a config push is best-effort. A module that cannot apply a
@@ -422,15 +560,44 @@ class App:
         """
         declared = getattr(manifest, "config_schema", None) or {}
         if not declared:
-            return  # module accepts nothing pushed (every pre-RFC-0018 module)
+            return frozenset()  # no declared config
+        from .registry.recall_policy import reserved_fields, send_recall_policy
+
         configured = self.module_config(manifest.module_id)
+        for name in reserved_fields(manifest):
+            configured.pop(name, None)
+        # Consent can NEVER come from modules.*. Both values are derived
+        # from the effective Core policy only for authenticated consumers.
+        configured.pop("evolve_enabled", None)
+        # Never allow modules.* or a config source to invent an active revision.
+        # This one-shot value is minted only on authorized close deliveries.
+        configured.pop("active_skill_revisions", None)
+        # A declaration of support, not a remotely controllable grant.
+        configured.pop("transcript_result_digest_v1", None)
+        if manifest.role == "evolve":
+            from .registry.session_policy import managed_fields
+
+            # Only the live, pinned, subscribed path can supply these limits.
+            for name in managed_fields(manifest):
+                configured.pop(name, None)
+            configured.pop("nudge_interval", None)
+            if self._evolve_consumer(connection, manifest):
+                bus = self.event_bus
+                if "evolve_enabled" in declared:
+                    configured["evolve_enabled"] = bus.evolve_enabled and bus.table.allow_transcript
+                if "nudge_interval" in declared:
+                    interval = self.config.get("evolve.nudge_interval", 10)
+                    if type(interval) is int and 5 <= interval <= 50:
+                        configured["nudge_interval"] = interval
+                    else:
+                        self._audit_config(manifest, "nudge_interval", "outside_policy_range")
         if not configured:
-            return
+            return await send_recall_policy(self, connection, manifest)
         values, rejected = filter_values(declared, configured)
         for key, reason in rejected:
             self._audit_config(manifest, key, reason)
         if not values:
-            return
+            return await send_recall_policy(self, connection, manifest)
         key = (manifest.module_id, manifest.instance_id)
         previous_revision, previous_values = self._config_pushes.get(key, (None, None))
         # Same values (a reconnect) reuse the revision the module already holds;
@@ -438,14 +605,17 @@ class App:
         revision = revision_for(previous_revision, changed=values != previous_values)
         self._config_pushes[key] = (revision, dict(values))
         try:
-            await connection.notify(
-                "module/config", {"revision": revision, "values": values}
-            )
+            async with asyncio.timeout(2.0):
+                await connection.notify("module/config", {"revision": revision, "values": values})
+            return frozenset(values) | await send_recall_policy(self, connection, manifest)
         except Exception as exc:  # best-effort: the link may already be closing
             log.warning(
                 "module/config push failed",
-                extra={"code": None, "msg": f"{type(exc).__name__}: {exc}"},
+                extra={"code": None, "msg": type(exc).__name__},
             )
+            if values.get("evolve_enabled") is False and callable(getattr(connection, "request_close", None)):
+                connection.request_close(1001, "evolve disabled")
+            return frozenset()
 
     def module_config(self, module_id: str) -> dict[str, Any]:
         """Configured values for one module, from `[modules.<module_id>]` (C-18 1.2.0).
@@ -508,6 +678,9 @@ class App:
         fingerprint = self._peer_fingerprint(connection)
         try:
             manifest = validate_manifest(params if params is not None else {})
+            managed = getattr(getattr(self, "admin", None), "local_modules", None)
+            if managed is not None and not managed.accepts(manifest, fingerprint, connection.connection_id, update=True):
+                return RpcError("PERMISSION_DENIED", "local capabilities must match the current approved module")
             epoch = self.registry.update_capabilities(manifest, fingerprint=fingerprint)
         except ManifestError as exc:
             return RpcError("MANIFEST_INVALID", exc.message)
@@ -538,12 +711,47 @@ def make_rpc_handler(app: App) -> Any:
             # A response is not a request: `Connection` routes it to its own
             # pending-request table before this handler is ever called.
             return None
+        if getattr(app, "stopping", False):
+            return RpcError("UNAVAILABLE", "core is shutting down")
+        if getattr(connection, "module_only", False):
+            # A PSK-paired module gets the C-05 module surface only. Its
+            # identity never implies UI/session/blob or administrative power.
+            fp = getattr(connection, "device_key", None)
+            if (app.whitelist is None or not fp or not app.whitelist.module_only(fp)
+                    or app.registry is None or app.registry.is_revoked(fp)):
+                return RpcError("PERMISSION_DENIED", "module key is not active")
+            if method != "module/register" and (
+                    not getattr(connection, "registered_node", None)
+                    or method not in ("module/heartbeat", "module/capabilities.update",
+                                      "events/subscribe", "skill/proposal")):
+                return RpcError("PERMISSION_DENIED", "a registered module method is required")
         if method == "module/register":
             return app.register_module(connection, params)
         if method == "module/capabilities.update":
             return app.update_module_capabilities(connection, params)
         if method == "module/heartbeat":
-            return {}
+            if not isinstance(params, Mapping):
+                return RpcError("INVALID_ARGUMENT", "heartbeat params must be an object")
+            load, inflight = params.get("load"), params.get("inflight")
+            if type(load) not in (int, float) or not 0 <= load <= 1:
+                return RpcError("INVALID_ARGUMENT", "load must be between 0 and 1", {"field": "load"})
+            if type(inflight) is not int or inflight < 0:
+                return RpcError("INVALID_ARGUMENT", "inflight must be a non-negative integer",
+                                {"field": "inflight"})
+            node = getattr(connection, "registered_node", None)
+            extra = {}
+            if "service_health" in params:
+                status = params["service_health"]
+                if not isinstance(status, str) or status not in {"ok", "degraded", "offline", "unknown"}:
+                    return RpcError("INVALID_ARGUMENT", "invalid service health", {"field": "service_health"})
+                if (node is None or not getattr(connection, "connection_id", None)
+                        or getattr(connection, "auth_mode", None) != "module_key"
+                        or getattr(connection, "browser_session", False)):
+                    return RpcError("PERMISSION_DENIED", "service health requires a registered module")
+                extra["service_health"] = status
+            if node is not None and app.registry is not None:
+                app.registry.touch(*node, connection_id=connection.connection_id, **extra)
+            return {"ok": True, "server_time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
         # C3 publishes `app.session_handlers` (ui/attach, ui/submit, ...). One
         # lookup here is the whole wire; otherwise ui/* is NOT_FOUND on a real
         # socket and T6 only exists in unit tests.
@@ -591,6 +799,12 @@ def install_components(app: App, strict: bool) -> set[str]:
     bind_ports = getattr(admin, "bind_ports", None)
     if callable(bind_ports):
         bind_ports(app)
+
+    # Events installs before session. Record the consent boundary only now
+    # that the store is present, before any turns can start.
+    prepare = getattr(getattr(app, "event_bus", None), "prepare_evolve", None)
+    if callable(prepare):
+        prepare()
 
     missing = REQUIRED - present
     if missing and strict:

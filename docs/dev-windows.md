@@ -1,6 +1,14 @@
 # Windows 开发环境说明
 
-本仓库目前**没有 CI 配置**，Linux 侧的测试与契约检查由人工在 Linux 验证环境执行；这份文档只记录在 **Windows 开发机** 上跑通开发循环所需的额外信息。两边的行为差异见「平台差异」一节。
+> **历史开发记录，不是当前 Core 的 Windows 部署说明。** 当前 `core/vade/_startup_security.py` 在
+> 不支持其进程保护的平台拒绝启动服务；不要关闭保护。Windows 桌面客户端是
+> [独立仓库](https://github.com/lshub2010/vade-client)。请用客户端自己的构建说明，
+> 在受支持的 Linux 主机上运行配套 Core。下文机器路径、工具版本和结果仅限原记录环境。
+
+[REQ-001 · NFR-7](requirements.md) 将原生 Windows Core 排除在 v1 部署目标外。
+可在 Windows 上单独运行适用的解析、契约、配置或客户端测试。若服务因缺少等效转储保护拒绝启动，
+记录为不支持的平台；计时、文件锁和子进程失败须分别复现，不应一概归因于权限位，也不能因此忽略全部失败。
+采用 WSL2 或 Linux 虚拟机时以实际 Linux 进程、文件权限与网络验证结果为准。
 
 ## 1. 工具链
 
@@ -62,7 +70,7 @@ D:/HermesWorkspace/Vade/Vade/.venv/Scripts/python.exe tools/check_contracts.py
 D:/HermesWorkspace/Vade/Vade/.venv/Scripts/python.exe docs/check_docs.py
 ```
 
-期望结果：全量测试 `1632 passed, 7 failed, 1 skipped`。那 7 个失败**全部是 Windows 平台限制，不是代码问题**（详见 §4）：6 个是 `0600`/`0700` 权限位断言（Windows 无 POSIX 权限位语义），1 个是 `test_python_m_vade_admin_listener_stops_cleanly_on_sigterm`（Windows 没有真正的 SIGTERM，进程被 `TerminateProcess` 硬杀，返回码非 0）。在 Linux 上这些全部通过。
+当时记录的全量测试 `1632 passed, 7 failed, 1 skipped`。当时把这 7 个失败归为平台差异（仅指该次运行，详见 §4）：6 个是 `0600`/`0700` 权限位断言（Windows 无 POSIX 权限位语义），1 个是 `test_python_m_vade_admin_listener_stops_cleanly_on_sigterm`（Windows 没有真正的 SIGTERM，进程被 `TerminateProcess` 硬杀，返回码非 0）。在 Linux 上这些全部通过。
 
 契约检查应为 `contracts: OK`。
 

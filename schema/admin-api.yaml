@@ -1,7 +1,14 @@
 openapi: 3.1.0
 info:
   title: Vade admin plane API
-  version: 1.0.0
+  version: 1.6.0
+  x-vade-appends:
+    - {version: 1.1.0, rfc: RFC-0025, status: proposed, adds: [nodes.governance_v1, nodes.disabled_ids]}
+    - {version: 1.2.0, rfc: RFC-0026, status: proposed, adds: [config.limits, config.delivery]}
+    - {version: 1.3.0, rfc: RFC-0028, status: proposed, adds: [invites.instance_id]}
+    - {version: 1.4.0, rfc: RFC-0029, status: proposed, adds: [nodes.governance_v2, nodes.governance, nodes.if_match]}
+    - {version: 1.5.0, rfc: RFC-0031, status: proposed, adds: [local-modules, local-modules.install]}
+    - {version: 1.6.0, rfc: RFC-0033, status: proposed, adds: [skills.local_zip, skills.zip_review, skills.native_review_step_up]}
   x-contract-id: C-08
   x-owner: C5a
   x-status: frozen
@@ -439,6 +446,74 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
 
   # ------------------------------------------------------------------ nodes
+  /admin/api/local-modules:
+    get:
+      tags: [nodes]
+      summary: 预审的 Core 本机离线模块清单及连接状态（RFC-0031）
+      description: |
+        未配置时清单为空。只有通过 HTTPS、已签名登记设备的单一管理 Bearer 且无
+        Cookie 时，可操作行才有 etag。ready 表示已认证并登记，不代表业务工具配置完成。
+      responses:
+        "200":
+          description: 本机提供项；不含路径、命令、配置、密钥、邀请或后端日志
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 16
+                    items: {$ref: "#/components/schemas/LocalModule"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /admin/api/local-modules/install:
+    post:
+      security: [{bearerAuth: []}]
+      tags: [nodes]
+      summary: 签名设备管理员确认后，安装并自动接入本机模块（RFC-0031）
+      description: |
+        仅注册设备、HTTPS、无 Cookie、无查询参数；单个强 If-Match 绑定登录会话、
+        完整本机安装项和治理版本，使用即失效。密码只用于本次复核，最长 1024 UTF-8
+        字节。不得静默重试。409 时重新获取及人工确认。202 不代表成功，由清单查询结果。
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: {$ref: "#/components/schemas/LocalModuleTag"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [module_id, instance_id, sha256, password]
+              properties:
+                module_id: {$ref: "#/components/schemas/LocalModule/properties/module_id"}
+                instance_id: {$ref: "#/components/schemas/LocalModule/properties/instance_id"}
+                sha256: {$ref: "#/components/schemas/LocalModule/properties/sha256"}
+                password: {type: string, minLength: 1, maxLength: 1024, writeOnly: true}
+      responses:
+        "202":
+          description: 已接受本次请求，尚未证明已连接
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [state]
+                properties:
+                  state: {type: string, const: installing}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "503":
+          description: 安装操作无法记入审计，未执行
   /admin/api/nodes:
     get:
       tags: [nodes]
@@ -447,6 +522,17 @@ paths:
         字段白名单：id, kind, module_id, instance_id, label, capabilities, state, endpoint,
         protocol, version, auth_mode, rtt_ms, last_seen, x, y, revoked, tool_count, tool_names。
         `endpoint` 只保留 `scheme://host:port`；不透传 manifest、公钥、PSK、pair_code、header。
+      parameters:
+        - in: query
+          name: governance_v1
+          required: false
+          schema: {type: string, const: "1"}
+          description: 仅显式选择时，在列表外层附加停用 ID 清单。离线与停用并不等价。
+        - in: query
+          name: governance_v2
+          required: false
+          schema: {type: string, const: "1"}
+          description: 同时给 governance_v1=1 时，设备签名会话额外得到治理预览能力标记。
       responses:
         "200":
           description: 节点列表
@@ -458,6 +544,12 @@ paths:
                   items:
                     type: array
                     items: {$ref: "#/components/schemas/Node"}
+                  governance_v2: {type: boolean, const: true}
+                  disabled_ids:
+                    type: array
+                    items: {type: string}
+                    uniqueItems: true
+                    description: RFC-0025；只含 items 内未被吊销且被停用的节点。缺失表示未提供，不代表已启用。
         "401": {$ref: "#/components/responses/Unauthorized"}
   /admin/api/nodes/{id}:
     get:
@@ -481,6 +573,7 @@ paths:
         降低 risk → `403 RISK_DOWNGRADE_FORBIDDEN`。
       parameters:
         - $ref: "#/components/parameters/NodeId"
+        - $ref: "#/components/parameters/NodeIfMatch"
       requestBody:
         required: true
         content:
@@ -506,18 +599,21 @@ paths:
                   ok: {type: boolean}
                   id: {type: string}
                   impact: {$ref: "#/components/schemas/Impact"}
-                  audit_id: {type: string}
+                  audit_id: {type: [string, "null"]}
+                  audit_unavailable: {type: boolean}
                 required: [ok, impact]
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
   /admin/api/nodes/{id}/revoke:
     post:
       tags: [nodes]
       summary: 吊销节点（破坏性）
       parameters:
         - $ref: "#/components/parameters/NodeId"
+        - $ref: "#/components/parameters/NodeIfMatch"
       responses:
         "200":
           description: 已吊销
@@ -528,16 +624,20 @@ paths:
                 properties:
                   ok: {type: boolean}
                   connections_closed: {type: integer}
-                  audit_id: {type: string}
+                  unbound: {type: array, items: {type: string}}
+                  audit_id: {type: [string, "null"]}
+                  audit_unavailable: {type: boolean}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
   /admin/api/nodes/{id}/disconnect:
     post:
       tags: [nodes]
       summary: 断开并等待重连
       parameters:
         - $ref: "#/components/parameters/NodeId"
+        - $ref: "#/components/parameters/NodeIfMatch"
       responses:
         "200":
           description: 已断开
@@ -547,6 +647,27 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /admin/api/nodes/{id}/governance:
+    get:
+      tags: [nodes]
+      summary: 设备签名管理员预览模块操作的影响范围和版本（RFC-0029）
+      description: 只有已配对或登记的模块节点。无原文 manifest、端点或密钥。先预览再确认；失败不能自动降级为无条件变更。
+      parameters:
+        - $ref: "#/components/parameters/NodeId"
+      responses:
+        "200":
+          description: 此节点的受限治理投影
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodeGovernance"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "501":
+          description: 关联范围超出可审阅上限；不能只确认部分实例。
 
   # ---------------------------------------------------------------- invites
   /admin/api/invites:
@@ -557,6 +678,12 @@ paths:
         `purpose=module` 必须带 `module_id`；一个码只服务一个用途（`module` 走 XX 配对，
         `browser` 换 cookie）。响应还要带 `node_id`，模块接入时绑同一个节点，
         否则画布会多出节点。
+        模块邀请的实际有效期为 min(ttl, 180) 秒，以响应 expires_at 为准。
+        同一模块只有一张生效邀请；首配流程见 RFC-0023（候选）。
+        RFC-0028（候选）：模块可传 instance_id，精确绑定 module_id#instance_id，
+        从 pending 到首次注册沿用相同的节点 ID。未指定时沿用旧的 module_id#pending
+        临时别名，配对后先移除别名再展示实际身份。邀请码只能通过 invite_id 撤销；
+        未入网的占位本身没有节点管理权限、工具或能力。浏览器邀请不可传 instance_id。
       requestBody:
         required: true
         content:
@@ -566,6 +693,7 @@ paths:
               properties:
                 purpose: {type: string, enum: [module, browser], default: module}
                 module_id: {type: string}
+                instance_id: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,31}$'}
                 ttl: {type: integer, default: 600}
               additionalProperties: false
       responses:
@@ -688,6 +816,12 @@ paths:
     put:
       tags: [governance]
       summary: 改一项配置（未知键 400，危险项缺 confirm 409）
+      parameters:
+        - in: header
+          name: If-Match
+          required: false
+          schema: {type: string}
+          description: 带版本的键需提交从同一内核同一配置行读取的 etag，冲突 409；既有 evolve.daily_token_budget、evolve.enabled、evolve.nudge_interval 兼容未提供 If-Match 的旧端请求，提供时严格校验。
       requestBody:
         required: true
         content:
@@ -710,6 +844,10 @@ paths:
                 properties:
                   applied: {type: boolean}
                   needs_restart: {type: boolean}
+                  delivery:
+                    type: string
+                    enum: [sent_unconfirmed, not_sent]
+                    description: 仅跨模块策略。已发送不代表目标模块已应用；未送达时先核对连接、显式选择及授权。
                   audit_id: {type: string}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
@@ -826,6 +964,12 @@ paths:
       requestBody:
         required: true
         content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+              maxLength: 1048576
+              description: RFC-0033 原始本地 ZIP（≤ 1 MiB，明确签名登录设备 HTTPS Bearer），不得 multipart/转码/重试。
           application/json:
             schema:
               type: object
@@ -842,6 +986,11 @@ paths:
               schema:
                 type: object
                 properties:
+                  zip_review: {$ref: "#/components/schemas/SkillZipReview"}
+                  valid: {type: boolean}
+                  files: {type: array, items: {type: string}}
+                  missing_sections: {type: array, items: {type: string}}
+                  conflict_with: {type: [string, "null"]}
                   preview_token: {type: string}
                   name: {type: string}
                   frontmatter: {type: object}
@@ -851,12 +1000,20 @@ paths:
                     items: {type: string}
                   conflict: {type: boolean}
                 required: [preview_token]
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "413":
+          description: PAYLOAD_TOO_LARGE（请求超过 1 MiB 或预检超出 5 MiB）
         "501": {$ref: "#/components/responses/NotImplemented"}
   /admin/api/skills/install:
     post:
       tags: [governance]
-      summary: 安装到 `skills/pending/`（无 preview_token 一律拒绝；装完不生效）
+      summary: 安装到待审区（无 preview_token 一律拒绝；装完不生效）
+      description: JSON 来源沿用旧布局；RFC-0033 ZIP 隔离进私有待审子区。
       x-vade-implemented: true
+      parameters:
+        - $ref: "#/components/parameters/SkillZipIfMatch"
       requestBody:
         required: true
         content:
@@ -873,11 +1030,13 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/SkillSummary"}
         "400": {$ref: "#/components/responses/BadRequest"}
+        "409": {$ref: "#/components/responses/Conflict"}
         "501": {$ref: "#/components/responses/NotImplemented"}
   /admin/api/skills/{name}:
     get:
       tags: [governance]
       summary: skill 详情（含后端算好的 diff）
+      description: 待审本地 ZIP 一律返回 403，WebView 中的设备 Bearer 也不返回正文、diff 或审核凭据。
       x-vade-implemented: true
       parameters:
         - $ref: "#/components/parameters/Name"
@@ -897,6 +1056,8 @@ paths:
                   history:
                     type: array
                     items: {type: object}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/Conflict"}
         "404": {$ref: "#/components/responses/NotFound"}
         "501": {$ref: "#/components/responses/NotImplemented"}
     patch:
@@ -934,6 +1095,52 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Ok"}
         "501": {$ref: "#/components/responses/NotImplemented"}
+  /admin/api/skills/{name}/review:
+    post:
+      tags: [governance]
+      summary: 原生管理员复核当前密码后读取指定待审 ZIP
+      description: |
+        RFC-0033；TLS、已签名登录且仍登记的设备、唯一 Bearer、当前密码。仅 App 原生固定证书通道，
+        不走 WebView 或 JS，不接受 Cookie、Origin/Referer/Sec-Fetch 上下文、查询参数或内容编码。
+        严格 JSON 体最多 4 KiB；沿用管理登录和密码复核共用限流；不可缓存或自动重发。
+        只返回指定修订的 ZIP 待审原文和一次性标签，不接受其他技能来源或把审核当作批准。
+      x-vade-implemented: true
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Name"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, password]
+              additionalProperties: false
+              properties:
+                revision: {type: integer, minimum: 0}
+                password: {type: string, minLength: 1, maxLength: 256, format: password, writeOnly: true}
+      responses:
+        "200":
+          description: 精确待审修订；60 秒内经独立原生确认才可批准或驳回
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, pending_revision, zip_review]
+                additionalProperties: false
+                properties:
+                  name: {type: string}
+                  pending_revision: {type: integer, minimum: 0}
+                  zip_review: {$ref: "#/components/schemas/SkillZipReview"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413":
+          description: PAYLOAD_TOO_LARGE（超过 4 KiB 请求或 5 MiB 审核响应）
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "501": {$ref: "#/components/responses/NotImplemented"}
   /admin/api/skills/{name}/approve:
     post:
       tags: [governance]
@@ -941,6 +1148,7 @@ paths:
       x-vade-implemented: true
       parameters:
         - $ref: "#/components/parameters/Name"
+        - $ref: "#/components/parameters/SkillZipIfMatch"
       requestBody:
         required: true
         content:
@@ -965,6 +1173,7 @@ paths:
       x-vade-implemented: true
       parameters:
         - $ref: "#/components/parameters/Name"
+        - $ref: "#/components/parameters/SkillZipIfMatch"
       requestBody:
         required: true
         content:
@@ -1214,6 +1423,18 @@ components:
       in: path
       required: true
       schema: {type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"}
+    SkillZipIfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: RFC-0033 本地 ZIP 提交使用预检签发的唯一不透明强标签；审批/驳回使用同凭据最近一次原生密码审核 POST 签发的标签（60s 一次性）；其他技能不使用。冲突重新读取，不自动重试。
+      schema: {type: string, pattern: '^"skill-zip-v1-[0-9a-f]{64}"$'}
+    NodeIfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: 新客户端原样发送治理预览的唯一强标签。未携带时兼容旧客户端；冲突返回 409，不自动重试。
+      schema: {type: string, pattern: '^"node-v1-[0-9a-f]{32}"$'}
     NodeId:
       name: id
       in: path
@@ -1231,6 +1452,21 @@ components:
       name: __Host-ac_admin
       description: 浏览器模式；**只读**。必须 `__Host-` 前缀，非该前缀的 cookie 一律不认
   schemas:
+    LocalModuleTag:
+      type: string
+      pattern: '^"local-v1-[0-9a-f]{32}"$'
+    LocalModule:
+      type: object
+      additionalProperties: false
+      required: [module_id, instance_id, version, source, sha256, state]
+      properties:
+        module_id: {type: string, minLength: 3, maxLength: 128, pattern: '^[a-z][a-z0-9]*(?:[.][a-z][a-z0-9_-]*)+$'}
+        instance_id: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,31}$'}
+        version: {type: string, pattern: '^[0-9][A-Za-z0-9.+_-]{0,63}$'}
+        source: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'}
+        sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+        state: {type: string, enum: [available, installing, ready, offline, failed, blocked]}
+        etag: {$ref: "#/components/schemas/LocalModuleTag"}
     Ok:
       type: object
       properties:
@@ -1392,6 +1628,52 @@ components:
           items: {type: string}
       required: [id, kind, module_id, instance_id, state, endpoint, revoked, tool_count, tool_names]
       additionalProperties: false
+    NodeGovernance:
+      type: object
+      required: [id, module_node_ids, enabled, connected, etag, impact, revocation, concurrency, risks]
+      properties:
+        id: {type: string}
+        module_node_ids:
+          type: array
+          items: {type: string}
+          minItems: 1
+          maxItems: 64
+          uniqueItems: true
+          description: 同模块准入和风险的影响范围，包含本实例；独立于共享密钥的吊销范围。
+        enabled: {type: boolean}
+        connected: {type: boolean}
+        etag: {type: string, pattern: '^"node-v1-[0-9a-f]{32}"$'}
+        impact:
+          type: object
+          required: [tool_count, tool_names, sessions_affected]
+          properties:
+            tool_count: {type: integer, minimum: 0, maximum: 64}
+            tool_names: {type: array, maxItems: 64, uniqueItems: true, items: {type: string}}
+            sessions_affected: {type: [integer, "null"], minimum: 0, description: 无会话统计时为 null，不是 0。}
+        revocation:
+          type: object
+          required: [node_ids, tool_count, tool_names]
+          properties:
+            node_ids: {type: array, minItems: 1, maxItems: 64, uniqueItems: true, items: {type: string}}
+            tool_count: {type: integer, minimum: 0, maximum: 256}
+            tool_names: {type: array, maxItems: 256, uniqueItems: true, items: {type: string}, description: 去重的 module_id/tool。}
+        concurrency:
+          type: object
+          required: [declared, effective, options]
+          properties:
+            declared: {type: [string, "null"], enum: [exclusive, pooled, mirrored, null]}
+            effective: {type: [string, "null"], enum: [exclusive, pooled, mirrored, null]}
+            options: {type: array, maxItems: 2, items: {type: string, enum: [exclusive, pooled, mirrored]}}
+        risks:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            required: [name, declared, effective]
+            properties:
+              name: {type: string, pattern: '^[a-z][a-z0-9_]{0,63}$'}
+              declared: {type: string, enum: [low, medium, high]}
+              effective: {type: string, enum: [low, medium, high]}
     Impact:
       type: object
       properties:
@@ -1432,6 +1714,8 @@ components:
         default: {}
         source: {type: string, enum: [default, core.toml, overrides, env, cli]}
         mode: {type: string, enum: [hot, restart]}
+        writable: {type: boolean}
+        etag: {type: string, description: "按内核、键和版本绑定的编辑标签（含双引号）"}
         min: {type: integer}
         max: {type: integer}
         values:
@@ -1454,6 +1738,28 @@ components:
               group_id: {type: [string, "null"]}
             required: [id, x, y]
       required: [rev, nodes]
+    SkillZipReview:
+      description: RFC-0033 仅本地 ZIP 预检及签名设备待审详情。全部文本按不受信原文展示，禁止加载链接、运行或递归展开。
+      type: object
+      required: [sha256, etag, document, entries]
+      additionalProperties: false
+      properties:
+        sha256: {type: string, pattern: '^[0-9a-f]{64}$', description: 原始 ZIP 字节的 SHA-256}
+        etag: {type: string, pattern: '^"skill-zip-v1-[0-9a-f]{64}"$'}
+        document: {type: string, maxLength: 65536, description: 完整 SKILL.md 原文，含 frontmatter}
+        entries:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: object
+            required: [path, bytes, sha256]
+            additionalProperties: false
+            properties:
+              path: {type: string, maxLength: 96, description: 规范化安装相对路径}
+              bytes: {type: integer, minimum: 0, maximum: 65536}
+              sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+              text: {type: string, maxLength: 65536, description: 仅非 SKILL.md 项必含完整 UTF-8 原文}
     SkillSummary:
       type: object
       properties:
@@ -1480,7 +1786,18 @@ components:
         hit_count: {type: integer}
         supersedes:
           type: array
+          description: 当前条目直接替换的前任编号。
           items: {type: string}
+        chain:
+          type: array
+          description: 详情已返回的双向版本引用（C-16 ChainEntry）；不包含其它条目正文，不能通过日期推断方向。
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              status: {type: string, enum: [staging, active, archived, superseded]}
+              created_at: {type: number}
+            required: [id, status, created_at]
       required: [id, layer, namespace, status, created_at]
   responses:
     BadRequest:

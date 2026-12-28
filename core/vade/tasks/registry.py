@@ -678,7 +678,10 @@ class TaskRegistry:
         }
 
     # --------------------------------------------------------------- messaging
-    async def message(self, task_id: str, text: str) -> dict[str, Any]:
+    async def message(
+        self, task_id: str, text: str, *,
+        enqueue: Callable[[Task, str], Awaitable[str]] | None = None,
+    ) -> dict[str, Any]:
         """`subagent/message` (§6.4). v1 default is `tasks.subagent_message=false`."""
         if not self.limits.subagent_message:
             raise VadeError(
@@ -698,6 +701,9 @@ class TaskRegistry:
                 "INVALID_ARGUMENT", "text must be 1..2000 characters",
                 data={"field": "text"},
             )
+        if self._message_hook is None and enqueue is not None:
+            turn_id = await enqueue(task, body)
+            return {"ok": True, "turn_id": turn_id, "delivery": "queued"}
         if self._message_hook is None:
             # Honest refusal: "queued" without a delivery path would be a lie.
             raise VadeError(

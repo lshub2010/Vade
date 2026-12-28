@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-from ..loop.catalog import CatalogEntry, CatalogInfo, catalog_digest, catalog_message
+from ..loop.catalog import CatalogEntry, CatalogInfo, bounded_catalog
 
 __all__ = ["LayeredCatalogPort"]
 
@@ -46,14 +46,16 @@ class LayeredCatalogPort:
     def view(self, user_text: str = "") -> CatalogInfo:
         loader = self._loader()
         if loader is None:
-            empty = catalog_digest(())
-            return CatalogInfo(text=catalog_message((), empty), digest=empty, names=(), empty=True)
+            return bounded_catalog(())
         states = loader.catalog()
-        matched: set[str] = set()
         try:
-            matched = set(loader.catalog_matches(user_text or ""))
+            rank = getattr(loader, "catalog_priority", None)
+            if callable(rank):
+                matched, priority = rank(states, user_text or "")
+            else:
+                matched = priority = tuple(loader.catalog_matches(user_text or ""))
         except Exception:  # a broken matcher must not break the turn
-            matched = set()
+            matched = priority = ()
         entries = [
             CatalogEntry(
                 name=str(s.name),
@@ -62,13 +64,8 @@ class LayeredCatalogPort:
             )
             for s in states
         ]
-        digest = catalog_digest(entries)
-        return CatalogInfo(
-            text=catalog_message(entries, digest),
-            digest=digest,
-            names=tuple(e.name for e in entries),
-            empty=not entries,
-        )
+        return bounded_catalog(entries, priority=priority,
+                               token_budget=getattr(loader, "l0_token_budget", 3000))
 
     def requires(self, names: Sequence[str]) -> tuple[str, ...]:
         loader = self._loader()

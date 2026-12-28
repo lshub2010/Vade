@@ -428,5 +428,5 @@ def _build_builtin(cfg: Any) -> Any:
     return OpenAICompatProvider(
         base_url=str(base_url),
         model=str(cfg.get("llm.model", "gpt-4o-mini")),
-        api_key_env=str(cfg.get("llm.api_key_env", "VADE_LLM_API_KEY")),
+        api_key_env=str(cfg.get("llm.api_key_env", "")),
     )

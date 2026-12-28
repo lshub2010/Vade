@@ -489,7 +489,7 @@ class SessionLog:
         """
         query = validate_query(raw_query)
         if session_id is not None:
-            self._require_session(session_id)
+            self._require_session(session_id, metadata_only=True)
         hits, total = self.store.search_sessions(
             query, limit=limit, offset=offset, session_id=session_id,
         )
@@ -627,7 +627,7 @@ class SessionLog:
 
     async def _emit_meta_updated(self, session_id: str, by: str) -> None:
         """§6.1: one `session.updated` on the changed session's OWN stream."""
-        session = self.store.load(session_id)
+        session = self.session_metadata(session_id)
         if session is None:  # deleted between the write and the emit
             return
         payload = session.to_wire()
@@ -699,14 +699,14 @@ class SessionLog:
 
     def resolve_model(self, session_id: str) -> Any:
         """Selection for one session (§5.2), or `None` when unwired."""
-        session = self._require_session(session_id)
+        session = self._require_session(session_id, metadata_only=True)
         if self.models is None:
             return None
         return self.models.resolve(session.model_id)
 
     def set_session_model(self, session_id: str, model_id: str | None) -> Any:
         """Persist/clear the session override. Takes effect next turn (§5.3)."""
-        session = self._require_session(session_id)
+        session = self._require_session(session_id, metadata_only=True)
         if session.state != "open":
             raise VadeError("READ_ONLY_SESSION", "session is closed; its model cannot be changed")
         self.store.set_session_model(session_id, model_id)
@@ -742,7 +742,7 @@ class SessionLog:
         """
         if self.models is None:
             return None, None
-        session = self.store.load(turn.session_id)
+        session = self.session_metadata(turn.session_id)
         explicit = session.model_id if session is not None else None
         selection = self.models.resolve(explicit)
         if not selection.resolved:
@@ -755,8 +755,12 @@ class SessionLog:
             return None, selection.source
         return selection.model_id, selection.source
 
-    def _require_session(self, session_id: str) -> Session:
-        session = self.store.load(session_id)
+    def session_metadata(self, session_id: str) -> Session | None:
+        # Older external stores can continue to implement only load().
+        return getattr(self.store, "load_metadata", self.store.load)(session_id)
+
+    def _require_session(self, session_id: str, *, metadata_only: bool = False) -> Session:
+        session = self.session_metadata(session_id) if metadata_only else self.store.load(session_id)
         if session is None:
             raise VadeError("NOT_FOUND", f"session {session_id!r} does not exist")
         return session
@@ -1772,7 +1776,7 @@ class SessionLog:
         """
         # Last check before the durable claim. Submit can yield while
         # checking usage; a close/delete may have finished in the meantime.
-        if self._quiescing or session_id in self._ended or self._require_session(session_id).state != "open":
+        if self._quiescing or session_id in self._ended or self._require_session(session_id, metadata_only=True).state != "open":
             raise VadeError("READ_ONLY_SESSION", "this session has ended",
                             data={"reason": "session_closed"})
         queue = self._queue(session_id)
@@ -1870,7 +1874,7 @@ class SessionLog:
         place for "while we are here" fixes.
         """
         # 0. The session must exist before anything else can be answered.
-        self._require_session(session_id)
+        self._require_session(session_id, metadata_only=True)
 
         # 1. Shape: a non-empty array of at most 20 parts, and a client id.
         if not isinstance(client_msg_id, str) or not client_msg_id.strip():

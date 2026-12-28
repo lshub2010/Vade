@@ -14,7 +14,7 @@ requirements. A plaintext loopback configuration cannot be reused for a containe
 | Python | 3.11+ (CI and this guide use 3.12) |
 | Rust | stable — **only** if you rebuild `libvade_protocol.so`; the release ships it |
 | Init system | systemd (samples in `deploy/systemd/`) |
-| Listener 1 | data plane `127.0.0.1:8443` — `/healthz`, `/ui/session`, `/ws`, `/ui/blob*` |
+| Listener 1 | data plane `127.0.0.1:8443` — `/healthz`, `/readyz`, `/ui/session`, `/ws`, `/ui/blob*` |
 | Listener 2 | admin plane `127.0.0.1:8444` — `/admin/*`, `/login` |
 | State | one `data_dir` per process, guarded by `data/core.lock` |
 
@@ -36,7 +36,7 @@ Two rules shape every deployment decision:
 
 | Process | Port (default) | Protocol | Serves |
 |---|---|---|---|
-| core data plane | 8443 | HTTP + WebSocket | `/healthz`, `POST/DELETE /ui/session`, `/ws`, `/ui/blob*` |
+| core data plane | 8443 | HTTP + WebSocket | `/healthz`, `/readyz`, `POST/DELETE /ui/session`, `/ws`, `/ui/blob*` |
 | core admin plane | 8444 | HTTP (loopback) or HTTPS | `/admin/setup`, `/admin/bind`, `/admin/api/*`, `/login` |
 | modules | outbound only | `ws://` / `wss://` to 8443 | connect to core, declare a manifest, serve RPC |
 | clients | outbound only | `wss://…/ws` | pair once, then attach |
@@ -46,7 +46,7 @@ stops both (verified: the process logs `Application shutdown complete` and exits
 0). Exactly one core may use a given `data_dir`; a second one refuses to start
 with `another core is already running with data dir … (held: …/core.lock)`.
 
-Minimum useful config is three keys. Everything else has a schema default.
+Configure persistent state and a model route. Run the production preflight in §10 as the service user.
 
 ---
 
@@ -59,7 +59,7 @@ Minimum useful config is three keys. Everything else has a schema default.
 | RAM | 1 GiB | Argon2id hashes at 64 MiB per operation; SQLite page cache; WS buffers |
 | Disk | ~250 MiB for the app + venv, plus data | default blob quota is 2 GiB **per device** |
 | Ports | 8443/8444 loopback, or one public 443 at the proxy | never expose 8444 to the internet |
-| Time | NTP-synced clock | pair codes and setup tokens are time-limited |
+| Time | NTP-synced clock | pair codes expire and the default setup token rotates on restart until initialization |
 
 Install the OS packages the wheel set needs on a slim image:
 
@@ -228,7 +228,7 @@ api_key_env = "VADE_LLM_API_KEY"             # an env var NAME, never the key it
 | `llm.provider` | `openai_compatible` | restart | `openai_compatible`, `module`, or `mock` |
 | `llm.base_url` | `""` | restart | endpoint root **including** `/v1` |
 | `llm.model` | `""` | hot | default model name |
-| `llm.api_key_env` | `""` → `VADE_LLM_API_KEY` | restart | name of the env var holding the key |
+| `llm.api_key_env` | `""` | restart | Key variable name. Empty disables credentials for discovery and chat |
 | `llm.default_model` | `""` | hot | global `<provider>/<model>` id when a session has no choice |
 | `llm.model_module` | `""` | restart | with `provider="module"`, restrict to one module id |
 | `llm.fallback_to_builtin` | `true` | restart | fall back to the builtin adapter when the module is offline |
@@ -275,14 +275,15 @@ turn. Choose automatic priority to set `llm.default_model` to the empty string.
 Browser sessions and environment/CLI overrides are read-only for this setting.
 On a conflict, refresh and check the current value before choosing again.
 
-### 5.5 Two loading traps
+### 5.5 Confirm paths before startup
 
-* `--config` pointing at a **missing file does not fail**. The toml is skipped
-  and the core starts on defaults (`127.0.0.1:8443`, `./data`) — which is
-  exactly why the service can come up “healthy” on the wrong port. Check the
-  `vade: listeners up — data ws://…` banner or `systemctl show -p ExecStart`.
-* `data_dir` is relative to the **working directory**. Always use an absolute
-  path, or the state lands wherever systemd started you.
+* An explicit `--config` file must exist and be readable and valid. If preflight
+  or startup fails, check the absolute path with `systemctl show -p ExecStart vade-core`
+  and verify file permissions as the service account.
+* Both `--production` and `--check-config` require a configuration file. Production
+  requires an absolute `core.data_dir` so a change of working directory cannot select
+  a different state directory.
+* If a port differs from the file, check `--bind`, `--admin-bind` and environment overrides.
 
 ---
 
@@ -527,29 +528,18 @@ calls `load_config()` without your `--config`). Always pass it explicitly.
 
 ## 8. Pairing a client
 
-### 8.1 The banner
+### 8.1 Obtain a single-use browser code
 
-On every start, once **both** sockets are bound, the core mints one
-single-use browser code and prints two lines to **stdout**:
+Production mode and the supplied systemd service disable startup codes.
+From an authorized admin device, send `{"purpose":"browser","ttl":180}`
+to `POST /admin/api/invites`. Share the code privately. If it expires or has
+already been used, issue a new one while Core stays online. Read-only browser
+sessions cannot issue codes.
 
-```text
-pair_code=幕峡-DVN25E purpose=browser expires_in=600s
-vade: first-run pairing — enter this code in the app/browser (it redeems via POST /ui/session). Single-use, expires in 600s; restart the core for a fresh one. Pass --no-pair-banner to hide this.
-```
-
-* `purpose=browser` is fixed for the banner; `expires_in` is seconds (600).
-* The code is `2 Chinese characters + "-" + 6 base32`. Core stores a keyed
-  lookup index and an Argon2id verifier, not the plaintext, in
-  `pairing.sqlite3`. Older scrypt verification records remain readable.
-* `--no-pair-banner` suppresses **both** the print and the mint (scripts,
-  tests, and any deployment that pairs through another channel).
-* Service managers may capture stdout. Protect access to those logs. The code
-  expires in ten minutes, but log retention can be much longer. Suppressing a
-  new banner does not erase any previously captured values.
-
-```bash
-sudo journalctl -u vade-core -o cat | grep '^pair_code=' | tail -1
-```
+For interactive local trials only, Core started without `--production` or
+`--no-pair-banner` prints `pair_code=… purpose=browser expires_in=600s` to stdout
+once both listeners are ready. Restrict terminal and log access. Keep codes out
+of support tickets.
 
 ### 8.2 Redeem it
 
@@ -1045,7 +1035,7 @@ release symlink does not roll back data.
 |---|---|---|
 | `No module named vade` | `PYTHONPATH` missing `core` | export both paths (absolute) |
 | `protocol core python binding is not importable` | `PYTHONPATH` missing `protocol/core/python`, wrong arch, or missing `.so` | install the matching `ARCH` release |
-| Starts on port 8443 instead of your port | `--config` path does not exist (silently ignored) | check the `vade: listeners up` line; use an absolute path |
+| Configuration preflight fails | Missing, unreadable or invalid settings | Check §5.5 and repeat §10 as the service user |
 | `UNKNOWN_CONFIG_KEY: llm.xxx` | typo or extra key | only the schema keys are accepted |
 | `refusing to start the admin plane on non-loopback host` | remote `admin_host` without TLS | set `[tls].cert`+`key`, or bind to loopback |
 | `refusing to start the data plane` | non-local `core.listen` without TLS | provide a complete TLS pair or move the local proxy upstream to loopback |
@@ -1056,7 +1046,7 @@ release symlink does not roll back data.
 | `/admin` on 8443 returns `404` | by design | use 8444 |
 | Browser drops the session after pairing | `Secure` cookie over plain HTTP | use HTTPS, or `http://127.0.0.1` |
 | `POST /ui/session` → `400 INVALID_ARGUMENT: pair_code is required` | body not valid UTF-8 JSON (often a shell/encoding issue with the Chinese characters) | write the body to a UTF-8 file and use `--data-binary @body.json` |
-| `CODE_INVALID` on a fresh code | already redeemed, or `--no-pair-banner` minted nothing | restart for a new code |
+| `CODE_INVALID` | expired, wrong purpose or already redeemed | Issue a fresh browser code from an authorized device per §8.1 |
 | `CODE_EXPIRED` | older than 600 s | restart for a new code |
 | `ADMIN_LOCKED` on setup | 5 wrong tokens from this IP in 5 min | wait 5 minutes |
 | Pairing locks for everyone behind a proxy | all clients are `127.0.0.1` (§11.4) | wait; do not spray codes |
@@ -1079,18 +1069,16 @@ Before you call it production:
       `whitelist.json` / `admin.json` 0600, `UMask=0077` in the unit.
 - [ ] `/etc/vade/core.toml` 0640 `root:vade`; no secret literals (the loader
       enforces this, but check anyway).
-- [ ] LLM key only in `/etc/vade/vade.env` (0600) or an orchestrator secret;
+- [ ] LLM key only in `/etc/vade/vade.env` (access restricted per §4) or an orchestrator secret;
       `api_key_env` names it, never contains it.
 - [ ] Both planes bind loopback in proxy mode; only the data proxy is public.
 - [ ] TLS terminates at the proxy with a real certificate; HTTP redirects to
       HTTPS.
 - [ ] The admin plane is **not** published by the proxy. Keep it on loopback or a restricted LAN with Core TLS and a firewall.
-- [ ] `[dev].allow_all = false`, `--strict` in the unit.
+- [ ] `[dev].allow_all = false`, `--production` in the unit and preflight passes.
 - [ ] Setup completed (`admin/admin.json` exists, `setup.token` gone); the
       password is ≥12 chars and stored only as Argon2id.
-- [ ] `--no-pair-banner` used when you do not need a browser pairing this boot;
-      otherwise rotate by restarting and pair immediately.
-- [ ] `journalctl` access restricted (the pair code is a 10-minute credential).
+- [ ] Admin devices can issue codes on demand. Startup logs contain no plaintext credentials. Access to logs is restricted.
 - [ ] Audit retention (`audit.retention_days`, default 30) matches your policy,
       and `audit/audit.db` is on a volume with room.
 - [ ] Backups are encrypted, off-box, and a restore has been tested.
@@ -1098,7 +1086,7 @@ Before you call it production:
 - [ ] Firewall: 8443/8444 closed from untrusted networks; module keys
       whitelisted one by one.
 - [ ] `ui_sessions.json` deletion documented as “log out all browsers”.
-- [ ] Monitor `/healthz` and `/admin/api/health`; alert on process restart
+- [ ] Monitor `/healthz`, `/readyz` and `/admin/api/health`; alert on process restart
       loops (`Restart=on-failure` will hide a crash loop from a human).
 
 ---
@@ -1136,9 +1124,9 @@ Run on Linux x86_64, Python 3.12.3, `dev_gingshan`:
 
 | Check | Result |
 |---|---|
-| `python -m vade --help` / `admin --help` | flags and 11 subcommands as listed above |
+| `python -m vade --help` / `admin --help` | lists available flags and admin subcommands |
 | start with a minimal `core.toml` | `vade: listeners up — data ws://127.0.0.1:18443 admin http://127.0.0.1:18444` |
-| banner | `pair_code=… purpose=browser expires_in=600s` + `setup_token=acs_…` |
+| interactive banner (production flag off) | `pair_code=… purpose=browser expires_in=600s` + `setup_token=acs_…` |
 | `GET /healthz` | `{"ok": true, "version": "<build-version>", "policy_mode": "default"}` |
 | `GET /admin/api/health` | `200` with audit counters |
 | `GET /login`, `GET /` | `200 text/html` (built `admin-ui/dist/index.html`) |

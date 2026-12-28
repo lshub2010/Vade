@@ -152,7 +152,7 @@ class TaskRPC:
                 if not target or target == parent or not can_start():
                     raise VadeError("INVALID_ARGUMENT", "the subagent is no longer active")
                 for sid in (parent, target):
-                    session = self._sessions.get_session(sid)
+                    session = self._sessions.session_metadata(sid)
                     if session is None or session.state != "open":
                         raise VadeError("NOT_FOUND", "the conversation is unavailable")
 

@@ -263,3 +263,92 @@ def test_shutdown_before_cancelled_followup_dequeues(tmp_path):
             await log.close()
 
     asyncio.run(scenario())
+
+
+def _crash_in_followup(directory, phase):
+    """Spawn target. Bypass asyncio.run cleanup, SessionLog.close and SQLite close."""
+    import os
+    from ..task.helpers import FakeConnection, make_registry
+    from vade.tasks.rpc import TaskRPC
+
+    async def run():
+        app = _app(directory)
+        log = app.session
+        registry = make_registry(log, subagent_message=True)
+        rpc = TaskRPC(registry, session_log=log)
+        conn = FakeConnection()
+        conn.auth_mode = "device_key"
+        conn.native_ui_live = lambda: True
+        parent, child = log.create_session(), log.create_session()
+        sid = child.id
+        task = await registry.spawn(kind="subagent", name="target", session_id=parent.id,
+                                    child_session_id=sid)
+        reached = asyncio.Event()
+        emit, chat = log.emit, app.loop.llm.chat
+
+        async def pause_start(session_id, event_type, *args, **kwargs):
+            event = await emit(session_id, event_type, *args, **kwargs)
+            if session_id == sid and event_type == "turn.started":
+                reached.set()
+                await asyncio.Event().wait()
+            return event
+
+        async def pause_provider(*args, **kwargs):
+            async for delta in chat(*args, **kwargs):
+                reached.set()
+                await asyncio.Event().wait()
+                yield delta
+
+        if phase == "provider":
+            app.loop.llm.chat = pause_provider
+        else:
+            log.emit = pause_start
+        if phase == "queued":
+            await log.submit(sid, _text("ordinary"), "hold")
+            await asyncio.wait_for(reached.wait(), 5)
+        tid = (await rpc.subagent_message(conn, {"task_id": task.task_id, "text": "A-followup"}))["turn_id"]
+        await asyncio.wait_for(reached.wait(), 5)
+        await rpc.task_cancel(conn, {"task_id": task.task_id})
+        await registry.finish(task.task_id, "cancelled")
+        assert any(e.type == "task.finished" and e.payload["state"] == "cancelled"
+                   for e in log.store.read_since(parent.id, 0))
+        assert log.store.find_turn(sid, tid).state == (
+            TurnState.QUEUED if phase == "queued" else TurnState.RUNNING)
+        assert _prompts(app) == ([["A-followup"]] if phase == "provider" else [])
+        (directory / "crash-ids").write_text(f"{sid} {tid}")
+        os._exit(73)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["queued", "started", "provider"])
+def test_hard_exit_recovers_executor_boundary(tmp_path, phase):
+    import multiprocessing
+
+    process = multiprocessing.get_context("spawn").Process(
+        target=_crash_in_followup, args=(tmp_path, phase))
+    process.start()
+    try:
+        process.join(20)
+        assert process.exitcode == 73
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+
+    async def recover():
+        log = (app := _app(tmp_path)).session
+        try:
+            sid, tid = (tmp_path / "crash-ids").read_text().split()
+            assert log.store.find_turn(sid, tid).state is TurnState.INTERRUPTED
+            assert log.store.reconcile_unfinished_turns() == 0
+            assert log.snapshot(sid)["messages"][-1]["content"] == "A-followup"
+            await log.submit(sid, _text("B-normal"), "next")
+            await log.wait_idle(sid)
+            prefix = {"queued": ["ordinary"], "started": [], "provider": ["A-followup"]}[phase]
+            assert _prompts(app) == [prefix + ["B-normal"]]
+        finally:
+            await log.close()
+
+    asyncio.run(recover())

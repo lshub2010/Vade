@@ -363,8 +363,10 @@ class TurnQueue:
             raise asyncio.CancelledError
         # Consume the guard only at actual executor entry, without yielding.
         # An interruption before this point must not feed a later prompt.
-        self._running = replace(running, can_start=None)
-        return await self._executor(item.turn, item.content)
+        entered = replace(item.turn, guard_pending=False)
+        self._save_turn(self.session_id, entered)
+        self._running = replace(running, turn=entered, can_start=None)
+        return await self._executor(entered, item.content)
 
     async def _execute_one(self, item: QueueItem) -> None:
         turn = item.turn.with_state(TurnState.RUNNING, started_at=self._clock())
@@ -516,6 +518,14 @@ class TurnQueue:
                                  exc_info=True)
             if state is not TurnState.COMPLETED or turn.state is not TurnState.COMPLETED:
                 turn = turn.with_state(state, ended_at=turn.ended_at or self._clock())
+            if turn.guard_pending:
+                # The worker may still hold the immutable pre-entry copy. Only
+                # a live guard indicates an execution that never started.
+                running = self._running
+                if (state is TurnState.FAILED and running is not None
+                        and running.turn_id == turn.id and running.can_start is not None):
+                    turn = replace(turn, stopped_reason=CANCELLED_BEFORE_EXECUTION)
+                turn = replace(turn, guard_pending=False)
             if error_code is not None or error_message is not None:
                 # RFC-0005 §6.1/C-04: the failure has to survive on the ROW, not
                 # only in the `turn.failed` payload. `turns.error_code` /

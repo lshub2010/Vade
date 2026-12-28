@@ -285,6 +285,9 @@ class Turn:
     user_parts: tuple[str, ...] = ()
     # Immutable runtime snapshot for this turn; session preference is persisted.
     reasoning_effort: str | None = None
+    # Private recovery marker. Persist with turn.queued, clear at guarded
+    # executor entry. A dead process cannot reconstruct a live task callback.
+    guard_pending: bool = False
 
     def with_state(self, state: TurnState, **changes: Any) -> "Turn":
         return replace(self, state=state, **changes)

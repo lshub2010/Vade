@@ -1963,7 +1963,7 @@ class SessionLog:
         message_id = new_id()
         turn = Turn(
             id=turn_id, session_id=session_id, state=TurnState.QUEUED,
-            client_msg_id=client_msg_id, user_text=user_text,
+            client_msg_id=client_msg_id, user_text=user_text, guard_pending=can_start is not None,
             root_turn_id=turn_id, parent_turn_id=None, version=1,
             user_message_id=message_id, user_parts=_parts_of(blocks),
         )

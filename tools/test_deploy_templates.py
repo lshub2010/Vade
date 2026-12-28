@@ -97,7 +97,18 @@ class DeploymentTests(unittest.TestCase):
             cmd = ["bash", str(ROOT / "tools/package_core.sh"), "local", "x86_64",
                    "libvade_protocol.so", "out"]
             built = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
-            with tarfile.open(root / built.stdout.strip()) as package:
+            archive = root / built.stdout.strip()
+            staging = archive.parent / archive.name.removesuffix(".tar.gz")
+            installer = staging / "install.sh"
+            subprocess.run(["bash", "-n", installer], check=True)
+            for args in (["--offline"], ["--offline", "relative"], ["--online"]):
+                refused = subprocess.run([installer, *args], capture_output=True)
+                self.assertEqual(refused.returncode, 2)
+                self.assertFalse((staging / ".venv").exists())
+            for version, arch in (("local/../invalid", "x86_64"), ("local", "../invalid")):
+                refused = subprocess.run([*cmd[:2], version, arch, *cmd[4:]], cwd=root, capture_output=True)
+                self.assertNotEqual(refused.returncode, 0)
+            with tarfile.open(archive) as package:
                 paths = set()
                 for file in package:
                     if file.isfile() and "/deploy/" in file.name:
@@ -202,6 +213,16 @@ class DeploymentTests(unittest.TestCase):
             for mount in (ca, binding):
                 self.assertTrue(mount["read_only"])
                 self.assertFalse(mount["bind"]["create_host_path"])
+
+    def test_service_refuses_startup_codes_and_checks_effective_config(self):
+        unit = (DEPLOY / "systemd/vade-core.service").read_text()
+        for prefix in ("ExecStartPre=", "ExecStart="):
+            line, = [s for s in unit.splitlines() if s.startswith(prefix)]
+            self.assertIn("--config /etc/vade/core.toml", line)
+            self.assertIn("--production", line)
+            self.assertEqual("--check-config" in line, prefix == "ExecStartPre=")
+            self.assertNotIn("--print-setup-token", line)
+        self.assertIn("--no-pair-banner", line)
 
     def test_health_probe_verifies_identity_and_response(self):
         class Handler(http.server.BaseHTTPRequestHandler):

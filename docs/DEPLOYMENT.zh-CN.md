@@ -390,10 +390,14 @@ vade: first-run admin setup — open http://127.0.0.1:8444/#/setup in the bundle
 sudo systemctl stop vade-core
 
 # 至少 12 字符、不在弱口令表、不同字符超过 3 个
-printf '%s\n' 'correct horse battery staple 9' \
+sudo -v
+read -r -s -p 'New admin password: ' VADE_INIT_PASSWORD
+printf '\n'
+printf '%s\n' "$VADE_INIT_PASSWORD" \
   | sudo -u vade env PYTHONPATH=/opt/vade/current/core:/opt/vade/current/protocol/core/python \
       /opt/vade/current/.venv/bin/python -m vade admin init \
       --password-stdin --data-dir /var/lib/vade/data
+unset VADE_INIT_PASSWORD
 
 sudo systemctl start vade-core
 ```
@@ -411,9 +415,10 @@ curl -s http://127.0.0.1:8444/admin/setup
 #  "bind_url":"vade://bind?h=127.0.0.1:8444&fp=<fp8>&t=<ticket>&v=1",
 #  "fp8":"<fp8>","expires_at":1795441520}
 
-curl -s -X POST http://127.0.0.1:8444/admin/setup \
+python3 -c 'import getpass, json; print(json.dumps({"password": getpass.getpass()}))' | \
+  curl -fsS -X POST http://127.0.0.1:8444/admin/setup \
   -H 'content-type: application/json' \
-  -d '{"password":"correct horse battery staple 9"}'
+  --data-binary @-
 # 200，空响应体；写 admin.json、删 setup.token
 ```
 
@@ -671,6 +676,42 @@ sudo -u vade env \
 
 ## 10. systemd
 
+### 用服务配置预检并接流量
+
+只在包含下列选项的版本中执行。先核对包的校验和，按 §3–5 准备独立服务账号、配置、密钥和持久目录。停止写入并备份同一时点的配置、数据及模块状态。使用新目录安装，保留上一版本。
+
+Linux x86-64、glibc 2.34+、CPython 3.12 可在同平台联网机上用已核验归档中的锁文件准备依赖。将整个 wheel 目录带到目标机。离线模式只从绝对路径取包，校验所有哈希，并拒绝复用旧虚拟环境。
+
+```bash
+python3.12 -m pip download --require-hashes --only-binary=:all: \
+  -r deploy/local-cp312-x64.txt -d /tmp/vade-wheels
+# 在目标机的新归档目录中，确认 python3 指向 CPython 3.12
+./install.sh --offline /srv/vade-wheels
+```
+
+在与服务相同的用户和环境下运行以下命令。systemd 样例已通过 `ExecStartPre` 加载服务环境后自动执行。交互式 shell 不会自动读取 `EnvironmentFile`。
+
+```bash
+export PYTHONPATH="$PWD/core:$PWD/protocol/core/python"
+.venv/bin/python -m vade --config /etc/vade/core.toml --production --check-config
+```
+
+预检成功退出码为 0。它读取生效配置、校验监听地址、进程保护和已配置的证书与私钥，不绑定端口、不建库、不轮换令牌。端口占用、远程管理员的设备登记及真实模型可用性仍需启动后验证。显式指定的配置缺失或无法解析时，启动直接失败。
+
+- `--production` 开启严格组件检查，要求绝对数据目录、关闭 `dev.allow_all`，禁用模拟模型和启动配对码，拒绝打印初始化令牌。
+- 使用内置模型或允许回退时，配置 HTTPS 地址、模型名及所需的密钥环境变量。地址不能含账号、查询或片段。环境变量名为空表示无凭据上游。纯模块模式设 `provider = "module"`、`fallback_to_builtin = false`，模型可在 Core 启动后注册。
+- 需要浏览器码时，由已授权的管理员设备通过 `POST /admin/api/invites` 显式请求 `{"purpose":"browser","ttl":180}`，通过私密渠道交付。浏览器只读会话无此权限。
+
+按 §10 启动后先查存活和就绪。下面适用于回环 HTTP，Core 直接终止 TLS 时使用匹配证书 SAN 的 HTTPS 地址和可信 CA。
+
+```bash
+curl --fail --silent --show-error http://127.0.0.1:8443/healthz
+curl --fail --silent --show-error http://127.0.0.1:8443/readyz
+```
+
+`/readyz` 在监听器全部启动且接受请求时返回 200，未就绪或停止接流量时返回 503，停服后连接会关闭。它不调用外部模型。用配套客户端完成配对、发送普通消息、确认高风险操作被拒时未执行，再切换生产流量。任一步失败就停止新进程，按备份章节恢复上一版本及同一时点的状态，重新验收后再开放入口。
+
+
 把 [`deploy/systemd/vade-core.service`](../deploy/systemd/vade-core.service)
 拷到 `/etc/systemd/system/vade-core.service`，然后：
 
@@ -686,7 +727,7 @@ unit 的假设：
 * `User=vade`、`Group=vade`、`WorkingDirectory=/opt/vade/current`；
 * `EnvironmentFile=-/etc/vade/vade.env`（可缺，故有 `-`）；
 * `PYTHONPATH` 用绝对路径指向 `core` 与 `protocol/core/python`；
-* `ExecStart=… -m vade --config /etc/vade/core.toml --strict`；
+* `ExecStart=… -m vade --config /etc/vade/core.toml --production --strict --no-pair-banner`；
 * `UMask=0077`、`StateDirectory=vade`（0700）、`ProtectSystem=strict`、
   `ProtectHome=true`、`PrivateTmp=true`、`NoNewPrivileges=true`；
 * `Restart=on-failure`、`RestartSec=3`、`TimeoutStopSec=30`。

@@ -13,8 +13,9 @@ Keep actual configuration, credentials, TLS private keys and backups outside the
 - [systemd/vade-core.service](systemd/vade-core.service) expects the matching Linux
   archive installed at `/opt/vade/current` and configuration under `/etc/vade/`.
   Review the account, ownership, file modes and logging policy before enabling it.
-  The default browser pairing banner contains a live code. Add `--no-pair-banner`
-  if stdout goes to a shared log sink. Do not log setup credentials.
+  The unit runs offline preflight and starts with `--production`. Use the CLI
+  without this option for mock trials. Keep setup and pairing credentials private.
+  See [service checks](../docs/DEPLOYMENT.md#10-systemd) for the offline install and rollback.
 - [Caddyfile](Caddyfile) and [nginx.conf](nginx.conf) proxy an **HTTP loopback**
   data listener. They neither serve the interactive Web client nor publish the admin
   listener. For Web, serve trusted static assets and route `/ui/*` and `/ws` through
@@ -80,7 +81,7 @@ or a digest supplied only by the same untrusted download.
    docker compose -f deploy/docker-compose.yml up -d vade-core
    docker compose -f deploy/docker-compose.yml ps
    curl --noproxy 127.0.0.1 --cacert "$VADE_RUNTIME_DIR/tls/ca.crt" \
-     -fsS https://127.0.0.1:8443/healthz
+     -fsS https://127.0.0.1:8443/readyz
    ```
 
 The trusted probe requires HTTP 200 and JSON `ok: true`, not just an open port.

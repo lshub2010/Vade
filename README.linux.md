@@ -86,6 +86,8 @@ overwrite overrides, delete identity files or bypass TLS to get back online.
 
 ## Manual install and production deployment
 
+For Linux x86-64 with CPython 3.12, use `./install.sh --offline /srv/vade-wheels` for a hash-checked install. See [Deployment §10](docs/DEPLOYMENT.md#10-systemd) for preflight, readiness and rollback.
+
 1. **Verify first.** Match the archive to the intended release and CPU architecture.
    Check its SHA-256 against a trusted copy of the release checksums before running
    code. See [Deployment §3](docs/DEPLOYMENT.md) for the exact commands.

@@ -418,10 +418,14 @@ is held:
 sudo systemctl stop vade-core
 
 # 12+ chars, not in the weak list, more than 3 distinct characters
-printf '%s\n' 'correct horse battery staple 9' \
+sudo -v
+read -r -s -p 'New admin password: ' VADE_INIT_PASSWORD
+printf '\n'
+printf '%s\n' "$VADE_INIT_PASSWORD" \
   | sudo -u vade env PYTHONPATH=/opt/vade/current/core:/opt/vade/current/protocol/core/python \
       /opt/vade/current/.venv/bin/python -m vade admin init \
       --password-stdin --data-dir /var/lib/vade/data
+unset VADE_INIT_PASSWORD
 
 sudo systemctl start vade-core
 ```
@@ -440,9 +444,10 @@ curl -s http://127.0.0.1:8444/admin/setup
 #  "bind_url":"vade://bind?h=127.0.0.1:8444&fp=<fp8>&t=<ticket>&v=1",
 #  "fp8":"<fp8>","expires_at":1795441520}
 
-curl -s -X POST http://127.0.0.1:8444/admin/setup \
+python3 -c 'import getpass, json; print(json.dumps({"password": getpass.getpass()}))' | \
+  curl -fsS -X POST http://127.0.0.1:8444/admin/setup \
   -H 'content-type: application/json' \
-  -d '{"password":"correct horse battery staple 9"}'
+  --data-binary @-
 # 200, empty body; admin.json written, setup.token deleted
 ```
 
@@ -766,6 +771,42 @@ Removing the catalogue is **not** revocation.
 
 ## 10. systemd
 
+### Service preflight and traffic checks
+
+Use a build containing these options. Verify the archive and prepare the account, configuration and persistent directory in sections 3–5. Stop writers and take a consistent backup of configuration, Core and module data. Install in a fresh directory and retain the previous release.
+
+For Linux x86-64 with glibc 2.34+ and CPython 3.12, prepare the wheels on a connected machine with the same platform. Transfer the directory to the host. The offline installer requires a fresh virtual environment and verifies all wheel hashes.
+
+```bash
+python3.12 -m pip download --require-hashes --only-binary=:all: \
+  -r deploy/local-cp312-x64.txt -d /tmp/vade-wheels
+# On the host, in the new archive directory, with python3 pointing to CPython 3.12
+./install.sh --offline /srv/vade-wheels
+```
+
+Run the following under the service account with its environment. The sample unit runs this automatically in `ExecStartPre` after reading the environment file.
+
+```bash
+export PYTHONPATH="$PWD/core:$PWD/protocol/core/python"
+.venv/bin/python -m vade --config /etc/vade/core.toml --production --check-config
+```
+
+Exit 0 confirms effective settings, listener addresses, process protection and any configured TLS pair. This check does not bind sockets, initialize storage, rotate credentials or contact the model. Check port availability, remote admin enrollment and an actual model turn at runtime. An explicit missing or unreadable configuration stops startup.
+
+- `--production` enables strict assembly, requires an absolute data directory, rejects `dev.allow_all` and mock providers, suppresses startup pairing and rejects setup token printing.
+- Builtin routing or fallback requires an HTTPS URL without user information, query or fragment, a model and any named key variable. An empty key name selects an unauthenticated endpoint. With `provider = "module"` and `fallback_to_builtin = false`, modules may register later.
+- An authorized admin device can request a browser code with `POST /admin/api/invites` and `{"purpose":"browser","ttl":180}`. Deliver the response privately. A read-only browser cannot do this.
+
+After starting the unit in section 10, check both endpoints. For Core-terminated TLS use HTTPS with the right SAN and trusted CA.
+
+```bash
+curl --fail --silent --show-error http://127.0.0.1:8443/healthz
+curl --fail --silent --show-error http://127.0.0.1:8443/readyz
+```
+
+Readiness returns 200 when all configured listeners accept traffic and 503 during startup or drain while reachable. It does not test a model. Pair a matching client, complete a conversation and verify a denied high-risk call has no effect before enabling traffic. On failure stop the new service, restore the previous release and matching backup, and repeat the checks.
+
+
 Copy [`deploy/systemd/vade-core.service`](../deploy/systemd/vade-core.service)
 to `/etc/systemd/system/vade-core.service`, then:
 
@@ -781,7 +822,7 @@ The unit assumes:
 * `User=vade`, `Group=vade`, `WorkingDirectory=/opt/vade/current`;
 * `EnvironmentFile=-/etc/vade/vade.env` (optional file, hence the `-`);
 * `PYTHONPATH` as absolute paths to `core` and `protocol/core/python`;
-* `ExecStart=… -m vade --config /etc/vade/core.toml --strict`;
+* `ExecStart=… -m vade --config /etc/vade/core.toml --production --strict --no-pair-banner`;
 * `UMask=0077`, `StateDirectory=vade` (mode 0700), `ProtectSystem=strict`,
   `ProtectHome=true`, `PrivateTmp=true`, `NoNewPrivileges=true`;
 * `Restart=on-failure`, `RestartSec=3`, `TimeoutStopSec=30`.

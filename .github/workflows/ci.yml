@@ -107,6 +107,21 @@ jobs:
             fi
           done
 
+      - name: Check concurrent module registration and heartbeats over WSS
+        env:
+          PYTHONPATH: core:sdk/python:protocol/core/python
+        run: python tools/soak_modules.py --count 50 --seconds 10
+      - name: Install the Linux package offline and exercise stop, restart and restore
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          python -m pip download --only-binary=:all: --require-hashes -r deploy/local-cp312-x64.txt -d "$out/wheels"
+          bash tools/package_core.sh local x86_64 protocol/core/python/libvade_protocol.so "$out/build"
+          tar -xzf "$out/build/vade-core-local-linux-x86_64.tar.gz" -C "$out"
+          root="$out/vade-core-local-linux-x86_64"
+          "$root/install.sh" --offline "$out/wheels"
+          "$root/.venv/bin/python" -I tools/smoke_linux_service.py "$root"
+
       - name: Release tooling and packaging gates
         env:
           PYTHONPATH: core:sdk/python:protocol/core/python

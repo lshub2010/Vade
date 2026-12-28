@@ -69,6 +69,8 @@ python3.12 -ISB deploy/start_local.py "$HOME/vade-trial" --check
 
 ## 手动安装与正式部署
 
+Linux x86-64 和 CPython 3.12 支持 `./install.sh --offline /srv/vade-wheels`。预检、服务启动、流量检查和恢复步骤见[部署指南 §10](docs/DEPLOYMENT.zh-CN.md#10-systemd)。
+
 1. **先核验。** 确认压缩包对应目标版本和处理器架构。在运行任何代码前，用可信的
    发行校验清单核对 SHA-256。命令见[部署指南 §3](docs/DEPLOYMENT.zh-CN.md)。
 2. **用服务账号安装。** `./install.sh` 会在此目录创建 Python 虚拟环境，从 pip

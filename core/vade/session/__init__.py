@@ -354,7 +354,8 @@ def _prompt_history(session: Session) -> list[Message]:
         # regeneration reuses the superseded turn's user row (RFC-0006 §6.2).
         never_executed = (
             (turn.state == TurnState.CANCELLED and turn.started_at is None)
-            or (turn.state == TurnState.INTERRUPTED and turn.stopped_reason == CANCELLED_BEFORE_EXECUTION)
+            or (turn.state in (TurnState.INTERRUPTED, TurnState.FAILED)
+                and turn.stopped_reason == CANCELLED_BEFORE_EXECUTION)
         )
         if never_executed and turn.superseded_by is None:
             continue

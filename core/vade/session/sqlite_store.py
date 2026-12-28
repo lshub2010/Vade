@@ -111,7 +111,7 @@ from typing import Any, Iterable, Iterator, Sequence
 from ..errors import VadeError
 from ..logging import get_logger
 from .models import (
-    TERMINAL_STATES, Event, Message, Session, SessionGroup, SubagentRun, SubagentState,
+    CANCELLED_BEFORE_EXECUTION, TERMINAL_STATES, Event, Message, Session, SessionGroup, SubagentRun, SubagentState,
     Turn, TurnState, now_ms,
 )
 from .search import LIMIT_DEFAULT, SearchHit, escape_like, find_ascii_ci, make_snippet
@@ -233,6 +233,7 @@ _APPENDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("user_message_id", "TEXT"),
         ("partial_message_id", "TEXT"),
         ("user_parts", "TEXT"),
+        ("guard_pending", "INTEGER NOT NULL DEFAULT 0"),
     ),
     #: RFC-0010 §4.2: user-facing metadata. All columns are additive with safe
     #: defaults; `updated_at` is backfilled to `created_at` right after the
@@ -832,8 +833,12 @@ class SQLiteStore(SessionStore):
                 for turn_id in turn_ids:
                     cursor = conn.execute(
                         "UPDATE turns SET state=?, ended_at=COALESCE(ended_at, ?),"
-                        f" stopped_reason=? WHERE id=? AND state NOT IN ({placeholders})",
-                        (TurnState.INTERRUPTED.value, now, reason, turn_id, *terminal),
+                        # Keep the public restart event, but distinguish a dead
+                        # guard from a real interruption for prompt history.
+                        " stopped_reason=CASE WHEN guard_pending THEN ? ELSE ? END,"
+                        f" guard_pending=0 WHERE id=? AND state NOT IN ({placeholders})",
+                        (TurnState.INTERRUPTED.value, now, CANCELLED_BEFORE_EXECUTION,
+                         reason, turn_id, *terminal),
                     )
                     # Another process reconciled it between our SELECT and this
                     # UPDATE (or it finished for real): count only our writes.
@@ -1029,8 +1034,8 @@ class SQLiteStore(SessionStore):
             "INSERT INTO turns(id, session_id, state, started_at, ended_at, client_msg_id,"
             " user_text, stopped_reason, error_code, error_message, usage, tool_calls,"
             " root_turn_id, parent_turn_id, version, superseded_by, superseded_reason,"
-            " user_message_id, partial_message_id, user_parts, model_id)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " user_message_id, partial_message_id, user_parts, model_id, guard_pending)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(id) DO UPDATE SET state=excluded.state,"
             " started_at=excluded.started_at, ended_at=excluded.ended_at,"
             " stopped_reason=excluded.stopped_reason, error_code=excluded.error_code,"
@@ -1041,7 +1046,8 @@ class SQLiteStore(SessionStore):
             " superseded_reason=excluded.superseded_reason,"
             " user_message_id=excluded.user_message_id,"
             " partial_message_id=excluded.partial_message_id,"
-            " user_parts=excluded.user_parts, model_id=excluded.model_id",
+            " user_parts=excluded.user_parts, model_id=excluded.model_id,"
+            " guard_pending=excluded.guard_pending",
             (
                 turn.id, sess_id, turn.state.value, turn.started_at, turn.ended_at,
                 turn.client_msg_id, turn.user_text, turn.stopped_reason, turn.error_code,
@@ -1051,7 +1057,7 @@ class SQLiteStore(SessionStore):
                 turn.superseded_by, turn.superseded_reason, turn.user_message_id,
                 turn.partial_message_id,
                 json.dumps(list(turn.user_parts), ensure_ascii=False),
-                turn.model_id,
+                turn.model_id, int(turn.guard_pending),
             ),
         )
 
@@ -1163,7 +1169,7 @@ class SQLiteStore(SessionStore):
             error_message=row["error_message"],
             usage=json.loads(row["usage"] or "{}"),
             tool_calls=tuple(json.loads(row["tool_calls"] or "[]")),
-            model_id=optional("model_id"),
+            model_id=optional("model_id"), guard_pending=bool(optional("guard_pending", 0)),
             root_turn_id=optional("root_turn_id"), parent_turn_id=optional("parent_turn_id"),
             version=int(optional("version", 1) or 1), superseded_by=optional("superseded_by"),
             superseded_reason=optional("superseded_reason"),

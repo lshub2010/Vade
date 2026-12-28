@@ -203,6 +203,14 @@ def test_installed_message_uses_real_child_queue_and_current_pairing():
         assert stale.value.code == "ORIGIN_MISMATCH"
         result = await send(conn, params)
         assert result["ok"] and result["delivery"] == "queued"
+        # A prior successful proof on the same socket grants no future writes.
+        for proof in (None, "", "wrong", "x" * 1025, "\ud800"):
+            attempt = {k: v for k, v in params.items() if k != "csrf"}
+            if proof is not None:
+                attempt["csrf"] = proof
+            with pytest.raises(VadeError) as missing:
+                await send(conn, attempt)
+            assert missing.value.code == "ORIGIN_MISMATCH"
         from .helpers import wait_until
         await wait_until(lambda: bool(seen))
         assert len(seen) == 1 and seen[0][:2] == (child.id, result["turn_id"])

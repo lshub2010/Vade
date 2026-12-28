@@ -8,8 +8,9 @@
 
 | 项 | 值 | 出处 |
 |---|---|---|
-| C-05 rpc.json 顶部 version | **1.16.0** | `schema/rpc.json` |
-| C-05 方法数 | ui_to_core **38** / core_to_module **8** / module_to_core **7**，三方向合计 **53** | 同上 |
+| C-05 rpc.json 顶部 version | **1.17.0** | `schema/rpc.json` |
+| C-05 方法数 | ui_to_core **48** / core_to_module **8** / module_to_core **7**，三方向合计 **63** | 同上 |
+| C-05 第 22 块 | 1.17.0 工作区 8 个方法、推理强度 2 个方法及 attach 扩展。同步补记既有 subagent/message 的浏览器逐次 CSRF 校验和错误码，不新增写权限。 | `schema/rpc.json`、`docs/preview/workspace-client.md` |
 | RFC-0015 append 块 | `x-vade.appends` 第 **11** 块（C-05 **1.6.0**，`adds=["ui/modules"]`，`rewrites: none`）。原先的 `x-vade.rfc0015_pending` 占位块已在本棒（`s-rfc0015-register`）转正后删除 | `schema/rpc.json` |
 | RFC-0016 append 块 | `x-vade.appends` 第 **12** 块（C-05 **1.7.0**，`adds=["ui/blob.token"]`，`rewrites: none`）；顶部 version 同批 1.6.0 → 1.7.0，`http_endpoints.auth.device` 注记改为点名铸造方法 | `schema/rpc.json` |
 | f15 bounded snapshot | **无 append 块**：f15 自身不升版、不删声明字段；text-only 行 `parts` 与每个 turn 的 `user_text` 不上 wire，快照 `x-vade.dedup` 显式给回退链。 | `schema/rpc.json`、`core/vade/session/manager.py` |
@@ -20,7 +21,7 @@
 | C-08 admin-api.yaml 顶部 version | **1.6.0**（6 个 C-08 增量；不计入下方三份 JSON 块总数） | `schema/admin-api.yaml` |
 | UI HTTP 顶部 version | **1.1.0**（1 个 UI HTTP 增量；不计入下方三份 JSON 块总数） | `schema/ui-api.yaml` |
 | C-04 错误码 | **34** | `schema/errors.json` |
-| append 登记块 | rpc.json **21** 块 / events.json **13** 块 / manifest.schema.json **4** 块，合计 **38** | 三文件 `x-vade.appends` |
+| append 登记块 | rpc.json **22** 块 / events.json **13** 块 / manifest.schema.json **4** 块，合计 **39** | 三文件 `x-vade.appends` |
 | 服务端测试 | **1772 passed**（`dev_gingshan@1b50a89`，2026-12-04 在 worktree `tmp/b6-docs-truth` 复跑：`PYTHONPATH=core:protocol/core/python pytest core/tests -q` → `1772 passed, 10 warnings in 510.26s (0:08:30)`；复用同源预编译 `libvade_protocol.so`，未跑 `cargo build`；同提交 `--collect-only` 亦为 1772）。历史：**1557 passed**（`tmp/f15-contract`，2026-11-22：`PYTHONPATH=core:protocol/core/python pytest core/tests -q` → `1557 passed, 14 warnings in 481.82s (0:08:01)`；按「Rust 大构建禁本地」复用同源预编译 `libvade_protocol.so`，未跑 `cargo build`）。历史：**1203 passed**（`pytest core/tests -q`，worktree `s-blob-impl`，基线 `7941b93`：1165 + 本棒 38 = 32 `test_rpc_token.py` + 5 `test_revoke_purges_tokens.py` + 1 `test_blob_token_ws.py`；`1203 passed, 9 warnings in 526.67s`）。**旧 HEAD `be16ebe` 只做收集计数**：`pytest core/tests -q --collect-only` → 1383 tests collected（`tmp/d2-docs`，2026-11-17）。历史：**1164 passed**（`shots/s-modules-impl/RESULT.md`、`shots/s-rfc0015-register/RESULT.md`，其中 s-rfc0015 基线实跑口径 **1165**，见该报告 §8）；**1089 passed**（2026-11-14 在 `dev_gingshan` 合入 RFC-0003 Q5 后复跑）。本总账初版记录的 **1065** 是 RFC-0014 落地时、RFC-0003 Q5 未合时的数（出处 `core/vade/session/RESULT-rfc0014.md`）。0.0.3 `model/discover` 本棒全量复跑：`PYTHONPATH=core:protocol/core/python .venv/bin/python -m pytest core/tests -q` → **1577 passed, 9 warnings in 353.52s (0:05:53)**（含新增 `core/tests/model/test_discovery_rpc.py` 8 例；单跑 `core/tests/model` 69 passed） | 本人复跑（1203/1383 除外，出处见左） |
 | 契约门禁 | `tools/check_contracts.py` exit 0（`contracts: OK …RFC-0014 session search green, RFC-0016 blob token green…`） | 本人复跑 |
 | docs 门禁 | `docs/check_docs.py` exit 0（12 项，失败 0 项） | 本人复跑 |
@@ -64,7 +65,7 @@
 | RFC-0033 | 签名设备预检本地技能 ZIP | proposed | 已实现（本地候选，未批准） | 无 | 无 | 仅本地 ZIP、核对完整文本、摘要和审核代次 | C-08 1.6.0 | `core/vade/admin/skills.py`、`core/vade/skill/local_zip.py`、`core/vade/skill/loader.py` | 见 RFC-0033 | 3/0 |
 
 > 「验收」列 = 验收表条目行数 / 已勾选数。**本候选 33 份 RFC 的验收表均无勾选列，机械计数 `[x]` 均为 0**——「已勾选」这回事在本仓从不存在过，勿再说「验收已勾完」。
-> append 版本是**块级**登记版本（append-per-minor 纪律），与契约**顶部**版本（C-05 现 1.16.0 / C-06 现 2.4.0）是两个东西；RFC-0013 两个块都是 1.2.0 但顶部版本不动，这是设计而非错误，但口头汇报极易混——见 §4-4。
+> append 版本是**块级**登记版本（append-per-minor 纪律），与契约**顶部**版本（C-05 现 1.17.0 / C-06 现 2.4.0）是两个东西；RFC-0013 两个块都是 1.2.0 但顶部版本不动，这是设计而非错误，但口头汇报极易混——见 §4-4。
 
 ## 3. 机器事实块（`check_ledger.py` 以此为准重算比对；手改本块必须与契约同步）
 
@@ -75,14 +76,14 @@
     "appends_ui": 1,
     "admin_version": "1.6.0",
     "appends_admin": 6,
-    "rpc_version": "1.16.0",
-    "rpc_methods_by_direction": {"module_to_core": 7, "core_to_module": 8, "ui_to_core": 38},
-    "rpc_methods_total": 53,
+    "rpc_version": "1.17.0",
+    "rpc_methods_by_direction": {"module_to_core": 7, "core_to_module": 8, "ui_to_core": 48},
+    "rpc_methods_total": 63,
     "events_version": "2.4.0",
     "events_total_incl_turn_state": 34,
     "events_total_excl_turn_state": 33,
     "error_codes": 34,
-    "appends_rpc": 21,
+    "appends_rpc": 22,
     "appends_events": 13,
     "appends_manifest": 4
   },
@@ -127,7 +128,7 @@
 ## 4. 本表已知的口径冲突（详单与证据见 `docs/rfc/LEDGER-RESULT.md`）
 
 1. **RFC-0003～0009 frontmatter `stage` 过时口径已收口**（保留为历史条目）：七份 RFC 曾自称「草稿，未实现」，与 status.md「已合并」及契约登记矛盾。`s-hygiene`（`a9c7dcc`）只改 frontmatter `stage:` 为「已实现并合并」（正文零改动，diff 可验），`docs/rfc/README.md` 七行状态列同批改为「approved（已实现并合并）」；本表各行的「stage 已过时」注记随之改为「已回填」。详见 `docs/rfc/HYGIENE-RESULT.md` §1-4。
-2. 方向数与总数不同；本候选三方向合计 **53**，其中 ui_to_core **38**。
+2. 方向数与总数不同；本候选三方向合计 **63**，其中 ui_to_core **48**。
 3. append 块数不是方法或事件数；以 §1 和末尾事实块为准。
 4. append 块级版本 ≠ 契约顶部版本（RFC-0013 块级 1.2.0 / 顶部 1.3.0→1.9.0 共存），引用版本号必须说明是哪一层。
 5. **RFC-0007 的 events 登记缺口已收口**（保留为历史条目）：四个 `task.*` 事件与顶层 `task_states` 自 `404c3f3` 起就在 events.json，但当时 `appends` 还是字符串形态（events.json 顶部 version 仍 **1.0.0**），所以一直没有登记块——append-per-minor 纪律的缺口。`a2-ledger` 补 `x-vade.appends` 第 **9** 块（C-06 **1.1.0**，`adds` = 四事件，`rewrites: none`，块版本与 rpc.json 侧 1.1.0 对齐），并在 `tools/check_contracts.py` 的 `check_task_events` 追加该块断言（缺块 / 版本不是 1.1.0 / `adds` 不是那四个 / `rewrites` 不是 `none` 全部红）；原 `x-vade.append_rfc0007` 兄弟键**保留**作史料。

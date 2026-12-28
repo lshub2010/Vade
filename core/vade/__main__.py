@@ -97,6 +97,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--strict", action="store_true", help="refuse to start when core components are missing")
 
+    parser.add_argument("--check-config", action="store_true",
+                        help="validate effective configuration and TLS offline, without starting Core")
+    parser.add_argument("--production", action="store_true",
+                        help="require explicit service configuration, strict assembly and no startup secrets")
+
     subparsers = parser.add_subparsers(dest="command")
     admin = subparsers.add_parser("admin", add_help=False, help="admin CLI (owned by C5a)")
     # `add_help=False` is needed so the subcommand flags reach REMAINDER untouched,
@@ -291,13 +296,33 @@ def _cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.production or args.check_config:
+        if args.command or args.print_fingerprint or args.print_tls_fingerprint or args.print_setup_token:
+            parser.error("service checks cannot be combined with admin or credential output")
+        if not args.config:
+            parser.error("--production and --check-config require --config")
     if getattr(args, "func", None) is not None:
         return int(args.func(args))
 
     try:
-        config = load_config(toml_path=args.config, cli=_cli_overrides(args))
-    except (ConfigError, VadeError) as exc:
-        print(f"vade: {exc.code}: {exc}", file=sys.stderr)
+        config = load_config(toml_path=args.config, require_toml=args.config is not None,
+                             cli=_cli_overrides(args))
+        if args.production:
+            security.production_settings(config)
+        if args.check_config:
+            _preflight(config, args.admin_allow_cidr)
+            print("vade: configuration OK (offline only)")
+            return 0
+    except (OSError, ValueError):
+        print("vade: INVALID_ARGUMENT: cannot read configuration as UTF-8 TOML", file=sys.stderr)
+        return 2
+    except ConfigError as exc:
+        # Type conversion errors can include raw environment values. The
+        # setting name is sufficient to diagnose a failed service preflight.
+        print(f"vade: {exc.code}: invalid configuration at {exc.key}", file=sys.stderr)
+        return 2
+    except VadeError as exc:
+        print(f"vade: {exc.code}: {exc.message}", file=sys.stderr)
         return 2
 
     app = App(config)
@@ -338,7 +363,8 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     try:
-        return int(_serve(app, uvicorn, strict=args.strict, pair_banner=not args.no_pair_banner,
+        return int(_serve(app, uvicorn, strict=args.strict or args.production,
+                          pair_banner=not (args.no_pair_banner or args.production),
                           print_setup_token=args.print_setup_token, admin_allow_cidr=args.admin_allow_cidr))
     except VadeError as exc:
         # A refused admin bind (non-loopback without TLS, port clash) is an
@@ -411,6 +437,35 @@ def _prepare_admin_token(ctx: Any, data_dir: Path, host: str) -> str | None:
     return token
 
 
+def _preflight(config: Any, admin_allow_cidr: list[str] | None):
+    """Same checks for the offline command and the serving process, before state I/O."""
+    from .admin import server as admin_server
+
+    peer_networks = admin_server.parse_source_networks(admin_allow_cidr)
+    admin_host, admin_port = admin_server.parse_bind(config.get("core.admin_host"))
+    data_host, data_port = security.data_bind(config.get("core.listen"))
+    tls_cert, tls_key = config.get("tls.cert"), config.get("tls.key")
+    # Before any side effect: a remote admin bind without TLS would serve
+    # /admin (password, bearer, setup token) over plain HTTP. Refusing here
+    # also means no data listener and no data-dir mutation on a bad config.
+    admin_server.require_tls(admin_host, tls_cert, tls_key)
+    security.require_data_tls(data_host, tls_cert, tls_key)
+    if admin_port != 0 and (admin_host, admin_port) == (data_host, data_port):
+        raise VadeError(
+            "INVALID_ARGUMENT",
+            f"the admin plane and the data plane cannot share {data_host}:{data_port}; "
+            "set [core].admin_host to a different port",
+        )
+
+    # TLS preflight itself loads the private key. Set and verify the
+    # process-only dump guard first; neither step may create the data dir.
+    security.protect_process()
+    if tls_cert and tls_key:
+        security.validate_tls_pair(tls_cert, tls_key)
+
+    return peer_networks, admin_host, admin_port, data_host, data_port, tls_cert, tls_key
+
+
 def _serve(
     app: App,
     uvicorn: Any,
@@ -429,32 +484,12 @@ def _serve(
     """
     import asyncio
 
-    from .admin import server as admin_server
     from .admin.locks import acquire_instance_lock, release_instance_lock
 
     data_dir = Path(str(app.config.get("core.data_dir", "./data")))
 
-    peer_networks = admin_server.parse_source_networks(admin_allow_cidr)
-    admin_host, admin_port = admin_server.parse_bind(app.config.get("core.admin_host"))
-    data_host, data_port = security.data_bind(app.config.get("core.listen"))
-    tls_cert, tls_key = app.config.get("tls.cert"), app.config.get("tls.key")
-    # Before any side effect: a remote admin bind without TLS would serve
-    # /admin (password, bearer, setup token) over plain HTTP. Refusing here
-    # also means no data listener and no data-dir mutation on a bad config.
-    admin_server.require_tls(admin_host, tls_cert, tls_key)
-    security.require_data_tls(data_host, tls_cert, tls_key)
-    if admin_port != 0 and (admin_host, admin_port) == (data_host, data_port):
-        raise VadeError(
-            "INVALID_ARGUMENT",
-            f"the admin plane and the data plane cannot share {data_host}:{data_port}; "
-            "set [core].admin_host to a different port",
-        )
-
-    # TLS preflight itself loads the private key. Set and verify the
-    # process-only dump guard first; neither step may create the data dir.
-    security.protect_process()
-    if tls_cert and tls_key:
-        security.validate_tls_pair(tls_cert, tls_key)
+    (peer_networks, admin_host, admin_port, data_host, data_port,
+     tls_cert, tls_key) = _preflight(app.config, admin_allow_cidr)
 
     # design.md:899 / 31 §T4: exactly one core per data directory. Acquired
     # after the cheap config refusals above (which must not create `data/`) and
@@ -531,7 +566,14 @@ def _serve_locked(
             flush=True,
         )
 
+    accepting = False
+
+    def ready_for_traffic() -> bool:
+        return (accepting and app.started and not app.stopping
+                and all(server.started and not server.should_exit for server in servers))
+
     core_app = CoreApp(
+        ready_for_traffic=ready_for_traffic,
         config=app.config,
         identity=app.identity,
         registry=app.registry,
@@ -602,6 +644,7 @@ def _serve_locked(
     ws_scheme, http_scheme = ("wss", "https") if tls_cert else ("ws", "http")
 
     async def serve_until_stopped() -> None:
+        nonlocal accepting
         # `uvicorn.run` blocks with no "ready" hook, so drive `Server` by hand
         # and announce only once every socket is bound: a failed bind must
         # never advertise a live pair code / setup token pointing at nothing.
@@ -652,9 +695,19 @@ def _serve_locked(
                     "admin_url": admin_url, "servers": servers,
                     "setup_token": _mask_setup_token(setup_token_value) if setup_token_value else None,
                 })
+                accepting = True
                 if on_ready is not None:
                     on_ready(ready)
+            # A listener can return normally (including lifespan failure).
+            # Avoid leaving the sibling serving indefinitely on its own.
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            accepting = False
+            unexpected = not all(server.should_exit for server in servers)
+            for server in servers:
+                server.should_exit = True
             await asyncio.gather(*tasks)
+            if unexpected:
+                raise VadeError("UNAVAILABLE", "a Core listener stopped unexpectedly")
         except BaseException:
             # One plane failed to bind: stop the other instead of leaving a
             # half-alive core that looks healthy from one port.
@@ -665,6 +718,7 @@ def _serve_locked(
                 await asyncio.gather(*pending, return_exceptions=True)
             raise
         finally:
+            accepting = False
             for sig in installed:
                 try:
                     loop.remove_signal_handler(sig)

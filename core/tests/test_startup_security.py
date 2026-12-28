@@ -279,3 +279,76 @@ def test_serving_lease_released_after_constructor_failure(tmp_path, monkeypatch)
         cli._serve(obj, object(), strict=False)
     fd = locks.acquire_instance_lock(data_dir)
     locks.release_instance_lock(fd)
+
+
+def _service_file(tmp_path, model='provider = "module"\nfallback_to_builtin = false'):
+    path = tmp_path / "service.toml"
+    state = (tmp_path / "state").as_posix()
+    path.write_text(f'[core]\ndata_dir = "{state}"\n[llm]\n{model}\n', encoding="utf-8")
+    return str(path)
+
+
+def test_check_config_has_no_startup_side_effects(tmp_path, monkeypatch, before_lock, capsys):
+    path = _service_file(tmp_path)
+    monkeypatch.setattr(cli, "App", lambda *_: pytest.fail("no live app during preflight"))
+    args = ["--config", path, "--check-config", "--production"]
+    assert cli.main(args) == 0
+    assert before_lock == ["protect"]
+    assert cli.main(args + ["--bind", "0.0.0.0:8443"]) == 2
+    assert cli.main(args + ["--admin-bind", "127.0.0.1:8443"]) == 2
+    assert not (tmp_path / "state").exists()
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_explicit_missing_or_invalid_config_never_uses_defaults(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "App", lambda *_: pytest.fail("must fail before App"))
+    config = tmp_path / "missing.toml"
+    for content in (None, b'[core\nsecret = "test-marker"', b'\xff'):
+        if content:
+            config.write_bytes(content)
+        assert cli.main(["--config", str(config)]) == 2
+        err = capsys.readouterr().err
+        assert "INVALID_ARGUMENT" in err and "Traceback" not in err and "test-marker" not in err
+
+
+@pytest.mark.parametrize("model", [
+    'provider = "mock"',
+    'provider = "unknown"',
+    'provider = "module"\nfallback_to_builtin = true',
+    'model = "test"\nbase_url = "http://model.invalid/v1"',
+    'model = "test"\nbase_url = "https://model.invalid:99999/v1"',
+    'model = "test"\nbase_url = "https://model.invalid/v1?test-marker"',
+    'model = "test"\nbase_url = "https://model.invalid/v1"\napi_key_env = "SERVICE_TEST_KEY"',
+])
+def test_service_rejects_unusable_or_unsafe_upstream(tmp_path, before_lock, monkeypatch, capsys, model):
+    monkeypatch.delenv("SERVICE_TEST_KEY", raising=False)
+    assert cli.main(["--production", "--check-config", "--config", _service_file(tmp_path, model)]) == 2
+    err = capsys.readouterr().err
+    assert "test-marker" not in err and "INVALID_ARGUMENT" in err
+    assert before_lock == []
+
+
+def test_production_respects_effective_overrides_and_suppresses_codes(tmp_path, monkeypatch, capsys):
+    path = _service_file(tmp_path, 'model = "test"\nbase_url = "https://model.invalid/v1"\n'
+                         'api_key_env = "SERVICE_TEST_KEY"')
+    monkeypatch.setenv("SERVICE_TEST_KEY", "fixture-key-never-print")
+    monkeypatch.setenv("VADE_DEV__ALLOW_ALL", "true")
+    args = ["--config", path, "--production"]
+    assert cli.main(args + ["--check-config"]) == 2
+    monkeypatch.delenv("VADE_DEV__ALLOW_ALL")
+    captured = {}
+    monkeypatch.setattr(cli, "_serve", lambda *a, **kw: captured.update(kw) or 0)
+    assert cli.main(args) == 0
+    assert captured["strict"] and not captured["pair_banner"] and not captured["print_setup_token"]
+    with pytest.raises(SystemExit) as refused:
+        cli.main(args + ["--print-setup-token"])
+    assert refused.value.code == 2
+    stdout, stderr = capsys.readouterr()
+    assert "fixture-key-never-print" not in stdout + stderr
+
+
+def test_preflight_does_not_echo_invalid_environment_value(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VADE_DEV__ALLOW_ALL", "private-test-value")
+    assert cli.main(["--config", _service_file(tmp_path), "--check-config"]) == 2
+    err = capsys.readouterr().err
+    assert "dev.allow_all" in err and "private-test-value" not in err

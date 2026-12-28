@@ -208,7 +208,7 @@ class DeploymentTests(unittest.TestCase):
             status, body = 200, b'{"ok":true}'
 
             def do_GET(self):
-                self.send_response(self.status if self.path == "/healthz" else 404)
+                self.send_response(self.status if self.path == "/readyz" else 404)
                 self.end_headers()
                 self.wfile.write(self.body)
 

@@ -42,7 +42,7 @@ permissions:
 
 concurrency:
   group: >-
-    ${{ (contains(fromJSON('["v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) && format('rejected-numbered-{0}', github.run_id) || format('release-{0}', inputs.tag || github.ref_name) }}
+    ${{ (contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta","v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) && format('reserved-v080-core-{0}', github.run_id) || format('release-{0}', inputs.tag || github.ref_name) }}
   cancel-in-progress: false
 
 env:
@@ -63,15 +63,21 @@ jobs:
           CLIENT_DIGEST: ${{ inputs.client_manifest_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          # Keep main's legacy guard, except for the exact read-only candidate below.
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) [[ -n "$REQUESTED_TAG" && "$RELEASE_TAG" == "$REQUESTED_TAG" ]] ;;
+            push) [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]] ;;
+            *) exit 1 ;;
+          esac
+          [[ "$RELEASE_TAG" != -* && "$RELEASE_TAG" != */* ]]
+          git check-ref-format "refs/tags/$RELEASE_TAG"
           # The numbered lane has a separate read-only workflow and promoter.
           # Fail even if a manual caller uses a different target on its tag.
           case "${RELEASE_TAG,,}" in v0.8.0-beta.1|refs/tags/v0.8.0-beta.1) exit 1 ;; esac
           [[ "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta.1 ]]
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ -n "$REQUESTED_TAG" ]]
-          fi
           if [[ "$RELEASE_TAG" != v0.8.0-beta ]]; then
-            test "$GITHUB_REF" != refs/tags/v0.8.0-beta
+            [[ "${RELEASE_TAG,,}" != v0.8.0-beta && "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta ]]
             exit 0
           fi
           test "$GITHUB_REPOSITORY" = lshub2010/Vade

@@ -218,3 +218,32 @@ def test_beta_build_precedes_first_release_and_promotion_reproduces_only():
     assert 'reproduce server client client-source approved "$GITHUB_SHA" "$BUILD" "$SERVER" "$EXPECTED"' in checks[4]["run"]
     assert checks[-1]["with"]["path"] == "approved/*"
     assert "verify approved" in promote["jobs"]["publish"]["steps"][-1]["run"]
+
+
+@pytest.mark.parametrize("target,ref,event,allowed", [
+    ("v1.0.0", "refs/tags/v1.0.0", "push", True),
+    ("v1.0.0", "refs/heads/main", "workflow_dispatch", True),
+    ("v1.0.0", "refs/tags/v0.8.0-BETA", "workflow_dispatch", False),
+    ("v1.0.0", "refs/tags/v1.0.1", "push", False),
+    ("-bad", "refs/heads/main", "workflow_dispatch", False),
+    ("v1..0", "refs/heads/main", "workflow_dispatch", False),
+    ("v0.8.0-Beta", "refs/heads/main", "workflow_dispatch", False),
+    ("refs/tags/v0.8.0-beta", "refs/heads/main", "workflow_dispatch", False),
+    ("v0.8.0-beta.1", "refs/heads/main", "workflow_dispatch", False),
+    ("v0.8.0-beta", "refs/heads/main", "workflow_dispatch", False),
+    ("v0.8.0-beta", "refs/tags/v0.8.0-beta", "push", False),
+])
+def test_release_source_checks_before_checkout(target, ref, event, allowed):
+    import os
+    import subprocess
+
+    step = yaml.safe_load((WORKFLOWS / "release.yml").read_text())["jobs"]["source"]["steps"][0]
+    # Exercise only the shell guard, never the subsequent receipt fetch.
+    guard, cutoff, _ = step["run"].partition('test "${{ github.workflow_sha }}"')
+    assert cutoff and "gh api" not in guard
+    result = subprocess.run(["bash", "-c", guard], capture_output=True, env={
+        "PATH": os.environ["PATH"], "GITHUB_REF": ref, "GITHUB_EVENT_NAME": event,
+        "RELEASE_TAG": target, "REQUESTED_TAG": target, "GITHUB_REPOSITORY": "lshub2010/Vade",
+        "GITHUB_RUN_ATTEMPT": "1",
+    })
+    assert (result.returncode == 0) is allowed

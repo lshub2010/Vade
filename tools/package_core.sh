@@ -8,6 +8,9 @@ ARCH="${2:?arch, e.g. x86_64 or aarch64}"
 SO="${3:?path to libvade_protocol.so}"
 OUT="${4:?output directory}"
 
+# Validate path components before constructing or clearing a staging tree.
+[[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "invalid version" >&2; exit 1; }
+[[ "$ARCH" == x86_64 || "$ARCH" == aarch64 ]] || { echo "unsupported architecture" >&2; exit 1; }
 case "$VERSION" in
   0.8.0-beta) sdk_version=0.8.0+b00 ;;
   0.8.0-beta.1) sdk_version=0.8.0+b01 ;;
@@ -105,9 +108,30 @@ cat > "${STAGE}/install.sh" <<'INSTALL'
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/pip install -r requirements.txt
+if [[ $# == 0 ]]; then
+  python3 -m venv .venv
+  .venv/bin/python -m pip install -r requirements.txt
+elif [[ $# == 2 && "$1" == --offline && "$2" == /* && -d "$2" ]]; then
+  # Only the reviewed platform has a complete wheel digest set.
+  python3 -I -c 'import platform, sys
+if (sys.platform, platform.machine(), sys.implementation.name, sys.version_info[:2]) != ("linux", "x86_64", "cpython", (3, 12)):
+    sys.exit("offline install requires Linux x86_64 and CPython 3.12")'
+  if [[ -e .venv || -L .venv ]]; then
+    echo "offline install needs a fresh release directory without .venv" >&2
+    exit 1
+  fi
+  python3 -I -m venv .venv
+  PIP_CONFIG_FILE=/dev/null .venv/bin/python -I -m pip --isolated --disable-pip-version-check \
+    --no-input install --no-index --no-cache-dir --only-binary=:all: --require-hashes \
+    --find-links "$2" -r deploy/local-cp312-x64.txt
+else
+  echo "usage: ./install.sh [--offline /absolute/wheelhouse]" >&2
+  exit 2
+fi
+.venv/bin/python -I -m pip check
+PYTHONPATH=core:protocol/core/python .venv/bin/python -s -c 'import vade, vade_protocol
+if vade_protocol.protocol_version() != 1:
+    raise SystemExit("incompatible protocol library")'
 cat <<'EOF'
 Python environment installed; Core has not started.
   PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --help

@@ -505,7 +505,7 @@ def test_verified_stage_needs_original_archive_and_independent_seal(packet, sour
 
 
 @pytest.mark.parametrize("name", [
-    "README.md", "README.zh-CN.md", "deploy/start_local.py", "deploy/local-cp312-x64.txt",
+    "README.md", "README.zh-CN.md", "deploy/start_local.py", "deploy/check_service.py", "deploy/local-cp312-x64.txt",
     "install.sh", "schema/manifest.schema.json", "sdk/python/pyproject.toml",
     "protocol/core/python/vade_protocol.py", "core/vade/__main__.py",
 ])

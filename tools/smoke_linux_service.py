@@ -69,6 +69,15 @@ def cycle(root, work, state, cert, key):
             require(probe(context, admin, "/admin/api/health")["version"] == health["version"],
                     "listeners disagree on version")
             probe(context, data, "/admin/api/health", 404)
+            inspector = [sys.executable, "-I", str(root / "deploy/check_service.py"), "--json",
+                         "--ca-file", cert, "--data-port", str(data), "--admin-port", str(admin)]
+            result = subprocess.run(inspector, capture_output=True, env=env, timeout=18)
+            require(result.returncode == 0 and json.loads(result.stdout)["ok"] is True,
+                    "packaged service check failed")
+            swapped = inspector[:-4] + ["--data-port", str(admin), "--admin-port", str(data)]
+            result = subprocess.run(swapped, capture_output=True, env=env, timeout=18)
+            require(result.returncode == 1 and json.loads(result.stdout)["ok"] is False,
+                    "packaged service check missed swapped listeners")
             blocked = subprocess.run(cmd, cwd=root, env=env, timeout=10, capture_output=True)
             require(blocked.returncode == 2 and b"already running" in blocked.stderr, "missing lease")
         finally:

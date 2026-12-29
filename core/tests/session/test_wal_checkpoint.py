@@ -495,7 +495,7 @@ def test_close_runs_a_slow_truncate_inline_on_the_closing_thread(tmp_path, monke
     reopened.close()
 
 
-def test_close_keeps_the_wal_when_the_truncate_is_busy(tmp_path):
+def test_close_keeps_the_wal_when_the_truncate_is_busy(tmp_path, monkeypatch):
     """`busy_timeout=0`: a contended file costs one failed pragma, not a wait.
 
     Shutdown must not queue behind another connection. The TRUNCATE says so
@@ -505,26 +505,40 @@ def test_close_keeps_the_wal_when_the_truncate_is_busy(tmp_path):
     path = tmp_path / "sessions.db"
     store = SQLiteStore(path, checkpoint_bytes=None)
     store.create_session(Session(id="s1", created_at=1))
-    written = _fill_wal(store, path, 2 * 1024 * 1024)
-    grown = _wal_bytes(path)
-
-    # An open read transaction pins the WAL: TRUNCATE cannot reset it while
-    # the reader's snapshot exists.
+    # Pin a snapshot *before* the large writes. A reader opened afterwards
+    # only prevents resetting the WAL. SQLite may still copy and sync every
+    # page, which measured disk latency instead of the lock wait on Windows.
     reader = sqlite3.connect(str(path), isolation_level=None)
-    reader.execute("BEGIN")
-    reader.execute("SELECT COUNT(*) FROM messages").fetchone()
+    connect = sqlite_store._private_connection
+    timeouts = []
 
-    started = time.perf_counter()
-    store.close()
-    elapsed = time.perf_counter() - started
+    def observe_timeout(db, *, busy_timeout_s):
+        conn = connect(db, busy_timeout_s=busy_timeout_s)
+        timeouts.append(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        return conn
 
-    assert elapsed < 3.0, f"close() waited {elapsed:.1f}s on a pinned WAL"
-    assert _wal_bytes(path) >= grown, "a busy TRUNCATE half-reset the sidecar"
-    assert _wal_writer_threads() == []
-    assert store._ckpt_thread is None
+    try:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        written = _fill_wal(store, path, 2 * 1024 * 1024)
+        grown = _wal_bytes(path)
+        monkeypatch.setattr(sqlite_store, "_private_connection", observe_timeout)
 
-    reader.execute("COMMIT")
-    reader.close()
+        started = time.perf_counter()
+        store.close()
+        elapsed = time.perf_counter() - started
+
+        assert timeouts == [0], "the closing checkpoint must never queue for a lock"
+        assert elapsed < 3.0, f"close() waited {elapsed:.1f}s on a pinned WAL"
+        assert _wal_bytes(path) >= grown, "a busy TRUNCATE half-reset the sidecar"
+        assert _wal_writer_threads() == []
+        assert store._ckpt_thread is None
+        assert reader.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        reader.execute("COMMIT")
+        assert reader.execute("SELECT COUNT(*) FROM messages").fetchone() == (written,)
+    finally:
+        reader.close()
+        store.close()
 
     reopened = SQLiteStore(path)  # recovers the frames the close left behind
     loaded = reopened.load("s1")

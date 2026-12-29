@@ -37,7 +37,7 @@ pub const NOISE_XXPSK3: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
 
 /// Local Noise role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(feature = "uniffi-runtime", derive(uniffi::Enum))]
 pub enum Role {
     /// Writes msg1, 1-RTT with `IK`.
     Initiator,
@@ -47,7 +47,7 @@ pub enum Role {
 
 /// Handshake pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(feature = "uniffi-runtime", derive(uniffi::Enum))]
 pub enum Mode {
     /// `Noise_IK_25519_ChaChaPoly_BLAKE2s` — both statics known up front.
     Ik,
@@ -61,7 +61,7 @@ pub enum Mode {
 /// the caller: a core that accepts an inbound connection is the *responder*
 /// while still passing [`ConnectionRole::ModuleInitiated`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(feature = "uniffi-runtime", derive(uniffi::Enum))]
 pub enum ConnectionRole {
     /// The core opened the connection (core = Noise initiator). Byte `1`.
     CoreInitiated,

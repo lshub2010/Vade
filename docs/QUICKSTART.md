@@ -5,13 +5,13 @@
 
 ## 1. 准备本机环境
 
-从要测试的仓库根目录执行。使用 Python 3.12、支持锁文件的较新稳定版 Rust、本机链接器。
+从要测试的仓库根目录执行。使用 Python 3.12、支持锁文件的稳定版 Rust（1.89 或更高）、本机链接器。
 如果需要管理界面，另备 Node.js 22 和 npm。不要从其他版本或架构复制绑定。
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
-(cd protocol/core && cargo build --locked --features uniffi --lib)
+(cd protocol/core && cargo build --locked --features uniffi-runtime --lib)
 cp protocol/core/target/debug/libvade_protocol.so protocol/core/python/
 export PYTHONPATH="core:protocol/core/python"
 .venv/bin/python -c "import vade, vade_protocol; print(vade.__version__)"

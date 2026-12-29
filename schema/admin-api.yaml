@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Vade admin plane API
-  version: 1.6.0
+  version: 1.7.0
   x-vade-appends:
     - {version: 1.1.0, rfc: RFC-0025, status: proposed, adds: [nodes.governance_v1, nodes.disabled_ids]}
     - {version: 1.2.0, rfc: RFC-0026, status: proposed, adds: [config.limits, config.delivery]}
@@ -9,6 +9,7 @@ info:
     - {version: 1.4.0, rfc: RFC-0029, status: proposed, adds: [nodes.governance_v2, nodes.governance, nodes.if_match]}
     - {version: 1.5.0, rfc: RFC-0031, status: proposed, adds: [local-modules, local-modules.install]}
     - {version: 1.6.0, rfc: RFC-0033, status: proposed, adds: [skills.local_zip, skills.zip_review, skills.native_review_step_up]}
+    - {version: 1.7.0, rfc: RFC-0034, status: proposed, adds: [invites.list]}
   x-contract-id: C-08
   x-owner: C5a
   x-status: frozen
@@ -671,6 +672,33 @@ paths:
 
   # ---------------------------------------------------------------- invites
   /admin/api/invites:
+    get:
+      tags: [invites]
+      summary: 列出管理面签发的有效邀请（限设备会话）
+      description: 仅返回撤销编号、用途、目标与到期时间。配对码仅在签发时返回。
+      responses:
+        "200":
+          description: 有效邀请，按到期时间升序
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [invite_id, purpose, node_id, expires_at]
+                      properties:
+                        invite_id: {type: string, pattern: '^[A-Za-z0-9_-]{16}$'}
+                        purpose: {type: string, enum: [module, browser]}
+                        node_id: {type: [string, "null"]}
+                        expires_at: {type: integer, description: Unix 秒}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
     post:
       tags: [invites]
       summary: 创建邀请位（pair_code 明文**仅此一次**）

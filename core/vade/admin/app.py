@@ -362,7 +362,6 @@ class AdminContext:
     #: is the right failure mode for a QR gate.
     _unlocks: dict[str, float] = field(default_factory=dict)
     _bind_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
-    _invites: dict[str, str] = field(default_factory=dict)
     _config_overrides: dict[str, Any] = field(default_factory=dict)
     # In hand-built contexts without a loaded Config, preserve the two
     # legacy scalar rows' pre-write projection instead of echoing staged data.
@@ -1824,6 +1823,15 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         return JSONResponse({"ok": True, **_audit_payload(ctx, event)})
 
     # ------------------------------------------------------------------ invites
+    async def list_invites(request: Request) -> Response:
+        session = guard(request)
+        if session.mode != "device":
+            raise VadeError("READ_ONLY_SESSION", "invitation management requires a device session")
+        if ctx.pairing is None:
+            raise VadeError("UNSUPPORTED", "pairing store is not available")
+        items = await asyncio.to_thread(ctx.pairing.admin_invitations)
+        return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
+
     async def create_invite(request: Request) -> Response:
         session = guard(request)
         if ctx.pairing is None:
@@ -1846,33 +1854,25 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
             ttl = min(ttl, TTL_DEFAULT)
         # One code, one purpose: a shared code would leak both module identity
         # and browser session at once (31 §T4).
-        code = await run_argon2(ctx.pairing.create, Purpose(purpose),
-                                module_id=module_id if purpose == "module" else None,
-                                instance_id=instance_id, ttl=ttl)
-        active = ctx.pairing.active_refs()
-        ref = ctx.pairing.revocation_ref(code)
-        if ref not in active:
-            raise VadeError("CODE_EXPIRED", "invite expired before delivery")
-        ctx._invites = {key: value for key, value in ctx._invites.items() if value in active}
-        invite_id = secrets.token_urlsafe(12)
-        ctx._invites[invite_id] = ref
+        invite_id, code, expires_at = await run_argon2(
+            ctx.pairing.create_admin_invitation, Purpose(purpose),
+            module_id=module_id if purpose == "module" else None, instance_id=instance_id, ttl=ttl)
         node_id = f"{module_id}#{instance_id or 'pending'}" if purpose == "module" else None
         ctx.write_audit(kind="invite.created", status="ok", code=None, actor=actor_of(session),
                         extra={"purpose": purpose, "invite_id": invite_id, "node_id": node_id})
         # Plaintext only here; the store keeps `argon2id(normalize(code))`.
         return JSONResponse({
             "invite_id": invite_id, "pair_code": code, "purpose": purpose,
-            "node_id": node_id, "expires_at": int(active[ref]),
+            "node_id": node_id, "expires_at": expires_at,
             "qr_payload": f"vade://pair?c={code}&p={purpose}",
         })
 
     async def delete_invite(request: Request) -> Response:
         session = guard(request)
         invite_id = request.path_params["id"]
-        ref = ctx._invites.pop(invite_id, None)
-        if ref is None or ctx.pairing is None:
+        if ctx.pairing is None:
             raise VadeError("NOT_FOUND", "unknown invite")
-        if not ctx.pairing.revoke_by_ref(ref):
+        if not await asyncio.to_thread(ctx.pairing.revoke_admin_invitation, invite_id):
             raise VadeError("NOT_FOUND", "invite is no longer active")
         ctx.write_audit(kind="invite.revoked", status="ok", code=None, actor=actor_of(session),
                         extra={"invite_id": invite_id})
@@ -2346,6 +2346,7 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         Route("/admin/api/nodes/{id}", patch_node, methods=["PATCH"]),
         Route("/admin/api/nodes/{id}/revoke", revoke_node, methods=["POST"]),
         Route("/admin/api/nodes/{id}/disconnect", disconnect_node, methods=["POST"]),
+        Route("/admin/api/invites", list_invites, methods=["GET"]),
         Route("/admin/api/invites", create_invite, methods=["POST"]),
         Route("/admin/api/invites/{id}", delete_invite, methods=["DELETE"]),
         Route("/admin/api/audit", query_audit, methods=["GET"]),

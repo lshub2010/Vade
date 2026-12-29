@@ -37,3 +37,4 @@
 | [RFC-0031](RFC-0031-local-module-install.md) | Core 本机模块安装与自动接入 | proposed（C-08 1.5.0 本地候选，未批准） |
 | [RFC-0032](RFC-0032-text-outbox.md) | 已配对会话的纯文本补发 | proposed（C-05 1.16.0 本地候选，未批准） |
 | [RFC-0033](RFC-0033-local-skill-zip.md) | 签名设备预检本地技能 ZIP | proposed（C-08 1.6.0 本地候选） |
+| [RFC-0034](RFC-0034-admin-invitations.md) | 设备端有效邀请清单与撤销 | proposed（C-08 1.7.0 本地候选） |

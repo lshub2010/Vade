@@ -485,7 +485,7 @@ async def test_first_module_pairing_then_new_ik_registration_and_restart(live_co
         invitation = invited.json()
     code = invitation["pair_code"]
     assert 0 < invitation["expires_at"] - time.time() <= 180
-    assert code not in repr(ctx._invites)
+    assert code not in repr(ctx.pairing.admin_invitations())
 
     def ping():
         return {"ready": True}

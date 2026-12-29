@@ -314,6 +314,7 @@ class PairingStore:
             """CREATE TABLE IF NOT EXISTS pair_codes (
                    code_hash TEXT PRIMARY KEY,
                    code_index TEXT,
+                   admin_invite_id TEXT,
                    purpose    TEXT NOT NULL,
                    module_id  TEXT,
                    expected_fp TEXT,
@@ -322,6 +323,11 @@ class PairingStore:
                )"""
         )
         columns = {row[1] for row in self._db.execute("PRAGMA table_info(pair_codes)")}
+        # Only POST /admin/api/invites assigns a public, random handle. Never
+        # backfill one for a CLI, setup or local installer code.
+        if "admin_invite_id" not in columns:
+            self._db.execute("ALTER TABLE pair_codes ADD COLUMN admin_invite_id TEXT")
+        self._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_invites ON pair_codes(admin_invite_id)")
         if "code_index" not in columns:
             self._db.execute("ALTER TABLE pair_codes ADD COLUMN code_index TEXT")
             # A row written before the index existed cannot be found any more
@@ -368,6 +374,44 @@ class PairingStore:
         with self._lock:
             return self._create(purpose, module_id, expected_fp, ttl, instance_id=instance_id)
 
+    def create_admin_invitation(self, purpose: Purpose, *, module_id: str | None,
+                                instance_id: str | None, ttl: int) -> tuple[str, str, int]:
+        """Commit the public handle with the code, even if the response is lost."""
+        with self._lock:
+            handle = secrets.token_urlsafe(12)
+            code = self._create(purpose, module_id, ttl=ttl, instance_id=instance_id, admin_invite_id=handle)
+            row = self._db.execute("SELECT expires_at FROM pair_codes WHERE admin_invite_id=?", (handle,)).fetchone()
+            if not row or row[0] <= self._clock():
+                raise VadeError("CODE_EXPIRED", "invite expired before delivery")
+            return handle, code, int(row[0])
+
+    def admin_invitations(self) -> list[dict[str, object]]:
+        """At most MAX_ACTIVE_CODES rows. Never return an index, hash or proof."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT admin_invite_id, purpose, module_id, expires_at, code_hash FROM pair_codes "
+                "WHERE admin_invite_id IS NOT NULL AND expires_at>? ORDER BY expires_at, admin_invite_id",
+                (self._clock(),))
+            items = []
+            for handle, purpose, module_id, expires, code_hash in rows:
+                node_id = None
+                if purpose == "module":
+                    live = self._module_invites.get(module_id)
+                    if self._core_public_key is not None and (not live or live.code_hash != code_hash):
+                        continue  # Module proofs do not survive a restart.
+                    slot = live.instance_id if live and live.instance_id else "pending"
+                    node_id = f"{module_id}#{slot}"
+                items.append({"invite_id": handle, "purpose": purpose, "node_id": node_id,
+                              "expires_at": int(expires)})
+            return items
+
+    def revoke_admin_invitation(self, handle: str) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT code_hash FROM pair_codes WHERE admin_invite_id=? AND expires_at>?",
+                (handle, self._clock())).fetchone()
+            return bool(row and self._delete_hash(row[0]))
+
     def _create(
         self,
         purpose: Purpose | str,
@@ -376,6 +420,7 @@ class PairingStore:
         ttl: int = TTL_DEFAULT,
         *,
         instance_id: str | None = None,
+        admin_invite_id: str | None = None,
     ) -> str:
         purpose = Purpose(purpose)
         if instance_id is not None and (purpose is not Purpose.MODULE
@@ -412,9 +457,9 @@ class PairingStore:
         proof = (_derive_psk(normalized, self._core_public_key)
                  if purpose is Purpose.MODULE and self._core_public_key is not None else None)
         self._db.execute(
-            "INSERT INTO pair_codes (code_hash, code_index, purpose, module_id, expected_fp, expires_at, fails) "
-            "VALUES (?,?,?,?,?,?,0)",
-            (stored, self._index(normalized), purpose.value, module_id, expected_fp, now + ttl),
+            "INSERT INTO pair_codes (code_hash, code_index, purpose, module_id, expected_fp, expires_at, fails, "
+            "admin_invite_id) VALUES (?,?,?,?,?,?,0,?)",
+            (stored, self._index(normalized), purpose.value, module_id, expected_fp, now + ttl, admin_invite_id),
         )
         self._db.commit()
         if proof is not None:

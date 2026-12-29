@@ -10,7 +10,7 @@ from vade.config import load_config
 from vade.identity.pairing import PairingStore
 from vade.registry.table import Registry
 
-from .conftest import bearer, client_for, login_with_device, new_device
+from .conftest import bearer, client_for, login_browser, login_with_device, new_device
 from .test_admin_api import _manifest
 
 MODULE = "com.example.memory"
@@ -68,7 +68,7 @@ async def test_invitation_projection_and_lifecycle(slots):
         assert (await admin.get(PATH, headers=headers)).status_code == 404
         assert ctx.pairing.sweep_expired() == 1
         third = await new()
-        assert list(ctx._invites) == [third["invite_id"]]
+        assert [item["invite_id"] for item in ctx.pairing.admin_invitations()] == [third["invite_id"]]
         assert (await admin.delete(INVITES + "/" + second["invite_id"], headers=headers)).status_code == 404
         assert (await admin.get(PATH, headers=headers)).status_code == 200
         events = ctx.stream.replay("0")
@@ -129,3 +129,77 @@ async def test_unbound_legacy_alias_retires_before_new_node_and_restores_offline
         assert record.fingerprint == fp
     finally:
         await restarted.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_device_inventory_is_bounded_to_admin_handles_and_survives_browser_restart(slots, tmp_path):
+    ctx, now = slots
+    app = create_admin_app(ctx)
+    device, key = new_device(ctx)
+    async with client_for(app) as admin, client_for(app) as browser:
+        browser.headers["Sec-Fetch-Site"] = "same-origin"
+        assert (await browser.get(INVITES)).status_code == 401
+        assert (await login_browser(browser, ctx)).status_code == 200
+        assert (await browser.get(INVITES)).status_code == 403
+        headers = bearer((await login_with_device(admin, ctx, device, key)).json()["access_token"])
+        ctx.pairing.create("browser")  # CLI-owned, not manageable from this API
+        module = (await admin.post(INVITES, json=REQUEST, headers=headers)).json()
+        code = (await admin.post(INVITES, json={"purpose": "browser", "ttl": 120}, headers=headers)).json()
+
+        def public(invite):
+            return {k: invite[k] for k in ("invite_id", "purpose", "node_id", "expires_at")}
+
+        result = await admin.get(INVITES, headers=headers)
+        assert result.json() == {"items": [public(module), public(code)]}
+        assert "no-store" in result.headers["cache-control"]
+        assert (await browser.delete(INVITES + "/" + code["invite_id"])).status_code == 403
+        ctx.pairing.close()
+        ctx.pairing = PairingStore(tmp_path / "test-pairing.db", core_public_key=bytes(range(32)),
+                                   clock=lambda: now[0])
+        assert (await admin.get(INVITES, headers=headers)).json() == {"items": [public(code)]}
+        path = INVITES + "/" + code["invite_id"]
+        assert (await admin.delete(path, headers=headers)).status_code == 200
+        assert (await admin.delete(path, headers=headers)).status_code == 404
+        assert (await admin.get(INVITES, headers=headers)).json() == {"items": []}
+
+
+@pytest.mark.asyncio
+async def test_consumed_and_expired_invites_retire_without_revoking_replacements(slots):
+    ctx, now = slots
+    device, key = new_device(ctx)
+    async with client_for(create_admin_app(ctx)) as admin:
+        headers = bearer((await login_with_device(admin, ctx, device, key)).json()["access_token"])
+
+        async def issue():
+            return (await admin.post(INVITES, json={"purpose": "browser", "ttl": 30}, headers=headers)).json()
+
+        used, expired = await issue(), await issue()
+        ctx.pairing.consume(used["pair_code"], "browser", ip="127.0.0.1")
+        assert len((await admin.get(INVITES, headers=headers)).json()["items"]) == 1
+        now[0] += 30
+        assert (await admin.get(INVITES, headers=headers)).json() == {"items": []}
+        replacement = await issue()
+        for previous in (used, expired):
+            assert (await admin.delete(INVITES + "/" + previous["invite_id"], headers=headers)).status_code == 404
+        [active] = (await admin.get(INVITES, headers=headers)).json()["items"]
+        assert active["invite_id"] == replacement["invite_id"]
+
+
+def test_upgrade_keeps_old_codes_private_and_redeemable(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "older.db"
+    before = PairingStore(db)
+    old = before.create("browser")
+    before.close()
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP INDEX idx_admin_invites")
+        conn.execute("ALTER TABLE pair_codes DROP COLUMN admin_invite_id")
+    conn.close()
+    after = PairingStore(db)
+    try:
+        assert after.admin_invitations() == []
+        after.consume(old, "browser", ip="127.0.0.1")
+        assert not after.active_refs()
+    finally:
+        after.close()

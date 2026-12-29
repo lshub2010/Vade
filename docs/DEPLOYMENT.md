@@ -70,11 +70,11 @@ sudo apt-get install -y python3 python3-venv python3-pip curl ca-certificates ta
 
 `cryptography`, `argon2-cffi`, `uvicorn`, `starlette` and `httpx` all ship
 manylinux wheels, so no compiler is needed for a normal install. You only need
-Rust (`rustup`, stable) plus `cargo` if you rebuild the protocol binding:
+Rust (`rustup`, stable 1.89 or newer) plus `cargo` if you rebuild the protocol binding:
 
 ```bash
 cd protocol/core
-cargo build --locked --release --features uniffi --lib
+cargo build --locked --release --features uniffi-runtime --lib
 cp target/release/libvade_protocol.so python/
 ```
 

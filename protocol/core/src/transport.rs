@@ -36,7 +36,7 @@ pub const MAX_COUNTER: u64 = u64::MAX - 1024;
 /// The c2m / m2c naming is a property of the Noise role, not of this enum: the
 /// initiator's [`Direction::Outbound`] key is the initiator→responder key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(feature = "uniffi-runtime", derive(uniffi::Enum))]
 pub enum Direction {
     /// Sealing. Only valid for [`Transport::seal`].
     Outbound,

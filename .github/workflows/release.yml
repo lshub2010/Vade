@@ -149,12 +149,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # A historical tag can predate the runtime-only Cargo feature.
+      - name: Select the binding feature supported by this tag
+        id: protocol
+        run: |
+          if grep -q '^uniffi-runtime *=' protocol/core/Cargo.toml; then
+            echo 'feature=uniffi-runtime' >> "$GITHUB_OUTPUT"
+          else
+            echo 'feature=uniffi' >> "$GITHUB_OUTPUT"
+          fi
       - name: Build protocol native library
         uses: houseabsolute/actions-rust-cross@v1
         with:
           command: build
           target: ${{ matrix.target }}
-          args: "--locked --release --features uniffi --lib"
+          args: "--locked --release --features ${{ steps.protocol.outputs.feature }} --lib"
           working-directory: protocol/core
       - name: Locate native library
         id: so

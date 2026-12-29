@@ -43,12 +43,12 @@ pub mod kat;
 pub mod paircode;
 pub mod transport;
 
-#[cfg(feature = "uniffi")]
+#[cfg(feature = "uniffi-runtime")]
 #[allow(unsafe_code)]
 pub mod ffi;
 
 // Must live in the crate root: it defines `UniFfiTag` and the exported symbols.
-#[cfg(feature = "uniffi")]
+#[cfg(feature = "uniffi-runtime")]
 uniffi::setup_scaffolding!("vade_protocol");
 
 pub use error::{ErrorCode, ProtocolError, Result};

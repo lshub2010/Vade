@@ -20,7 +20,7 @@ interface, **not** the interactive client or a tool module.
 
 ## Run a local Core
 
-For a Linux x86-64 source checkout, use Python 3.12, a current stable Rust toolchain
+For a Linux x86-64 source checkout, use Python 3.12, a stable Rust toolchain (1.89 or newer)
 compatible with `protocol/core/Cargo.lock`, and a native linker. Run these commands
 from the root of the revision you intend to test. The Python binding needs its
 matching native library next to it. A fresh clone does not include that library.
@@ -28,7 +28,7 @@ matching native library next to it. A fresh clone does not include that library.
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
-(cd protocol/core && cargo build --locked --features uniffi --lib)
+(cd protocol/core && cargo build --locked --features uniffi-runtime --lib)
 cp protocol/core/target/debug/libvade_protocol.so protocol/core/python/
 export PYTHONPATH="core:protocol/core/python"
 .venv/bin/python -c "import vade, vade_protocol; print(vade.__version__)"

@@ -65,11 +65,11 @@ sudo apt-get install -y python3 python3-venv python3-pip curl ca-certificates ta
 ```
 
 `cryptography`、`argon2-cffi`、`uvicorn`、`starlette`、`httpx` 都有 manylinux
-wheel，正常安装不需要编译器。只有重编协议绑定时才需要 Rust stable：
+wheel，正常安装不需要编译器。只有重编协议绑定时才需要 Rust stable（1.89 或更高）：
 
 ```bash
 cd protocol/core
-cargo build --locked --release --features uniffi --lib
+cargo build --locked --release --features uniffi-runtime --lib
 cp target/release/libvade_protocol.so python/
 ```
 

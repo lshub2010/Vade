@@ -14,13 +14,13 @@ Vade 是一个以模块为主的 Agent 运行时。Core 负责接入鉴权、路
 
 ## 在本机启动 Core
 
-以下以 Linux x86-64 源码检出为例。准备 Python 3.12、支持 `protocol/core/Cargo.lock` 的较新稳定版 Rust 和本机链接器。
+以下以 Linux x86-64 源码检出为例。准备 Python 3.12、支持 `protocol/core/Cargo.lock` 的稳定版 Rust（1.89 或更高） 和本机链接器。
 在要测试的版本根目录执行。原生库不随源码提交，必须与同一版本的 Python 绑定放在一起。
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
-(cd protocol/core && cargo build --locked --features uniffi --lib)
+(cd protocol/core && cargo build --locked --features uniffi-runtime --lib)
 cp protocol/core/target/debug/libvade_protocol.so protocol/core/python/
 export PYTHONPATH="core:protocol/core/python"
 .venv/bin/python -c "import vade, vade_protocol; print(vade.__version__)"

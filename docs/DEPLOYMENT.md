@@ -964,7 +964,13 @@ The JSON contains only named checks, booleans and null. Review logs if
 `audit_incidents_since_start` is true. Null indicates incomplete counters.
 Historical incidents alone do not fail the probe.
 
-### 12.2 Routine administration
+### 12.2 Production containers
+
+Follow the [production Compose steps](../deploy/README.md#production-compose-on-linux-x86-64)
+for the Linux x86-64 locked installer, production preflight and the post-start
+dual-listener check. Keep the same project and volume when upgrading.
+
+### 12.3 Routine administration
 
 - The node view groups instances by state and searches tool names. It reconciles
   every 30 seconds even when event streaming is unavailable. Updates pause in

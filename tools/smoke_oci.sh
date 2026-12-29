@@ -16,12 +16,46 @@ cleanup() {
   rm -rf -- "$work"
 }
 trap cleanup EXIT
-mkdir -p "$work/dist/container/wheels"
+mkdir -p "$work/dist/container/wheels" "$work/runtime/tls"
+cp deploy/{docker-compose.yml,docker-compose.production.yml} "$work/"
 cp deploy/{Dockerfile,.dockerignore,container_health.py,container_verify.py} "$work/"
 cp "$archive" "$work/dist/container/vade-core.tar.gz"
 cp "$wheels"/*.whl "$work/dist/container/wheels/"
 digest=$(sha256sum "$archive" | cut -d' ' -f1)
-docker build --network=none -t "$name" --build-arg "VADE_ARCHIVE_SHA256=$digest" "$work"
+export VADE_ARCHIVE_SHA256="$digest" VADE_RUNTIME_DIR="$work/runtime"
+# Substitute only disposable resources and faster health timings. Keep the
+# production command, mount restrictions and build policy from the overlay.
+cat > "$work/isolated.yml" <<EOF
+services:
+  vade-core:
+    image: $name
+    ports: !reset []
+    restart: "no"
+    container_name: $name-core
+    healthcheck:
+      test: ["CMD", "/opt/vade/.venv/bin/python", "/usr/local/bin/vade_health.py"]
+      interval: 2s
+      start_period: 3s
+volumes:
+  vade-data:
+    name: $name-core
+    external: true
+networks:
+  default:
+    name: $name
+    external: true
+EOF
+: > "$work/empty.env"
+stack=(docker compose -p "$name" --env-file "$work/empty.env" -f "$work/docker-compose.yml"
+       -f "$work/docker-compose.production.yml" -f "$work/isolated.yml")
+"${stack[@]}" config --format json | python -c '
+import json,sys
+service=json.load(sys.stdin)["services"]["vade-core"]
+assert not service.get("ports") and service["read_only"]
+assert service["build"]["args"]["VADE_WHEEL_POLICY"]=="locked"
+assert "--production" in service["command"]
+'
+"${stack[@]}" build vade-core
 docker network create --internal "$name" >/dev/null
 docker volume create "$name-core" >/dev/null
 docker volume create "$name-module" >/dev/null
@@ -53,8 +87,8 @@ print(Path(cert).read_text().strip())
 PY
 head -1 "$work/public" > "$work/core.pub"
 grep -qxE '[0-9a-f]{64}' "$work/core.pub"
-tail -n+2 "$work/public" > "$work/ca.crt"
-cat > "$work/core.toml" <<'TOML'
+tail -n+2 "$work/public" > "$work/runtime/tls/ca.crt"
+cat > "$work/runtime/core.toml" <<'TOML'
 [core]
 data_dir = "/var/lib/vade/state"
 listen = "0.0.0.0:8443"
@@ -66,12 +100,10 @@ key = "/var/lib/vade/state/tls/server.key"
 provider = "module"
 fallback_to_builtin = false
 TOML
-chmod 444 "$work/ca.crt" "$work/core.toml"
+chmod 444 "$work/runtime/tls/ca.crt" "$work/runtime/core.toml"
 for cycle in 1 2; do
-  docker run -d --name "$name-core" --network "$name" --network-alias vade-core \
-    "${common[@]}" -v "$name-core:$data" -v "$work/ca.crt:/etc/vade/tls/ca.crt:ro" \
-    -v "$work/core.toml:/etc/vade/core.toml:ro" --health-interval=2s --health-start-period=3s \
-    "$name" --production --config /etc/vade/core.toml >/dev/null
+  "${stack[@]}" up --no-build --pull never -d vade-core
+  test -z "$(docker port "$name-core")"
   for attempt in {1..40}; do
     status=$(docker inspect -f '{{.State.Status}}/{{.State.Health.Status}}' "$name-core")
     if [[ "$status" == running/healthy ]]; then break; fi
@@ -79,8 +111,9 @@ for cycle in 1 2; do
     sleep 1
   done
   [[ "$status" == running/healthy ]] || { echo "Core readiness timeout"; exit 1; }
+  docker exec "$name-core" "$python" -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json
   docker run --rm -i --name "$name-module" --network "$name" "${common[@]}" \
-    -v "$name-module:$data" -v "$work/ca.crt:/etc/vade/tls/ca.crt:ro" \
+    -v "$name-module:$data" -v "$work/runtime/tls/ca.crt:/etc/vade/tls/ca.crt:ro" \
     -e CORE_TLS_CA_FILE=/etc/vade/tls/ca.crt --entrypoint "$python" "$name" - "$(cat "$work/core.pub")" <<'PY'
 import asyncio, sys
 sys.path.insert(0,'/opt/vade/sdk/python')

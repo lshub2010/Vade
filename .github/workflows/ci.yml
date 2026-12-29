@@ -61,14 +61,21 @@ jobs:
           test -x "$chrome"
           VADE_TEST_CHROMIUM="$chrome" xvfb-run -a python -m pytest -q -rs core/tests/e2e/test_blob_browser_owner_https.py --junitxml="$RUNNER_TEMP/browser.xml"
           python -c 'import sys, xml.etree.ElementTree as ET; cases = ET.parse(sys.argv[1]).findall(".//testcase"); assert len(cases) >= 4 and all(c.find("skipped") is None for c in cases)' "$RUNNER_TEMP/browser.xml"
-      - name: Deploy the Linux archive and reconnect an independent module after replacement
+      - name: Prepare the offline Linux archive and locked wheels
+        id: smoke_package
         if: success() || failure()
         run: |
           set -euo pipefail
           out="$(mktemp -d)"
           python -m pip download --only-binary=:all: --require-hashes -r deploy/local-cp312-x64.txt -d "$out/wheels"
           bash tools/package_core.sh local x86_64 protocol/core/python/libvade_protocol.so "$out/build"
-          bash tools/smoke_oci.sh "$out/build/vade-core-local-linux-x86_64.tar.gz" "$out/wheels"
+          echo "SMOKE_ROOT=$out" >> "$GITHUB_ENV"
+      - name: Deploy the unit on the temporary systemd host and verify restart and stop
+        if: (success() || failure()) && steps.smoke_package.outcome == 'success'
+        run: bash tools/smoke_systemd.sh "$SMOKE_ROOT/build/vade-core-local-linux-x86_64.tar.gz" "$SMOKE_ROOT/wheels"
+      - name: Start production Compose and reconnect the isolated SDK peer after replacement
+        if: (success() || failure()) && steps.smoke_package.outcome == 'success'
+        run: bash tools/smoke_oci.sh "$SMOKE_ROOT/build/vade-core-local-linux-x86_64.tar.gz" "$SMOKE_ROOT/wheels"
 
   core:
     runs-on: ubuntu-latest

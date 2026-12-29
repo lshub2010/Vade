@@ -214,11 +214,14 @@ def _browser(base, cert, tmp_path, page, *, device_token=None):
             if device_token:
                 # Simulate only the documented one-shot projection. No native
                 # password, signing key or refresh grant goes into the page.
+                # Enable the Page domain before registering the pre-document
+                # script. Otherwise Chrome may never install the host grant.
+                command("Page.enable")
                 projection = {"mode": "webview", "session": {"access_token": device_token}}
                 command("Emulation.setDeviceMetricsOverride", {
                     "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True,
                 })
-                command("Page.addScriptToEvaluateOnNewDocument", {
+                injection = command("Page.addScriptToEvaluateOnNewDocument", {
                     "source": f"if (location.origin === {json.dumps(base)} && self === top) "
                               f"window.__AC_HOST__ = {json.dumps(projection)};",
                 })
@@ -232,6 +235,12 @@ def _browser(base, cert, tmp_path, page, *, device_token=None):
                     break
                 assert time.monotonic() < deadline, "HTTPS test page did not settle"
                 time.sleep(0.1)
+            if device_token:
+                command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": injection["identifier"]})
+                probe = command("Runtime.evaluate", {
+                    "expression": "window.__AC_HOST__?.mode === 'webview'", "returnByValue": True,
+                })
+                assert probe["result"].get("value") is True, "device projection missing on owned origin"
             yield command
     finally:
         proc.terminate()
@@ -346,7 +355,7 @@ async () => {
     throw new Error(phase);
   };
   const fits = () => document.documentElement.scrollWidth <= innerWidth && innerWidth === 390;
-  await wait(() => find('.pill-full') && find('[data-group=all] strong')?.textContent !== '—', 'device');
+  await wait(() => find('.pill-full') && find('[data-group=all] strong')?.textContent === '0', 'device');
   if (window.__AC_HOST__.session || !fits()) throw new Error('phone nodes');
   find('a[href="#/settings"]').click();
   await wait(() => find('#issue-browser:enabled'), 'settings');

@@ -1,6 +1,7 @@
 """Real TLS data-plane smoke; optional cloud Chromium checks actual Fetch headers."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -163,11 +164,10 @@ async (first, second) => {
 """
 
 
-@pytest.mark.skipif(not os.environ.get("VADE_TEST_CHROMIUM"), reason="no approved cloud Chromium binary")
-def test_real_chromium_origin_fetch_site_and_owner_cookie(origin_fixture, tmp_path):
+@contextmanager
+def _browser(base, cert, tmp_path, page):
     from websockets.sync.client import connect
 
-    base, cert, pairing, _, seen = origin_fixture
     # Isolated test NSS profile; no system trust change or certificate bypass.
     home = tmp_path / "chrome-home"
     nss = home / ".pki/nssdb"
@@ -211,7 +211,7 @@ def test_real_chromium_origin_fetch_site_and_owner_cookie(origin_fixture, tmp_pa
                         assert "result" in msg, "local browser command failed"
                         return msg["result"]
 
-            url = base + "/_owned-browser-contract-test"
+            url = base + page
             result = command("Page.navigate", {"url":url})
             assert "errorText" not in result, "local HTTPS test navigation failed"
             deadline = time.monotonic() + 10
@@ -221,22 +221,7 @@ def test_real_chromium_origin_fetch_site_and_owner_cookie(origin_fixture, tmp_pa
                     break
                 assert time.monotonic() < deadline, "HTTPS test page did not settle"
                 time.sleep(0.1)
-            first, second = pairing.create(Purpose.BROWSER), pairing.create(Purpose.BROWSER)
-            checks = command("Runtime.evaluate", {
-                "expression":f"({_SCRIPT})({json.dumps(first)},{json.dumps(second)})",
-                "returnByValue":True, "awaitPromise":True,
-            })
-            if "exceptionDetails" in checks:
-                # The only surfaced diagnostics are known labels, never the
-                # expression, browser cookies or test pairing codes.
-                desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
-                phases = ("discovery", "login", "upload begin", "upload part", "upload complete",
-                          "owner read", "missing csrf", "logout", "no cookie after logout", "other owner")
-                phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
-                pytest.fail(f"browser owner-read check failed at {phase}")
-            assert checks["result"]["value"] is True
-        assert ("OPTIONS", base.encode(), b"same-origin") in seen
-        assert sum(m == "POST" and o == base.encode() and f == b"same-origin" for m,o,f in seen) == 4
+            yield command
     finally:
         proc.terminate()
         try:
@@ -244,3 +229,85 @@ def test_real_chromium_origin_fetch_site_and_owner_cookie(origin_fixture, tmp_pa
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=8)
+
+
+@pytest.mark.skipif(not os.environ.get("VADE_TEST_CHROMIUM"), reason="no approved cloud Chromium binary")
+def test_real_chromium_origin_fetch_site_and_owner_cookie(origin_fixture, tmp_path):
+    base, cert, pairing, _, seen = origin_fixture
+    with _browser(base, cert, tmp_path, "/_owned-browser-contract-test") as command:
+        first, second = pairing.create(Purpose.BROWSER), pairing.create(Purpose.BROWSER)
+        checks = command("Runtime.evaluate", {
+            "expression":f"({_SCRIPT})({json.dumps(first)},{json.dumps(second)})",
+            "returnByValue":True, "awaitPromise":True,
+        })
+        if "exceptionDetails" in checks:
+            # The only surfaced diagnostics are known labels, never the
+            # expression, browser cookies or test pairing codes.
+            desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
+            phases = ("discovery", "login", "upload begin", "upload part", "upload complete",
+                      "owner read", "missing csrf", "logout", "no cookie after logout", "other owner")
+            phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
+            pytest.fail(f"browser owner-read check failed at {phase}")
+        assert checks["result"]["value"] is True
+    assert ("OPTIONS", base.encode(), b"same-origin") in seen
+    assert sum(m == "POST" and o == base.encode() and f == b"same-origin" for m,o,f in seen) == 4
+
+
+_ADMIN_CHECK = r"""
+async (password) => {
+  const wait = async (predicate, phase) => {
+    for (let i=0; i<150; i++) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(phase);
+  };
+  const find = selector => document.querySelector(selector);
+  await wait(() => find('#login-title') && find('input[type=password]'), 'login form');
+  const input = find('input[type=password]');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, password);
+  input.dispatchEvent(new Event('input', {bubbles:true}));
+  await wait(() => find('button[type=submit]:enabled'), 'submit');
+  find('button[type=submit]').click();
+  await wait(() => find('#nodes-title') && find('.pill-readonly'), 'nodes');
+  const csrf = sessionStorage.getItem('vade.admin.csrf');
+  if (!csrf) throw new Error('cookie session');
+  const denied = await fetch('/admin/api/invites', {
+    method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+    body:JSON.stringify({purpose:'browser',ttl:180})
+  });
+  if (denied.status !== 403 || !(await denied.text()).includes('READ_ONLY_SESSION'))
+    throw new Error('read only');
+  find('a[href="#/settings"]').click();
+  await wait(() => find('#settings-title'), 'settings');
+  find('.shell-meta button').click();
+  await wait(() => find('#login-title') && !sessionStorage.getItem('vade.admin.csrf'), 'logout');
+  return (await fetch('/admin/api/nodes')).status === 401;
+}
+"""
+
+
+@pytest.mark.skipif(not os.environ.get("VADE_TEST_CHROMIUM"), reason="no approved cloud Chromium binary")
+def test_admin_dist_on_real_https_listener(tmp_path):
+    from ..admin.conftest import PASSWORD, make_context
+    from ..test_admin_listener import _start_core, _stop_core
+
+    ctx = make_context(tmp_path)
+    ctx.audit.close()
+    ctx.pairing.close()
+    tls = ensure_certificates(None, None, tmp_path)
+    running = _start_core(tmp_path, tls=tls)
+    try:
+        with _browser(running[0]["admin_url"], tls[0], tmp_path, "/") as command:
+            checks = command("Runtime.evaluate", {
+                "expression": f"({_ADMIN_CHECK})({json.dumps(PASSWORD)})",
+                "returnByValue": True, "awaitPromise": True,
+            })
+            if "exceptionDetails" in checks:
+                desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
+                phases = ("login form", "submit", "nodes", "cookie session", "read only", "settings", "logout")
+                phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
+                pytest.fail(f"browser admin check failed at {phase}")
+            assert checks["result"]["value"] is True
+    finally:
+        _stop_core(*running)

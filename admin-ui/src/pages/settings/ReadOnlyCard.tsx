@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ReactElement } from 'react';
+import { auditHealth } from './auditHealth';
 import { api } from '../../app/api';
 import { useAuth } from '../../app/auth';
 import { formatConfigValue, isRestartRow, metaOf, sourceLabel } from '../../app/configMeta';
@@ -18,17 +19,24 @@ const MIRROR_KEYS = ['policy.approval_timeout_s', 'audit.retention_days', 'e2e.e
 export function ReadOnlyCard({ items }: { items: ConfigItem[] }): ReactElement {
   const { fp8, mode } = useAuth();
   const [version, setVersion] = useState<string | null>(null);
+  const [audit, setAudit] = useState<ReturnType<typeof auditHealth>>(null);
+  const [revision, setRevision] = useState(0);
+  const [query, setQuery] = useState('');
+  const [source, setSource] = useState('');
   const injectedHost = readHost().adminHost ?? null;
   const pageHost = typeof window === 'undefined' ? '—' : window.location.host;
 
   useEffect(() => {
     let cancelled = false;
+    setAudit(null);
+    setVersion(null);
     void (async () => {
       try {
         const health = await api<HealthResponse>('/admin/api/health', {
           anonymous: true,
           quietAuthFailure: true,
         });
+        if (!cancelled) setAudit(auditHealth(health.audit));
         if (!cancelled && typeof health.version === 'string' && health.version.length > 0) {
           setVersion(health.version);
         }
@@ -39,15 +47,22 @@ export function ReadOnlyCard({ items }: { items: ConfigItem[] }): ReactElement {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [revision]);
 
   const byKey = new Map(items.map((item) => [item.key, item]));
-  const mirror = MIRROR_KEYS.map((key) => byKey.get(key)).filter(
+  const mirrors = MIRROR_KEYS.map((key) => byKey.get(key)).filter(
     (item): item is ConfigItem => item !== undefined,
   );
-  const restartGroup = items.filter(
+  const restarts = items.filter(
     (item) => isRestartRow(item) && !MIRROR_KEYS.includes(item.key),
   );
+
+  const needle = query.trim().toLowerCase();
+  const sources = [...new Set([...mirrors, ...restarts].map(item => item.source))];
+  const match = (item: ConfigItem) => (!source || source === item.source) &&
+    [item.key, metaOf(item.key).label, sourceLabel(item.source)].some(text => text.toLowerCase().includes(needle));
+  const mirror = mirrors.filter(match);
+  const restartGroup = restarts.filter(match);
 
   return (
     <section className="card" aria-labelledby="settings-readonly">
@@ -92,6 +107,33 @@ export function ReadOnlyCard({ items }: { items: ConfigItem[] }): ReactElement {
         </div>
       </div>
 
+      <div className="config-group">
+        <div className="node-sync">
+          <h3 className="config-group-title" id="audit-health">审计写入 · {audit?.status ?? '未提供指标'}</h3>
+          <button type="button" className="Button Button-sm" onClick={() => setRevision(value => value + 1)}>重新检查</button>
+        </div>
+        {audit ? <>
+          <p className={audit.warn ? 'notice' : 'card-sub'}>{audit.warn
+            ? '请核对审计存储、磁盘空间和服务日志。计数包含本次启动以来的历史事件。'
+            : '以下为本次启动以来的累计数。'}</p>
+          <dl className="audit-counters">
+            {audit.counters.map(c => <div key={c.key}><dt>{c.label}</dt><dd>{c.value}</dd></div>)}
+          </dl>
+        </> : <p className="card-sub">仅本机管理连接可读取详细指标。远程连接无法据此判断写入状态。</p>}
+      </div>
+
+      <div className="registry-toolbar">
+        <input type="search" className="input" aria-label="筛选只读配置" value={query} maxLength={128}
+          placeholder="配置键、名称或来源" onChange={e => setQuery(e.currentTarget.value)} />
+        <select className="input" aria-label="配置来源" value={source} onChange={e => setSource(e.currentTarget.value)}>
+          <option value="">全部来源</option>
+          {sources.map(value => <option key={value} value={value}>{sourceLabel(value)}</option>)}
+        </select>
+        <span role="status">匹配 {mirror.length + restartGroup.length} 项</span>
+        {(query || source) && <button type="button" className="Button Button-sm"
+          onClick={() => { setQuery(''); setSource(''); }}>重置</button>}
+      </div>
+
       {mirror.length > 0 ? (
         <div className="config-group">
           <h3 className="config-group-title">生效值（只读镜像）</h3>
@@ -114,7 +156,7 @@ export function ReadOnlyCard({ items }: { items: ConfigItem[] }): ReactElement {
       <div className="config-group">
         <h3 className="config-group-title">需重启组</h3>
         {restartGroup.length === 0 ? (
-          <p className="hint">本版本没有额外的「只读 + 需重启」项；需重启的项已在各自行内标注。</p>
+          <p className="hint">没有匹配的重启项。</p>
         ) : (
           <div className="readonly-rows">
             {restartGroup.map((item) => (

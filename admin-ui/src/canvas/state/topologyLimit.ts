@@ -13,7 +13,8 @@ export function registryPage(rows: NodeView[], filter: string, index: number) {
   const filtered = needle ? rows.filter(row => row.id.toLowerCase().includes(needle) ||
     row.module_id?.toLowerCase().includes(needle) ||
     row.instance_id?.toLowerCase().includes(needle) ||
-    row.label?.toLowerCase().includes(needle)) : rows;
+    row.label?.toLowerCase().includes(needle) ||
+    row.tool_names?.some(name => name.toLowerCase().includes(needle))) : rows;
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const page = Math.max(0, Math.min(index, pages - 1));
   return { total: filtered.length, pages, page, items: filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE) };

@@ -60,7 +60,7 @@ jobs:
           chrome="$(command -v google-chrome)"
           test -x "$chrome"
           VADE_TEST_CHROMIUM="$chrome" xvfb-run -a python -m pytest -q -rs core/tests/e2e/test_blob_browser_owner_https.py --junitxml="$RUNNER_TEMP/browser.xml"
-          python -c 'import sys, xml.etree.ElementTree as ET; cases = ET.parse(sys.argv[1]).findall(".//testcase"); assert len(cases) >= 2 and all(c.find("skipped") is None for c in cases)' "$RUNNER_TEMP/browser.xml"
+          python -c 'import sys, xml.etree.ElementTree as ET; cases = ET.parse(sys.argv[1]).findall(".//testcase"); assert len(cases) >= 4 and all(c.find("skipped") is None for c in cases)' "$RUNNER_TEMP/browser.xml"
       - name: Deploy the Linux archive and reconnect an independent module after replacement
         if: success() || failure()
         run: |

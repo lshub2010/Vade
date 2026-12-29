@@ -26,6 +26,50 @@ env:
   MODULE_SHAS: ${{ inputs.module_shas }}
 
 jobs:
+  cloud-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Prepare isolated Chrome and Linux runtime
+        run: |
+          set -euo pipefail
+          if ! (command -v certutil && command -v xvfb-run && command -v xauth); then
+            sudo apt-get update -qq
+            sudo apt-get install -y libnss3-tools xvfb xauth
+          fi
+          google-chrome --version
+          python -m pip install -r requirements-dev.txt
+          cd protocol/core
+          CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --locked --features uniffi-runtime --lib -j 2
+          cp target/release/libvade_protocol.so python/
+      - name: Real Chrome over trusted HTTPS with sandbox and isolated cookies
+        env:
+          PYTHONPATH: core:protocol/core/python
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          test -x "$chrome"
+          VADE_TEST_CHROMIUM="$chrome" xvfb-run -a python -m pytest -q -rs core/tests/e2e/test_blob_browser_owner_https.py --junitxml="$RUNNER_TEMP/browser.xml"
+          python -c 'import sys, xml.etree.ElementTree as ET; cases = ET.parse(sys.argv[1]).findall(".//testcase"); assert len(cases) >= 2 and all(c.find("skipped") is None for c in cases)' "$RUNNER_TEMP/browser.xml"
+      - name: Deploy the Linux archive and reconnect an independent module after replacement
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          python -m pip download --only-binary=:all: --require-hashes -r deploy/local-cp312-x64.txt -d "$out/wheels"
+          bash tools/package_core.sh local x86_64 protocol/core/python/libvade_protocol.so "$out/build"
+          bash tools/smoke_oci.sh "$out/build/vade-core-local-linux-x86_64.tar.gz" "$out/wheels"
+
   core:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -357,7 +401,7 @@ jobs:
 
 
   candidate:
-    needs: [core, admin-ui, windows, t3-e2e, modules-contract]
+    needs: [core, cloud-smoke, admin-ui, windows, t3-e2e, modules-contract]
     if: github.event_name == 'workflow_dispatch' && inputs.module_shas != ''
     runs-on: ubuntu-latest
     steps:

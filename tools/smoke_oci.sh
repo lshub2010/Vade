@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Build only this checkout's locally generated package. Use disposable Docker
+# objects, two distinct volumes, no published ports and an internal network.
+set -euo pipefail
+archive=${1:?local package path}
+wheels=${2:?local wheel directory}
+test -f "$archive"
+test -d "$wheels"
+work=$(mktemp -d)
+name="vade-smoke-$(python -c 'import secrets;print(secrets.token_hex(8))')"
+cleanup() {
+  docker rm -f "$name-core" "$name-module" >/dev/null 2>&1 || true
+  docker volume rm "$name-core" "$name-module" >/dev/null 2>&1 || true
+  docker network rm "$name" >/dev/null 2>&1 || true
+  docker image rm "$name" >/dev/null 2>&1 || true
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+mkdir -p "$work/dist/container/wheels"
+cp deploy/{Dockerfile,.dockerignore,container_health.py,container_verify.py} "$work/"
+cp "$archive" "$work/dist/container/vade-core.tar.gz"
+cp "$wheels"/*.whl "$work/dist/container/wheels/"
+digest=$(sha256sum "$archive" | cut -d' ' -f1)
+docker build --network=none -t "$name" --build-arg "VADE_ARCHIVE_SHA256=$digest" "$work"
+docker network create --internal "$name" >/dev/null
+docker volume create "$name-core" >/dev/null
+docker volume create "$name-module" >/dev/null
+common=(--read-only --tmpfs /tmp:rw,nosuid,nodev --user 10001:10001 --cap-drop ALL
+        --security-opt no-new-privileges --workdir /opt/vade)
+python=/opt/vade/.venv/bin/python
+data=/var/lib/vade
+# Exchange public inputs only. Do not mount the server's identity in the peer.
+docker run --rm -i --network none "${common[@]}" -v "$name-module:$data" --entrypoint "$python" "$name" - > "$work/module.pub" <<'PY'
+import sys
+sys.path.insert(0, '/opt/vade/sdk/python')
+from vade_sdk.transport import load_or_create_key
+print(load_or_create_key('/var/lib/vade/module.key')[1].hex())
+PY
+grep -qxE '[0-9a-f]{64}' "$work/module.pub"
+docker run --rm -i --network none "${common[@]}" -v "$name-core:$data" --entrypoint "$python" "$name" - "$(cat "$work/module.pub")" > "$work/public" <<'PY'
+import sys
+from pathlib import Path
+from vade.identity.tls import ensure_certificates
+from vade.identity.store import load_or_create
+from vade.identity.whitelist import Whitelist
+root=Path('/var/lib/vade/state')
+root.mkdir(mode=0o700)
+cert,_=ensure_certificates(None,None,root,san=['vade-core'])
+identity=load_or_create(root)
+Whitelist(root/'identity/whitelist.json').enroll_module('org.example.probe','main',bytes.fromhex(sys.argv[1]))
+print(identity.public_key_hex)
+print(Path(cert).read_text().strip())
+PY
+head -1 "$work/public" > "$work/core.pub"
+grep -qxE '[0-9a-f]{64}' "$work/core.pub"
+tail -n+2 "$work/public" > "$work/ca.crt"
+cat > "$work/core.toml" <<'TOML'
+[core]
+data_dir = "/var/lib/vade/state"
+listen = "0.0.0.0:8443"
+admin_host = "127.0.0.1:8444"
+[tls]
+cert = "/var/lib/vade/state/tls/server.crt"
+key = "/var/lib/vade/state/tls/server.key"
+[llm]
+provider = "module"
+fallback_to_builtin = false
+TOML
+chmod 444 "$work/ca.crt" "$work/core.toml"
+for cycle in 1 2; do
+  docker run -d --name "$name-core" --network "$name" --network-alias vade-core \
+    "${common[@]}" -v "$name-core:$data" -v "$work/ca.crt:/etc/vade/tls/ca.crt:ro" \
+    -v "$work/core.toml:/etc/vade/core.toml:ro" --health-interval=2s --health-start-period=3s \
+    "$name" --production --config /etc/vade/core.toml >/dev/null
+  for attempt in {1..40}; do
+    status=$(docker inspect -f '{{.State.Status}}/{{.State.Health.Status}}' "$name-core")
+    if [[ "$status" == running/healthy ]]; then break; fi
+    [[ "$status" == running/* ]] || { echo "Core exited during startup"; exit 1; }
+    sleep 1
+  done
+  [[ "$status" == running/healthy ]] || { echo "Core readiness timeout"; exit 1; }
+  docker run --rm -i --name "$name-module" --network "$name" "${common[@]}" \
+    -v "$name-module:$data" -v "$work/ca.crt:/etc/vade/tls/ca.crt:ro" \
+    -e CORE_TLS_CA_FILE=/etc/vade/tls/ca.crt --entrypoint "$python" "$name" - "$(cat "$work/core.pub")" <<'PY'
+import asyncio, sys
+sys.path.insert(0,'/opt/vade/sdk/python')
+from vade_sdk import ModuleApp, ToolSpec
+from vade_sdk.transport import Client,load_or_create_key
+async def main():
+    app=ModuleApp('org.example.probe','1.0.0')
+    app.add_tool(ToolSpec('ping',lambda: {'ok': True},'Probe'))
+    seed,_=load_or_create_key('/var/lib/vade/module.key')
+    async with asyncio.timeout(15):
+        peer=await Client.connect(app,'wss://vade-core:8443/ws',seed,bytes.fromhex(sys.argv[1]))
+        try:
+            registration=await peer.request('module/register',app.manifest(),timeout=5)
+            if registration.get('accepted') is not True:
+                raise RuntimeError('module registration refused')
+            await peer.request('module/heartbeat',{'load':0,'inflight':0},timeout=5)
+        finally:
+            await peer.close()
+asyncio.run(main())
+PY
+  docker stop -t 25 "$name-core" >/dev/null
+  test "$(docker inspect -f '{{.State.ExitCode}}' "$name-core")" = 0
+  docker rm "$name-core" >/dev/null
+  echo "Cycle $cycle passed: readiness, WSS module registration, heartbeat and graceful stop"
+done

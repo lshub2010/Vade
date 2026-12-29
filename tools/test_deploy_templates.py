@@ -33,7 +33,7 @@ DEPLOY = ROOT / "deploy"
 TEMPLATES = {
     ".dockerignore", "Caddyfile", "Dockerfile", "README.md", "container.toml.example",
     "container_health.py", "container_verify.py", "check_service.py", "start_local.py", "local-cp312-x64.txt", "core.toml.example", "docker-compose.yml",
-    "docker-compose.modules.yml", "modules.env.example", "env.example", "nginx.conf", "systemd/vade-core.service",
+    "docker-compose.production.yml", "docker-compose.modules.yml", "modules.env.example", "env.example", "nginx.conf", "systemd/vade-core.service",
 }
 
 
@@ -68,6 +68,20 @@ class DeploymentTests(unittest.TestCase):
         for volume in binds:
             self.assertTrue(volume["read_only"])
             self.assertFalse(volume["bind"]["create_host_path"])
+
+    def test_production_overlay_reuses_hash_locked_installer_and_enforces_startup_checks(self):
+        production = yaml.safe_load((DEPLOY / "docker-compose.production.yml").read_text())
+        core = production["services"]["vade-core"]
+        self.assertEqual(core["build"], {"network": "none", "args": {"VADE_WHEEL_POLICY": "locked"}})
+        self.assertEqual(core["command"], ["--config", "/etc/vade/core.toml", "--production", "--no-pair-banner"])
+        self.assertIn("VADE_ARCHIVE_SHA256", core["image"])
+        self.assertEqual(core["pull_policy"], "never")
+        self.assertEqual(core["cap_drop"], ["ALL"])
+        self.assertEqual(core["security_opt"], ["no-new-privileges:true"])
+        self.assertTrue({"ports", "volumes", "privileged", "user", "environment"}.isdisjoint(core))
+        docker = (DEPLOY / "Dockerfile").read_text()
+        self.assertIn("locked) ./install.sh --offline /wheels", docker)
+        self.assertIn("unknown wheel policy", docker)
 
     @unittest.skipUnless(sys.platform == "linux", "the tarball packager targets Linux")
     def test_archive_contains_only_public_deployment_templates(self):

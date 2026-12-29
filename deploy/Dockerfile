@@ -8,10 +8,15 @@ COPY container_verify.py /tmp/container_verify.py
 RUN python /tmp/container_verify.py \
     && tar --no-same-owner -xzf /tmp/vade-core.tar.gz --strip-components=1 -C /opt/vade
 COPY dist/container/wheels/*.whl /wheels/
-RUN python -m venv .venv \
-    && .venv/bin/python -m pip install --no-cache-dir --no-index --find-links=/wheels \
-       --only-binary=:all: -r requirements.txt \
-    && .venv/bin/python -m pip check
+ARG VADE_WHEEL_POLICY=compatible
+RUN case "$VADE_WHEEL_POLICY" in \
+      locked) ./install.sh --offline /wheels ;; \
+      compatible) python -m venv .venv \
+        && .venv/bin/python -m pip install --no-cache-dir --no-index --find-links=/wheels \
+           --only-binary=:all: -r requirements.txt \
+        && .venv/bin/python -m pip check ;; \
+      *) echo "unknown wheel policy" >&2; exit 2 ;; \
+    esac
 
 FROM python:3.12-slim
 WORKDIR /opt/vade

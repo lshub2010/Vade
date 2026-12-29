@@ -851,7 +851,30 @@ server {
 `audit_incidents_since_start` 为 true 时请查审计日志，为 null 时指标不完整。
 历史异常不触发重启。JSON 仅含检查名、布尔值与空值，不输出路径、响应原文或令牌。
 
-### 12.2 管理页日常检查
+### 12.2 生产容器
+
+Linux x86-64 环境可按[生产 Compose 操作步骤](../deploy/README.md#production-compose-on-linux-x86-64)
+准备审定归档、配套锁文件、离线依赖和外部 TLS 配置。试用配置中的 `mock` 会被生产预检拒绝。
+如使用独立模型模块，在外部 `core.toml` 的 `[llm]` 设 `provider = "module"`、`fallback_to_builtin = false`，
+完成模块授权与注册。新部署使用独立的项目名，已有服务升级必须确认复用原项目和数据卷。
+以下示例约定项目名为 `vade-production`。执行前确认 8443 未被试用实例占用，升级前先备份。
+
+```sh
+production() {
+  docker compose -p vade-production -f deploy/docker-compose.yml \
+    -f deploy/docker-compose.production.yml "$@"
+}
+production config --quiet &&
+production build vade-core &&
+production run --rm --no-deps vade-core --config /etc/vade/core.toml --production --check-config &&
+production up -d --no-build --pull never --wait --wait-timeout 90 vade-core &&
+production exec -T vade-core .venv/bin/python -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json
+```
+
+构建会核对归档和依赖摘要。管理口仍仅在容器回环上监听。任一步失败都应停止切流，
+按恢复流程核对状态。就绪检查不调用模型，切流前还要完成实际对话。
+
+### 12.3 管理页日常检查
 
 - **节点**显示互斥状态分组，支持按工具名搜索。打开实例控制或确认框时暂停列表自动刷新。
   事件流不可用时每 30 秒核对一次，页面在后台时停止订阅。手动刷新与筛选可单独操作。

@@ -100,7 +100,7 @@ if [ -L deploy ] || [ -L deploy/systemd ]; then
 fi
 for sample in .dockerignore Caddyfile Dockerfile README.md container.toml.example \
               container_health.py container_verify.py check_service.py start_local.py local-cp312-x64.txt core.toml.example docker-compose.yml env.example \
-              docker-compose.modules.yml modules.env.example nginx.conf systemd/vade-core.service; do
+              docker-compose.production.yml docker-compose.modules.yml modules.env.example nginx.conf systemd/vade-core.service; do
   copy_public "deploy/${sample}"
 done
 

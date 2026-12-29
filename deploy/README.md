@@ -92,6 +92,47 @@ reconnection with a separately deployed module, as well as a real client, on eve
 target architecture. Successful source tests do **not** cover the container
 runtime, host networking, ARM64, an update path, or third-party services.
 
+## Production Compose on Linux x86-64
+
+Use the matching reviewed Linux package, a trusted local base image, and native
+CPython 3.12 wheels pinned by that package. Follow steps 1 and 2 above. For
+production, populate the fresh wheels directory with the following download
+command in place of the trial download. On an offline host, transfer these
+wheels from a trusted connected machine with the same architecture.
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD/deploy/local-cp312-x64.txt:/lock.txt:ro" \
+  -v "$PWD/deploy/dist/container/wheels:/wheels" python:3.12-slim \
+  python -m pip download --no-cache-dir --only-binary=:all: --require-hashes -r /lock.txt -d /wheels
+```
+
+Replace the sample mock route with an approved production route in the external
+configuration. For a separately enrolled model module set `provider = "module"`
+and `fallback_to_builtin = false` under `[llm]`. A working model still needs a
+registered provider. Stop any trial using port 8443 first. Select a stable,
+dedicated Compose project name so an upgrade reuses its own volume. Never
+switch a live stack to an empty volume. Back up state before replacing Core.
+
+```sh
+production() {
+  docker compose -p vade-production -f deploy/docker-compose.yml \
+    -f deploy/docker-compose.production.yml "$@"
+}
+production config --quiet &&
+production build vade-core &&
+production run --rm --no-deps vade-core --config /etc/vade/core.toml --production --check-config &&
+production up -d --no-build --pull never --wait --wait-timeout 90 vade-core &&
+production exec -T vade-core .venv/bin/python -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json
+```
+
+The overlay builds the local image with the offline installer, uses the
+reviewed archive digest as its tag, disables pulling a Core image, drops
+capabilities and enables production validation. Docker must already have
+the trusted base image for offline use. Preserve the project name and volume
+on restart. If a check fails, keep traffic off and follow the restore
+procedure in the deployment guide. Verify a real model turn before cutover.
+
 ## Optional seven-module overlay (0.8 coordinated pair)
 
 The base file still starts Core only. The [overlay](docker-compose.modules.yml)

@@ -46,7 +46,12 @@ test('实际只读卡片逐项显示来源与需重启标签，旧 Core 缺项�
     for (const { key } of rows) assert.ok(html.includes(key));
     assert.match(html, /已配置（名称已隐藏）/);
     assert.match(html, /模块实际使用的值可能不同/);
-    assert.doesNotMatch(html, /<input|<select|<button|<textarea/);
+    // Only the read-only status check and local filters may be interactive.
+    assert.deepEqual(html.match(/<(?:input|select|button|textarea|form)\b[^>]*>/g)?.map(tag =>
+      tag.match(/(?:type|aria-label)="([^"]+)"/)?.[1]), ['button', 'search', '配置来源']);
+    assert.match(html, />重新检查<\/button>/);
+    assert.match(html, /type="search"[^>]+aria-label="筛选只读配置"/);
+    assert.doesNotMatch(html.slice(html.indexOf('需重启组')), /<input|<select|<button|<textarea|contenteditable/);
     assert.doesNotMatch(render(rows.slice(0, 2)), /向量模型|embedding_dim|active_limit/);
   } finally {
     await server.close();

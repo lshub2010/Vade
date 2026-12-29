@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { api, describeError } from '../app/api';
+import { groupKeys, groups, nodeReport, summarizeNodes } from './nodeSummary';
+import type { Group } from './nodeSummary';
+import { useNodeUpdates } from './useNodeUpdates';
 import { LocalModulesPanel } from './LocalModulesPanel';
 import { useAuth } from '../app/auth';
 import { RegistryToolbar } from '../canvas/RegistryToolbar';
@@ -88,7 +91,9 @@ export function NodesPage(): ReactElement {
   const [nodes, setNodes] = useState<NodeView[]>([]);
   const [filter, setFilter] = useState('');
   const [index, setIndex] = useState(0);
-  const visible = useMemo(() => registryPage(nodes, filter, index), [nodes, filter, index]);
+  const [group, setGroup] = useState<Group>('all');
+  const [updated, setUpdated] = useState<number | null>(null);
+  const [paused, setPaused] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -102,15 +107,31 @@ export function NodesPage(): ReactElement {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [now, setNow] = useState<number>(() => Date.now());
 
+  const snapshot = useMemo(() => summarizeNodes(nodes, disabled), [nodes, disabled]);
+  const visible = useMemo(() => registryPage(snapshot.buckets[group], filter, index),
+    [snapshot, group, filter, index]);
+
+  const download = () => {
+    if (!updated || !readOnly) return;
+    const url = URL.createObjectURL(new Blob([nodeReport(snapshot, updated)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'vade-nodes-' + updated + '.json';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const load = useCallback(async (signal?: AbortSignal): Promise<void> => {
     const generation = ++issued.current;
-    setLoading(true);
+    if (!signal) setLoading(true);
     try {
       const data = await api<NodeListResponse>('/admin/api/nodes?governance_v1=1&governance_v2=1', { signal });
       if (signal?.aborted || generation !== issued.current) return;
+      if (!Array.isArray(data.items)) throw new Error('节点响应不完整，请重新核对。');
+      setUpdated(Date.now());
       setNodes(data.items);
       const known = Array.isArray(data.disabled_ids) && data.disabled_ids.every(id => typeof id === 'string');
-      if (known) setDisabled(new Set(data.disabled_ids));
+      setDisabled(new Set(known ? data.disabled_ids : []));
       // Never downgrade a preview-aware peer to unconditional mutations on an
       // incomplete response. A failed preview always stays a failed preview.
       setVersion(previous => previous === 2 || data.governance_v2 === true ? 2 : known ? 1 : 0);
@@ -119,15 +140,11 @@ export function NodesPage(): ReactElement {
       if (signal?.aborted || generation !== issued.current) return;
       setLoadError(describeError(cause));
     } finally {
-      if (!signal?.aborted && generation === issued.current) setLoading(false);
+      if (generation === issued.current) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
-  }, [load]);
+  const updates = useNodeUpdates(load, paused || !!controlId || !!pending || !!busyId);
 
   // 最后心跳是相对时间；页面停留时也要继续走，不然「12 秒前」会停住。
   useEffect(() => {
@@ -197,6 +214,29 @@ export function NodesPage(): ReactElement {
         </div>
       ) : null}
 
+      <section aria-label="节点概览" className="node-overview">
+        <div className="node-metrics">
+          {groupKeys.map(key => (
+            <button key={key} type="button" aria-pressed={group === key} data-group={key}
+              onClick={() => { setGroup(key); setIndex(0); setControlId(null); }}>
+              <span>{groups[key]}</span>
+              <strong>{updated ? snapshot.buckets[key].length : '—'}</strong>
+            </button>
+          ))}
+        </div>
+        <div className="node-sync">
+          <span className="muted">{updates} · {updated ? '上次成功 ' + new Date(updated).toLocaleTimeString() : '等待首次同步'}
+            {updated ? ' · 在线工具登记 ' + snapshot.tools + ' 项' : ''}</span>
+          <div className="card-head-actions">
+            <button type="button" className="Button Button-sm Button-ghost" aria-pressed={paused}
+              onClick={() => setPaused(value => !value)}>{paused ? '恢复自动更新' : '暂停自动更新'}</button>
+            {readOnly && <button type="button" className="Button Button-sm" disabled={!updated || !!loadError}
+              onClick={download}>导出匿名统计</button>}
+          </div>
+        </div>
+        {group === 'attention' && <p className="card-sub">包括降级、离线、被拒绝和未知状态，已停用或吊销的节点单独统计。</p>}
+      </section>
+
       <LocalModulesPanel />
 
       {loadError ? (
@@ -226,7 +266,7 @@ export function NodesPage(): ReactElement {
         </div>
       ) : null}
 
-      {visible.pages > 1 || filter.length > 0 ? (
+      {nodes.length > 0 || filter.length > 0 ? (
         <RegistryToolbar result={visible} filter={filter}
           onFilter={value => { setFilter(value); setIndex(0); setControlId(null); }}
           onPage={next => { setIndex(next); setControlId(null); }} />

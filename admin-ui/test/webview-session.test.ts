@@ -51,6 +51,8 @@ test('设备不发 setup、密码、刷新、设备票据、安装、审批或�
   }
   await assert.rejects(api('/admin/api/local-modules/install'));
   await assert.rejects(api('/admin/api/local-modules?other=1'));
+  await assert.rejects(api('/admin/api/invites?other=1'));
+  await assert.rejects(api('/admin/api/invites/other'));
   await assert.rejects(api('https://other.invalid/admin/api/nodes'));
   await assert.rejects(api('//other.invalid/admin/api/health',{anonymous:true}));
   await assert.rejects(api('/admin/api/nodes',{anonymous:true}));
@@ -103,6 +105,7 @@ test('设备 JSON 与事件流仅同源 Bearer；401 后清空，重连不借用
   await api('/admin/api/health',{anonymous:true});
   await api('/admin/api/config',{method:'PUT',body:{key:'test',value:false}});
   await api('/admin/api/devices');
+  await api('/admin/api/invites');
   await api('/admin/api/local-modules');
   await readAdminEvents(getAccessToken(),signal,sink);
   await assert.rejects(api('/admin/api/logout',{method:'POST',quietAuthFailure:true}),{status:401});
@@ -112,6 +115,6 @@ test('设备 JSON 与事件流仅同源 Bearer；401 后清空，重连不借用
   await assert.rejects(api('/admin/api/nodes'));
   await assert.rejects(readAdminEvents(null,signal,sink));
   await assert.rejects(readAdminEvents(grant.access_token,signal,sink));
-  assert.equal(send.mock.callCount(),6);
+  assert.equal(send.mock.callCount(),7);
   assert.equal(storageTouched,false);
 });

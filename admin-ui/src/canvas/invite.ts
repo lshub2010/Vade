@@ -81,3 +81,39 @@ export function launchCommand(target: Target): string | null {
   // shell history or command-line arguments. The SDK accepts VADE_PAIR_CODE.
   return `(IFS= read -r -s -p 'Pair code: ' vade_code && printf '\\n' && VADE_PAIR_CODE="$vade_code" python -m '${target.entry}' --core '${target.endpoint}' --instance-id '${target.instanceId}')`;
 }
+
+export interface InviteRow {
+  invite_id: string;
+  purpose: 'browser' | 'module';
+  node_id: string | null;
+  expires_at: number;
+}
+
+function publicRow(value: unknown): InviteRow {
+  const row = value as InviteRow;
+  if (!row || typeof row.invite_id !== 'string' || !/^[A-Za-z0-9_-]{16}$/.test(row.invite_id) ||
+      !Number.isSafeInteger(row.expires_at) || row.expires_at < 1 || row.expires_at > 8_640_000_000_000 ||
+      !(row.purpose === 'browser' && row.node_id === null || row.purpose === 'module' &&
+        typeof row.node_id === 'string' && row.node_id.length <= 161 && row.node_id.split('#').length === 2 &&
+        MODULE.test(row.node_id.split('#')[0]) && INSTANCE.test(row.node_id.split('#')[1]))) {
+    throw new Error('无效邀请记录');
+  }
+  const { invite_id, purpose, node_id, expires_at } = row;
+  return { invite_id, purpose, node_id, expires_at };
+}
+
+export function inviteRows(payload: unknown): InviteRow[] {
+  const items = (payload as { items?: unknown })?.items;
+  if (!Array.isArray(items)) throw new Error('缺少邀请清单');
+  const rows = items.map(publicRow);
+  if (new Set(rows.map(row => row.invite_id)).size !== rows.length) throw new Error('邀请编号冲突');
+  return rows;
+}
+
+export function browserInvitation(value: unknown, began: number, now: number, monotonic: number) {
+  const row = publicRow(value);
+  const code = (value as { pair_code: unknown }).pair_code;
+  if (row.purpose !== 'browser' || typeof code !== 'string' || !CODE.test(code) ||
+      row.expires_at * 1000 <= now || began + 180_000 <= monotonic) throw new Error('无法显示配对码');
+  return { row, code, deadline: began + 180_000 };
+}

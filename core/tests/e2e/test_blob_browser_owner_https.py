@@ -165,7 +165,7 @@ async (first, second) => {
 
 
 @contextmanager
-def _browser(base, cert, tmp_path, page):
+def _browser(base, cert, tmp_path, page, *, device_token=None):
     from websockets.sync.client import connect
 
     # Isolated test NSS profile; no system trust change or certificate bypass.
@@ -211,13 +211,24 @@ def _browser(base, cert, tmp_path, page):
                         assert "result" in msg, "local browser command failed"
                         return msg["result"]
 
+            if device_token:
+                # Simulate only the documented one-shot projection. No native
+                # password, signing key or refresh grant goes into the page.
+                projection = {"mode": "webview", "session": {"access_token": device_token}}
+                command("Emulation.setDeviceMetricsOverride", {
+                    "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True,
+                })
+                command("Page.addScriptToEvaluateOnNewDocument", {
+                    "source": f"if (location.origin === {json.dumps(base)} && self === top) "
+                              f"window.__AC_HOST__ = {json.dumps(projection)};",
+                })
             url = base + page
             result = command("Page.navigate", {"url":url})
             assert "errorText" not in result, "local HTTPS test navigation failed"
             deadline = time.monotonic() + 10
             while True:
                 value = command("Runtime.evaluate", {"expression":"location.href","returnByValue":True})
-                if value.get("result",{}).get("value") == url:
+                if value.get("result",{}).get("value", "").split("#")[0] == url:
                     break
                 assert time.monotonic() < deadline, "HTTPS test page did not settle"
                 time.sleep(0.1)
@@ -270,16 +281,26 @@ async (password) => {
   await wait(() => find('button[type=submit]:enabled'), 'submit');
   find('button[type=submit]').click();
   await wait(() => find('#nodes-title') && find('.pill-readonly'), 'nodes');
+  await wait(() => find('[data-group=all] strong')?.textContent === '0', 'overview');
+  find('[data-group=attention]').click();
+  await wait(() => find('[data-group=attention][aria-pressed=true]'), 'filter');
   const csrf = sessionStorage.getItem('vade.admin.csrf');
   if (!csrf) throw new Error('cookie session');
   const denied = await fetch('/admin/api/invites', {
     method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
     body:JSON.stringify({purpose:'browser',ttl:180})
   });
+  if ((await fetch('/admin/api/invites')).status !== 403) throw new Error('inventory');
   if (denied.status !== 403 || !(await denied.text()).includes('READ_ONLY_SESSION'))
     throw new Error('read only');
   find('a[href="#/settings"]').click();
   await wait(() => find('#settings-title'), 'settings');
+  await wait(() => find('.audit-counters dd'), 'counters');
+  if (find('#issue-browser') || find('#invites-title')) throw new Error('inventory');
+  const search = find('input[aria-label="筛选只读配置"]');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, 'never-match-this-key');
+  search.dispatchEvent(new Event('input', {bubbles:true}));
+  await wait(() => !find('.readonly-row .config-key'), 'config filter');
   find('.shell-meta button').click();
   await wait(() => find('#login-title') && !sessionStorage.getItem('vade.admin.csrf'), 'logout');
   return (await fetch('/admin/api/nodes')).status === 401;
@@ -305,9 +326,93 @@ def test_admin_dist_on_real_https_listener(tmp_path):
             })
             if "exceptionDetails" in checks:
                 desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
-                phases = ("login form", "submit", "nodes", "cookie session", "read only", "settings", "logout")
+                phases = ("login form", "submit", "nodes", "overview", "filter", "cookie session",
+                          "read only", "settings", "inventory", "counters", "config filter", "logout")
                 phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
                 pytest.fail(f"browser admin check failed at {phase}")
             assert checks["result"]["value"] is True
+    finally:
+        _stop_core(*running)
+
+
+_DEVICE_CHECK = r"""
+async () => {
+  const find = selector => document.querySelector(selector);
+  const wait = async (predicate, phase) => {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(phase);
+  };
+  const fits = () => document.documentElement.scrollWidth <= innerWidth && innerWidth === 390;
+  await wait(() => find('.pill-full') && find('[data-group=all] strong')?.textContent !== '—', 'device');
+  if (window.__AC_HOST__.session || !fits()) throw new Error('phone nodes');
+  find('a[href="#/settings"]').click();
+  await wait(() => find('#issue-browser:enabled'), 'settings');
+  find('#issue-browser').click();
+  await wait(() => find('.invite-reveal code') && find('.invitation-list li'), 'issue');
+  const code = find('.invite-reveal code').textContent;
+  if (!fits()) throw new Error('phone settings');
+  if (!code || location.href.includes(code) || JSON.stringify(localStorage).includes(code) ||
+      JSON.stringify(sessionStorage).includes(code)) throw new Error('storage');
+  find('.invite-reveal button').click();
+  await wait(() => !find('.invite-reveal'), 'hide');
+  find('a[href="#/nodes"]').click();
+  await wait(() => find('#nodes-title'), 'leave');
+  find('a[href="#/settings"]').click();
+  await wait(() => find('.invitation-list button:enabled'), 'reopen');
+  if (document.body.textContent.includes(code)) throw new Error('redisplay');
+  find('.invitation-list button').click();
+  await wait(() => find('.modal-actions .Button-ghost'), 'confirm');
+  find('.modal-actions .Button-ghost').click();
+  await wait(() => !find('[role=dialog]') && find('.invitation-list button'), 'cancel');
+  find('.invitation-list button').click();
+  await wait(() => find('.modal-actions .Button-danger'), 'confirm');
+  find('.modal-actions .Button-danger').click();
+  await wait(() => !find('.invitation-list li') && find('#issue-browser:enabled'), 'revoke');
+  return !find('.invite-reveal') && !document.body.textContent.includes(code);
+}
+"""
+
+
+@pytest.mark.skipif(not os.environ.get("VADE_TEST_CHROMIUM"), reason="no approved cloud Chromium binary")
+def test_cloud_chrome_device_projection_and_invite_management(tmp_path):
+    import asyncio
+
+    from ..admin.conftest import login_with_device, make_context, new_device
+    from ..test_admin_listener import _start_core, _stop_core
+
+    ctx = make_context(tmp_path)
+    device, key = new_device(ctx)
+    ctx.audit.close()
+    ctx.pairing.close()
+    tls = ensure_certificates(None, None, tmp_path)
+    running = _start_core(tmp_path, tls=tls)
+    base = running[0]["admin_url"]
+
+    async def signin():
+        async with httpx.AsyncClient(base_url=base, headers={"Origin": base},
+                                     verify=ssl.create_default_context(cafile=tls[0]), trust_env=False) as client:
+            response = await login_with_device(client, ctx, device, key, origin=base)
+            assert response.status_code == 200
+            return response.json()["access_token"]
+
+    try:
+        token = asyncio.run(signin())
+        with _browser(base, tls[0], tmp_path, "/", device_token=token) as command:
+            checks = command("Runtime.evaluate", {
+                "expression": f"({_DEVICE_CHECK})()", "returnByValue": True, "awaitPromise": True,
+            })
+            if "exceptionDetails" in checks:
+                desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
+                phases = ("device", "phone nodes", "settings", "issue", "phone settings", "storage",
+                          "hide", "leave", "reopen", "redisplay", "confirm", "cancel", "revoke")
+                phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
+                pytest.fail(f"device projection check failed at {phase}")
+            assert checks["result"]["value"] is True
+        res = httpx.get(base + "/admin/api/invites", headers={"Authorization": f"Bearer {token}"},
+                        verify=ssl.create_default_context(cafile=tls[0]), trust_env=False)
+        assert res.status_code == 200 and res.json() == {"items": []}
     finally:
         _stop_core(*running)

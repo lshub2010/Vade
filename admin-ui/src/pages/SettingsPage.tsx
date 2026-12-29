@@ -4,6 +4,7 @@ import { ApiError, api, describeError } from '../app/api';
 import { useAuth } from '../app/auth';
 import type { ConfigItem, ConfigListResponse, ConfigUsage } from '../app/types';
 import { DevicesCard } from './settings/DevicesCard';
+import { InvitationsCard } from './settings/InvitationsCard';
 import { PolicyCard } from './settings/PolicyCard';
 import { ReadOnlyCard } from './settings/ReadOnlyCard';
 
@@ -89,6 +90,8 @@ export function SettingsPage(): ReactElement {
           请在 Vade 原生管理界面更改管理员密码、登出全部设备或添加设备。本页不收集密码，也不执行这些操作。
         </p>
       </section>
+
+      {!readOnly ? <InvitationsCard /> : null}
 
       <DevicesCard readOnly={readOnly} />
 

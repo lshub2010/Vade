@@ -13,7 +13,7 @@ export function RegistryToolbar({ result, filter, onFilter, onPage }: Props): Re
   return (
     <div className="registry-toolbar">
       <input className="input" aria-label="筛选节点" type="search" maxLength={160}
-        value={filter} placeholder="模块、实例或标签"
+        value={filter} placeholder="模块、实例、标签或工具名"
         onChange={e => onFilter(e.currentTarget.value)} />
       <span role="status">{result.total} 个 · {result.page + 1}/{result.pages} 页</span>
       <button type="button" className="Button Button-sm" disabled={result.page === 0}

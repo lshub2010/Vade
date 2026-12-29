@@ -96,6 +96,7 @@ export interface HealthResponse {
   ok: true;
   version?: string;
   e2e_enabled?: boolean;
+  audit?: unknown;
   /** 契约目前没有这个字段；core 若下发了身份指纹就顺手用。 */
   fp8?: string;
 }

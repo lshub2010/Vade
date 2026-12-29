@@ -148,6 +148,7 @@ function checkRequest(path: string, method: string, anonymous: boolean): void {
   if (anonymous && route === '/admin/api/health' && method === 'GET') return;
   const permitted =
     (method === 'GET' && path === '/admin/api/local-modules') ||
+    (method === 'GET' && path === '/admin/api/invites') ||
     (method === 'GET' && /^\/admin\/api\/(?:health|devices|config|audit|memory|skills|layout|nodes)(?:\/|$)/.test(route)) ||
     (method === 'PUT' && route === '/admin/api/config') ||
     (method === 'PATCH' && /^\/admin\/api\/(?:layout|nodes\/[^/]+)$/.test(route)) ||

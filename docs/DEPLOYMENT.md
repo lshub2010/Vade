@@ -939,8 +939,45 @@ so compare it with the build under test.
 `policy_mode` is `allow_all` only when `[dev].allow_all = true`; production
 must leave it `false` (the default).
 
-A systemd timer or your monitor should treat a non-200 or a body without
-`"ok": true` as down. There is no `/readyz` and no metrics endpoint.
+Treat a non-200 or missing `"ok": true` as down. Check `/healthz` for liveness
+and `/readyz` before sending traffic. Draining can return 503 before the listener
+closes. There is no metrics endpoint.
+
+### 12.1 Check both local listeners
+
+Run one command in the extracted tree, inside the Core container when using Docker.
+The TLS certificate must cover `127.0.0.1`. Use the second command only for an
+explicitly configured plaintext loopback deployment.
+
+```bash
+.venv/bin/python -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json
+.venv/bin/python -I deploy/check_service.py --http-loopback
+```
+
+Override 8443 and 8444 with `--data-port` and `--admin-port`. The probe contacts
+only 127.0.0.1, uses no credentials or proxies, follows no redirects and calls no model.
+Exit 0 requires both health endpoints, readiness, matching versions, a 404 for admin
+health on the data listener, default approval policy and an installed audit writer
+reporting no degradation. Exit 1 means a failed check. Exit 2 means invalid arguments
+or a bad trust file. Independently verify the trusted fingerprint to confirm identity.
+The JSON contains only named checks, booleans and null. Review logs if
+`audit_incidents_since_start` is true. Null indicates incomplete counters.
+Historical incidents alone do not fail the probe.
+
+### 12.2 Routine administration
+
+- The node view groups instances by state and searches tool names. It reconciles
+  every 30 seconds even when event streaming is unavailable. Updates pause in
+  hidden tabs and while an instance control or confirmation is open. Browser
+  exports include only the snapshot time, counts and online tool registrations.
+- Device sessions can issue one-time, three-minute chat codes in Settings.
+  Leaving the page hides the code. Reopen the inventory to revoke an unused
+  browser or module invitation by ID. Only new admin-issued invitations appear.
+  Revoke any outstanding legacy codes before upgrade. Browser invitations survive
+  restart, while module invitations need reissue. Revocation does not log out
+  existing sessions.
+- Filter read-only configuration by name or source. The local admin view shows
+  audit write counters. Remote liveness alone cannot establish audit health.
 
 ---
 

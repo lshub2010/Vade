@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
 TEMPLATES = {
     ".dockerignore", "Caddyfile", "Dockerfile", "README.md", "container.toml.example",
-    "container_health.py", "container_verify.py", "start_local.py", "local-cp312-x64.txt", "core.toml.example", "docker-compose.yml",
+    "container_health.py", "container_verify.py", "check_service.py", "start_local.py", "local-cp312-x64.txt", "core.toml.example", "docker-compose.yml",
     "docker-compose.modules.yml", "modules.env.example", "env.example", "nginx.conf", "systemd/vade-core.service",
 }
 

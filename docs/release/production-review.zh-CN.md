@@ -84,6 +84,20 @@
 - AMEND-24 的普通工具审批超时按 AC-5 处理。任务、结构化输入和模块页面动作分别核对。
 - AMEND-25 按 [RFC-0031](../rfc/RFC-0031-local-module-install.md) 复审。检查 `admin/local_modules`、`admin/local_profiles`，并在隔离主机上分别运行 `admin/local_echo_live` 与 `admin/public_profile_live`。记录输入来源、验证结果与实际跳过项。不得放宽固定摘要或把其他构建的结果计入原用例。
 
+## 云端集成检查
+
+普通推送和 PR 的 `cloud-smoke` 作业运行以下检查。验收时核对本次提交的日志，
+并将目标设备、实际模型和生产代理列为单独的验收项。
+
+- 在 Xvfb 上运行真实 Chrome。仅在临时用户目录信任测试证书，保留浏览器沙箱。
+  覆盖附件归属、只读管理登录、拒绝写操作、退出和签名设备会话下的邀请签发与撤销。
+  390 像素宽度用于验证页面布局，设备凭据由隔离测试进程投影，仍需验证原生宿主和硬件密钥。
+- 使用当前 Linux 包和锁定依赖构建镜像。两个进程以非特权身份分别挂载数据卷，
+  通过 Docker 内部网络完成 WSS 模块注册和心跳。替换 Core 容器后沿用原卷并再次验证。
+  可在临时 Docker 主机执行 `bash tools/smoke_oci.sh /path/to/vade-core-local-linux-x86_64.tar.gz /path/to/wheels`。
+- 从离线安装目录运行 `deploy/check_service.py`，核对正常监听及端口互换两个方向，
+  重启、冷恢复后重复。操作说明见[部署指南](../DEPLOYMENT.zh-CN.md#12-健康检查)。
+
 ## 复现与放行
 
 在仓库根目录，按当前 [CI](../../.github/workflows/ci.yml) 准备环境与匹配的协议库。使用隔离的非特权 Linux 测试账号和临时数据，禁止携带实际服务凭据。

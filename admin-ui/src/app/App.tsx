@@ -1,3 +1,4 @@
+import { Mark } from './Brand';
 import { Suspense, lazy } from 'react';
 import { useEffect } from 'react';
 import type { ReactElement, ReactNode } from 'react';
@@ -22,9 +23,7 @@ const TopologyPage = lazy(() => import('../canvas'));
 function BootScreen({ label = '正在检查登录状态…' }: { label?: string }): ReactElement {
   return (
     <div className="boot" role="status" aria-live="polite">
-      <span className="boot-mark" aria-hidden="true">
-        V
-      </span>
+      <Mark />
       <span className="muted">{label}</span>
     </div>
   );

@@ -1,3 +1,4 @@
+import { Brand, Mark } from '../app/Brand';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 import { ApiError } from '../app/api';
@@ -218,9 +219,7 @@ export function SetupPage(): ReactElement {
         <div className="setup-shell">
           <Brand />
           <div className="boot" role="status" aria-live="polite">
-            <span className="boot-mark" aria-hidden="true">
-              V
-            </span>
+            <Mark />
             <span className="muted">{phase === 'redirect' ? '正在跳转登录…' : '正在检查是否已初始化…'}</span>
           </div>
         </div>
@@ -539,17 +538,6 @@ export function SetupPage(): ReactElement {
           </footer>
         </section>
       </div>
-    </div>
-  );
-}
-
-function Brand(): ReactElement {
-  return (
-    <div className="auth-brand">
-      <span className="brand-mark" aria-hidden="true">
-        V
-      </span>
-      <span className="brand-name">Vade 管理面</span>
     </div>
   );
 }

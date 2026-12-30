@@ -96,12 +96,11 @@ export function TopologyPage(): ReactElement {
       <header className="page-head">
         <div>
           <h1 id="topology-title">拓扑</h1>
-          <p>
-            以 core 为中心的连接图。一个模块一个节点，工具只在节点上计数量、不画进画布。
+          <p className="muted">
             {topo.status === 'ready' ? (
               <>
                 {' '}
-                共 <strong>{topo.items.length}</strong> 个节点，在线 <strong>{online}</strong> 个。
+                共 <strong>{topo.items.length}</strong> 个节点 · <strong>{online}</strong> 个在线
               </>
             ) : null}
             {' '}

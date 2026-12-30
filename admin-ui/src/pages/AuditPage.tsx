@@ -1,3 +1,4 @@
+import { RefreshButton } from '../app/RefreshButton';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 import { api, describeError } from '../app/api';
@@ -22,7 +23,6 @@ import {
   toDateTimeLocal,
 } from '../app/audit';
 import type { AuditFilters, RangePreset } from '../app/audit';
-import { useAuth } from '../app/auth';
 import { absoluteTime, relativeTime, shortId } from '../app/format';
 import type { AuditListResponse, AuditRow } from '../app/types';
 
@@ -50,7 +50,6 @@ function JsonBlock({ row }: { row: AuditRow }): ReactElement {
 }
 
 export function AuditPage(): ReactElement {
-  const { readOnly } = useAuth();
   const [applied, setApplied] = useState<AuditFilters>(defaultFilters);
   const [draft, setDraft] = useState<AuditFilters>(defaultFilters);
   const [items, setItems] = useState<AuditRow[]>([]);
@@ -224,22 +223,10 @@ export function AuditPage(): ReactElement {
 
   return (
     <section className="page" aria-labelledby="audit-title">
-      <header className="page-head">
-        <div>
-          <h1 id="audit-title">审计</h1>
-          <p className="muted">
-            只追加的审计流 · {turnMode ? '轮次回放（按时间升序）' : '时间倒序（最新在上）'} · 本页只读
-            {readOnly ? ' · 浏览器会话' : ''}
-          </p>
-        </div>
-        <button
-          type="button"
-          className="Button Button-ghost"
-          onClick={() => setReloadKey((value) => value + 1)}
-          disabled={loading}
-        >
-          {loading ? '刷新中…' : '刷新'}
-        </button>
+      <header className="page-summary">
+        <h1 id="audit-title">审计</h1>
+        <RefreshButton loading={loading} onClick={() => setReloadKey((value) => value + 1)} />
+        <p>{turnMode ? '按时间顺序回放本轮记录' : '最新记录在前'} · 审计记录只读</p>
       </header>
 
       <form className="audit-filters" onSubmit={submit} aria-label="审计筛选">

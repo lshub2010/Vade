@@ -79,9 +79,35 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(core["cap_drop"], ["ALL"])
         self.assertEqual(core["security_opt"], ["no-new-privileges:true"])
         self.assertTrue({"ports", "volumes", "privileged", "user", "environment"}.isdisjoint(core))
+        self.assertEqual(core["env_file"], [{
+            "path": "${VADE_RUNTIME_DIR:?set an absolute runtime directory outside this repository}/core-model.env",
+            "required": False, "format": "raw",
+        }])
+        self.assertNotIn("core-model.env", (DEPLOY / "docker-compose.modules.yml").read_text())
+        self.assertNotIn("core-model.env", (DEPLOY / "docker-compose.yml").read_text())
         docker = (DEPLOY / "Dockerfile").read_text()
         self.assertIn("locked) ./install.sh --offline /wheels", docker)
         self.assertIn("unknown wheel policy", docker)
+
+    def test_production_module_example_reuses_project_without_starting_core(self):
+        import shlex
+
+        readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+        commands = {}
+        for name in ("production", "production_modules"):
+            body = readme.split(name + "() {", 1)[1].split('"$@"', 1)[0]
+            argv = shlex.split(body.replace("\\\n", " "))
+            self.assertEqual(argv[:4], ["docker", "compose", "-p", "vade-production"])
+            commands[name] = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-f"]
+        self.assertEqual(commands["production"],
+                         ["deploy/docker-compose.yml", "deploy/docker-compose.production.yml"])
+        self.assertEqual(commands["production_modules"],
+                         commands["production"] + ["deploy/docker-compose.modules.yml"])
+        example = readme.split("production_modules() {", 1)[1].split("```", 1)[0]
+        self.assertIn("production_modules exec -T vade-core", example)
+        self.assertEqual([line.strip() for line in example.splitlines() if " up " in line],
+                         ["production_modules up -d --no-deps --no-build --pull never vade-echo"])
+        self.assertIn("production_modules build vade-echo", example)
 
     @unittest.skipUnless(sys.platform == "linux", "the tarball packager targets Linux")
     def test_archive_contains_only_public_deployment_templates(self):

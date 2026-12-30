@@ -139,10 +139,6 @@ def assert_isolated(host: str, port: int) -> None:
             "INVALID_ARGUMENT",
             "the admin plane must not share the data-plane port (8443); use 8444 or --admin-port",
         )
-    if not is_loopback_host(host) and port in {80, 443}:
-        # A public port with a self-signed cert is a support burden, not a
-        # security win; the doc allows it, the warning stays loud.
-        log.warning("admin plane bound to a public port %s", port, extra={"code": None, "msg": "admin_public_port"})
 
 
 def log_banner(
@@ -176,6 +172,9 @@ def make_server(
 
     assert_isolated(host, port)
     require_tls(host, cert, key)
+    if not is_loopback_host(host) and port in {80, 443}:
+        # Warn only when constructing the listener, not during offline checks.
+        log.warning("admin plane bound to a public port %s", port, extra={"code": None, "msg": "admin_public_port"})
     return (server_factory or uvicorn.Server)(
         uvicorn.Config(
             app, host=host, port=port,

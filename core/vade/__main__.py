@@ -456,6 +456,7 @@ def _preflight(config: Any, admin_allow_cidr: list[str] | None):
             f"the admin plane and the data plane cannot share {data_host}:{data_port}; "
             "set [core].admin_host to a different port",
         )
+    admin_server.assert_isolated(admin_host, admin_port)
 
     # TLS preflight itself loads the private key. Set and verify the
     # process-only dump guard first; neither step may create the data dir.

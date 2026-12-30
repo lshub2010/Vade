@@ -223,3 +223,40 @@ def test_a_llm_name_collision_across_modules_is_rejected_not_shadowed():
         assert "same__name" in caught.value.message
     finally:
         ToolNameMap.build = classmethod(original)
+
+
+@pytest.mark.parametrize(("pin", "expected"), [(None, BETA), ("", BETA), (ALPHA, ALPHA)])
+def test_production_preflight_to_first_module_turn(tmp_path, monkeypatch, pin, expected):
+    """Use the deployment example, schema defaults, real registry and session loop."""
+    from types import SimpleNamespace
+
+    from vade import __main__ as cli
+    from vade import _startup_security as security
+    from vade.config import load_config
+    from vade.session import install
+
+    path = tmp_path / "production.toml"
+    path.write_text(
+        f'[core]\ndata_dir = "{(tmp_path / "state").as_posix()}"\n'
+        '[llm]\nprovider = "module"\nfallback_to_builtin = false\n'
+        + (f'model_module = "{pin}"\n' if pin is not None else ""), encoding="utf-8")
+    monkeypatch.setattr(security, "protect_process", lambda: None)
+    assert cli.main(["--production", "--check-config", "--config", str(path)]) == 0
+    assert not (tmp_path / "state").exists()
+
+    async def run():
+        app = SimpleNamespace(config=load_config(toml_path=str(path)), registry=_two_modules(),
+                              module_caller=object())
+        install(app)
+        router = RecordingRouter()
+        app.llm.router = router
+        try:
+            sid = app.session.create_session().id
+            await app.session.submit(sid, [{"type": "text", "text": "hi"}], "first")
+            await app.session.wait_idle(sid)
+            assert [c["tool_id"] for c in router.calls] == [expected + "/chat"]
+            assert app.session.get_session(sid).messages[-1].content == "ok"
+        finally:
+            await app.session.close()
+
+    asyncio.run(run())

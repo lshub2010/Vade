@@ -1427,6 +1427,15 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         ctx.devices.mark_used(str(device_id))
         return JSONResponse(tokens)
 
+    async def browser_csrf(request: Request) -> Response:
+        # A new tab shares the HttpOnly cookie, not the login response. Only
+        # an authenticated same-origin fetch may recover its existing token.
+        session = guard(request)
+        if (session.mode != "browser" or "authorization" in request.headers
+                or request.headers.get("sec-fetch-site") != "same-origin"):
+            raise VadeError("ORIGIN_MISMATCH", "requires a same-origin browser session")
+        return JSONResponse({"csrf_token": session.csrf}, headers={"Cache-Control": "no-store"})
+
     async def logout(request: Request) -> Response:
         session = guard(request, readonly_check=False)
         body = await _json(request, required=False)
@@ -2331,6 +2340,7 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
         Route("/admin/api/login/challenge", login_challenge, methods=["POST"]),
         Route("/admin/api/login", login, methods=["POST"]),
         Route("/admin/api/token/refresh", token_refresh, methods=["POST"]),
+        Route("/admin/api/session/csrf", browser_csrf, methods=["GET"]),
         Route("/admin/api/logout", logout, methods=["POST"]),
         Route("/admin/api/logout-all", logout_all, methods=["POST"]),
         Route("/admin/api/password", change_password, methods=["POST"]),

@@ -18,7 +18,7 @@
 | RFC-0007 events 块 | `x-vade.appends` 第 **9** 块（C-06 **1.1.0**，`adds=["task.started","task.status","task.progress","task.finished"]`，`rewrites: none`）。**补登记**：四个事件与顶层 `task_states` 自 `404c3f3` 起就在 events.json，但当时 `appends` 还是字符串形态、没有任何块；原 `x-vade.append_rfc0007` 兄弟键保留作史料，块版本与 rpc.json 侧 1.1.0 对齐 | `schema/events.json` |
 | C-06 events.json 顶部 version | **2.4.0** | `schema/events.json` |
 | C-06 事件数 | **34**（含 `turn.state` 枚举条目；不含则 33） | 同上 |
-| C-08 admin-api.yaml 顶部 version | **1.7.0**（7 个 C-08 增量；不计入下方三份 JSON 块总数） | `schema/admin-api.yaml` |
+| C-08 admin-api.yaml 顶部 version | **1.8.0**（8 个 C-08 增量；不计入下方三份 JSON 块总数） | `schema/admin-api.yaml` |
 | UI HTTP 顶部 version | **1.1.0**（1 个 UI HTTP 增量；不计入下方三份 JSON 块总数） | `schema/ui-api.yaml` |
 | C-04 错误码 | **34** | `schema/errors.json` |
 | append 登记块 | rpc.json **22** 块 / events.json **13** 块 / manifest.schema.json **4** 块，合计 **39** | 三文件 `x-vade.appends` |
@@ -64,8 +64,9 @@
 | RFC-0032 | 已配对会话的纯文本补发 | proposed | 已实现（本地候选，未批准） | 无 | 无 | 既有命名会话按订阅协商，重查权限与浏览器 CSRF | C-05 1.16.0 | `core/vade/session/rpc.py`、`core/vade/transport/server.py` | 见 RFC-0032 | 3/0 |
 | RFC-0033 | 签名设备预检本地技能 ZIP | proposed | 已实现（本地候选，未批准） | 无 | 无 | 仅本地 ZIP、核对完整文本、摘要和审核代次 | C-08 1.6.0 | `core/vade/admin/skills.py`、`core/vade/skill/local_zip.py`、`core/vade/skill/loader.py` | 见 RFC-0033 | 3/0 |
 | RFC-0034 | 设备端有效邀请清单与撤销 | proposed | 已实现（候选，未批准） | 无 | 无 | 设备会话限管理面签发的有效邀请 | C-08 1.7.0 | `core/vade/admin/app.py`、`core/vade/identity/pairing.py` | 见 RFC-0034 | 3/0 |
+| RFC-0035 | 跨标签页退出浏览器管理会话 | proposed | 已实现（候选，未批准） | 无 | 无 | 仅同源浏览器 Cookie 会话 | C-08 1.8.0 | `core/vade/admin/app.py`、`admin-ui/src/app/api.ts` | 见 RFC-0035 | 3/0 |
 
-> 「验收」列 = 验收表条目行数 / 已勾选数。**本候选 34 份 RFC 的验收表均无勾选列，机械计数 `[x]` 均为 0**——「已勾选」这回事在本仓从不存在过，勿再说「验收已勾完」。
+> 「验收」列 = 验收表条目行数 / 已勾选数。**本候选 35 份 RFC 的验收表均无勾选列，机械计数 `[x]` 均为 0**——「已勾选」这回事在本仓从不存在过，勿再说「验收已勾完」。
 > append 版本是**块级**登记版本（append-per-minor 纪律），与契约**顶部**版本（C-05 现 1.17.0 / C-06 现 2.4.0）是两个东西；RFC-0013 两个块都是 1.2.0 但顶部版本不动，这是设计而非错误，但口头汇报极易混——见 §4-4。
 
 ## 3. 机器事实块（`check_ledger.py` 以此为准重算比对；手改本块必须与契约同步）
@@ -75,8 +76,8 @@
   "aggregate": {
     "ui_version": "1.1.0",
     "appends_ui": 1,
-    "admin_version": "1.7.0",
-    "appends_admin": 7,
+    "admin_version": "1.8.0",
+    "appends_admin": 8,
     "rpc_version": "1.17.0",
     "rpc_methods_by_direction": {"module_to_core": 7, "core_to_module": 8, "ui_to_core": 48},
     "rpc_methods_total": 63,
@@ -122,7 +123,8 @@
     "RFC-0031": {"status": "proposed", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": [], "append_versions": {"admin-api.yaml": "1.5.0"}, "impl": ["core/vade/admin/local_modules.py", "core/vade/admin/local_bundle.py", "core/vade/admin/local_child.py", "core/vade/admin/local_profiles.py", "core/vade/identity/pairing.py", "core/vade/transport/module_pair.py"], "acceptance_rows": 4, "acceptance_checked": 0},
     "RFC-0032": {"status": "proposed", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": [], "append_versions": {"rpc.json": "1.16.0"}, "impl": ["core/vade/session/rpc.py", "core/vade/transport/server.py"], "acceptance_rows": 3, "acceptance_checked": 0},
     "RFC-0033": {"status": "proposed", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": [], "append_versions": {"admin-api.yaml": "1.6.0"}, "impl": ["core/vade/admin/app.py", "core/vade/admin/skills.py", "core/vade/skill/local_zip.py", "core/vade/skill/loader.py", "core/vade/skill/model.py"], "acceptance_rows": 3, "acceptance_checked": 0},
-    "RFC-0034": {"status": "proposed", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": [], "append_versions": {"admin-api.yaml": "1.7.0"}, "impl": ["core/vade/admin/app.py", "core/vade/identity/pairing.py"], "acceptance_rows": 3, "acceptance_checked": 0}
+    "RFC-0034": {"status": "proposed", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": [], "append_versions": {"admin-api.yaml": "1.7.0"}, "impl": ["core/vade/admin/app.py", "core/vade/identity/pairing.py"], "acceptance_rows": 3, "acceptance_checked": 0},
+    "RFC-0035": {"status": "proposed", "impl_state": "已实现", "methods": [], "events": [], "manifest_fields": [], "append_versions": {"admin-api.yaml": "1.8.0"}, "impl": ["core/vade/admin/app.py", "admin-ui/src/app/api.ts"], "acceptance_rows": 3, "acceptance_checked": 0}
   }
 }
 ```

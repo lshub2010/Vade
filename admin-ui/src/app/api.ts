@@ -210,6 +210,30 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
   return payload as T;
 }
 
+/** A second tab may have no CSRF value or one from a previous login.
+ * Never clear the local session on a rejected or unconfirmed logout. */
+export async function logoutSession(): Promise<void> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12_000);
+  const options = { signal: controller.signal, quietAuthFailure: true };
+  try {
+    if (documentMode === 'browser') {
+      const current = await api<{ csrf_token: string }>('/admin/api/session/csrf', options);
+      if (typeof current?.csrf_token !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(current.csrf_token)) {
+        throw new Error('无法核对浏览器会话');
+      }
+      setCsrfToken(current.csrf_token);
+    }
+    const result = await api<{ ok: boolean }>('/admin/api/logout', { ...options, method: 'POST' });
+    if (result?.ok !== true) throw new Error('退出回执不完整');
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === 401)) throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+  setAccessToken(null);
+}
+
 /** 把异常翻译成给人看的一句话；登录页自己覆盖 `AUTH_FAILED` 的文案。 */
 export function describeError(error: unknown): string {
   if (error instanceof ApiError) {

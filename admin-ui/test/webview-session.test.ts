@@ -12,7 +12,7 @@ for (const key of ['sessionStorage','localStorage']) {
     get(){ storageTouched=true; throw new Error('unexpected storage access'); },
   });
 }
-const { api, getAccessToken, getCsrfToken, onUnauthorized } = await import('../src/app/api.ts');
+const { api, getAccessToken, getCsrfToken, logoutSession, onUnauthorized } = await import('../src/app/api.ts');
 const { injectedSession, parseProjection } = await import('../src/app/nativeBridge.ts');
 const { readAdminEvents } = await import('../src/canvas/state/readAdminEvents.ts');
 const { probeSetup, initializeSetup, unlockSetup } = await import('../src/app/setup.ts');
@@ -83,6 +83,20 @@ test('设备设置实际渲染原生操作说明，不渲染改密或登出全�
   } finally {
     await server.close();
   }
+});
+
+test('设备退出不调用浏览器恢复接口，拒绝时不丢失设备会话', async t => {
+  const send = t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.equal(path, '/admin/api/logout');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.credentials, 'omit');
+    assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer ' + grant.access_token);
+    return Response.json({}, {status:403});
+  });
+  await assert.rejects(logoutSession(), {status:403});
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(getAccessToken(), grant.access_token);
+  assert.equal(storageTouched, false);
 });
 
 test('设备 JSON 与事件流仅同源 Bearer；401 后清空，重连不借用 Cookie', async t => {

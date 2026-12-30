@@ -352,3 +352,15 @@ def test_preflight_does_not_echo_invalid_environment_value(tmp_path, monkeypatch
     assert cli.main(["--config", _service_file(tmp_path), "--check-config"]) == 2
     err = capsys.readouterr().err
     assert "dev.allow_all" in err and "private-test-value" not in err
+
+
+@pytest.mark.parametrize("data", ["127.0.0.1:18443", "127.0.0.1:8443"])
+def test_reserved_admin_port_refused_before_state_io(tmp_path, before_lock, data):
+    path = _service_file(tmp_path)
+    admin = "127.0.0.1:8443"
+    assert cli.main(["--config", path, "--production", "--check-config",
+                     "--bind", data, "--admin-bind", admin]) == 2
+    with pytest.raises(VadeError, match="8443"):
+        cli._serve(app_at(tmp_path, data, **{"core.admin_host": admin}), object(), strict=False)
+    assert not before_lock
+    assert not (tmp_path / "state").exists()

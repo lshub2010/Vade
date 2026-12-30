@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$work/dist/container/wheels" "$work/runtime/tls"
-cp deploy/{docker-compose.yml,docker-compose.production.yml} "$work/"
+cp deploy/{docker-compose.yml,docker-compose.production.yml,docker-compose.modules.yml} "$work/"
 cp deploy/{Dockerfile,.dockerignore,container_health.py,container_verify.py} "$work/"
 cp "$archive" "$work/dist/container/vade-core.tar.gz"
 cp "$wheels"/*.whl "$work/dist/container/wheels/"
@@ -96,6 +96,54 @@ admin_host = "127.0.0.1:8444"
 [tls]
 cert = "/var/lib/vade/state/tls/server.crt"
 key = "/var/lib/vade/state/tls/server.key"
+TOML
+cp "$work/runtime/core.toml" "$work/base.toml"
+cat >> "$work/runtime/core.toml" <<'TOML'
+[llm]
+provider = "module"
+fallback_to_builtin = true
+model = "fixture"
+base_url = "https://model.invalid/v1"
+api_key_env = "VADE_LLM_API_KEY"
+TOML
+check=("${stack[@]}" run --rm --no-deps -T vade-core --config /etc/vade/core.toml --production --check-config)
+# An ambient host export must not leak in. Only the Core-specific raw file
+# supplies the fixture, and only at runtime. This check never calls a model.
+status=0
+VADE_LLM_API_KEY=host-only "${check[@]}" >"$work/missing.log" 2>&1 || status=$?
+test "$status" = 2
+grep -q 'llm.api_key_env' "$work/missing.log"
+(umask 077; printf '%s\n' 'VADE_LLM_API_KEY=fixture$literal' > "$work/runtime/core-model.env")
+"${check[@]}"
+"${stack[@]}" run --rm --no-deps -T --entrypoint "$python" vade-core -c \
+  'import os; assert os.environ["VADE_LLM_API_KEY"] == "fixture$literal"'
+mkdir -p "$work/runtime/modules"
+for module in echo fs shell web model memory mcp-bridge; do
+  : > "$work/runtime/modules/$module.env"
+done
+# Public placeholders only. Resolve the full module overlay without starting
+# another Core, building sibling repositories or printing resolved secrets.
+(
+  export VADE_MODULES_DIR="$work"
+  for key in CORE_PUBLIC_KEY CORE_TLS_SHA256 SDK_SHA256 ECHO_SHA256 FS_SHA256 SHELL_SHA256 \
+             WEB_SHA256 MODEL_SHA256 MEMORY_SHA256 MCP_BRIDGE_SHA256; do
+    export "VADE_$key=$digest"
+  done
+  "${stack[@]}" -f "$work/docker-compose.modules.yml" config --format json | python -c '
+import json, sys
+config = json.load(sys.stdin)
+core = config["services"].pop("vade-core")
+assert "--production" in core["command"] and not core.get("ports")
+assert "VADE_LLM_API_KEY" in core["environment"]
+assert len(config["services"]) == 7
+assert all("VADE_LLM_API_KEY" not in s.get("environment", {}) for s in config["services"].values())
+assert config["volumes"]["vade-data"]["name"] == core["container_name"]
+'
+)
+echo "Core key preflight passed: missing refused, fixture accepted, seven modules isolated"
+rm "$work/runtime/core-model.env"
+cp "$work/base.toml" "$work/runtime/core.toml"
+cat >> "$work/runtime/core.toml" <<'TOML'
 [llm]
 provider = "module"
 fallback_to_builtin = false

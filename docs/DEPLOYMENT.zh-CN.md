@@ -856,8 +856,16 @@ server {
 Linux x86-64 环境可按[生产 Compose 操作步骤](../deploy/README.md#production-compose-on-linux-x86-64)
 准备审定归档、配套锁文件、离线依赖和外部 TLS 配置。试用配置中的 `mock` 会被生产预检拒绝。
 如使用独立模型模块，在外部 `core.toml` 的 `[llm]` 设 `provider = "module"`、`fallback_to_builtin = false`，
+省略 `model_module` 或留空时自动选择已注册的模型模块，指定 ID 时只选该模块。
 完成模块授权与注册。新部署使用独立的项目名，已有服务升级必须确认复用原项目和数据卷。
 以下示例约定项目名为 `vade-production`。执行前确认 8443 未被试用实例占用，升级前先备份。
+
+请使用支持可选、原样读取 `env_file` 的 Compose。内置模型或回退路径需要凭据时，
+在 `[llm]` 中设 `api_key_env = "VADE_LLM_API_KEY"`，由密钥管理工具将这一项写入仓库外的
+`$VADE_RUNTIME_DIR/core-model.env`，权限设为 0600。按 `变量名=值` 写一行，名称与配置一致，
+不加引号或 `export`。只在宿主机导出变量无效。纯模块或免凭据模式无需此文件。
+不要将密钥放入共享变量文件、构建参数或模块环境。仅用 `config --quiet` 验证，
+完整渲染配置或查看容器环境可能暴露密钥。轮换后先预检，再重建 Core 容器。
 
 ```sh
 production() {
@@ -873,6 +881,9 @@ production exec -T vade-core .venv/bin/python -I deploy/check_service.py --ca-fi
 
 构建会核对归档和依赖摘要。管理口仍仅在容器回环上监听。任一步失败都应停止切流，
 按恢复流程核对状态。就绪检查不调用模型，切流前还要完成实际对话。
+给已有生产栈增配模块时，按[增配模块示例](../deploy/README.md#optional-seven-module-overlay-08-coordinated-pair)
+同时加载基础、生产和模块配置，保持原项目名、归档摘要和运行目录。检查 Core 健康后，
+只构建所选模块并用 `up -d --no-deps` 启动，避免另起或替换 Core。
 
 ### 12.3 管理页日常检查
 

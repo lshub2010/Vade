@@ -109,10 +109,22 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 Replace the sample mock route with an approved production route in the external
 configuration. For a separately enrolled model module set `provider = "module"`
-and `fallback_to_builtin = false` under `[llm]`. A working model still needs a
-registered provider. Stop any trial using port 8443 first. Select a stable,
+and `fallback_to_builtin = false` under `[llm]`. Omit `model_module` or leave it
+empty for automatic selection. To pin a module, use its exact ID. Verify a
+first chat after registration. Stop any trial using port 8443 first. Select a stable,
 dedicated Compose project name so an upgrade reuses its own volume. Never
 switch a live stack to an empty volume. Back up state before replacing Core.
+
+Use a Compose release supporting optional raw service env files. For a
+credentialed built-in provider or fallback, set `api_key_env = "VADE_LLM_API_KEY"`
+in `[llm]`. Have your secret manager write only that variable to
+`$VADE_RUNTIME_DIR/core-model.env` outside the checkout (owner-only, mode 0600,
+one `NAME=value` line, no quotes or `export`). Match the name if you use a
+custom variable. An export on the host alone will not populate the container.
+Omit the file for module-only or credential-free deployments. Never put this
+key in the shared Compose interpolation file, build arguments or module files.
+Use `config --quiet`. Rendered configuration and container inspection can expose
+environment values. Recreate Core after rotation and repeat the preflight below.
 
 ```sh
 production() {
@@ -164,19 +176,27 @@ not embed tool implementations in Core. Optional modules stay independent.
    in source, shared shell history, image layers or the example file. A module
    with no matching authorization must not be treated as ready.
 
+   For the running production project above, set `VADE_ENV_FILE` to the external
+   copy of `modules.env.example`. Keep its archive digest and runtime directory
+   identical to the running Core's. If the installation uses another project
+   name, use that name in both commands. Confirm Core is healthy before pairing.
+
    ```sh
-   # Set VADE_ENV_FILE to your private copy of modules.env.example.
-   stack() {
-     docker compose --env-file "${VADE_ENV_FILE:?}" -f deploy/docker-compose.yml \
+   production_modules() {
+     docker compose -p vade-production --env-file "${VADE_ENV_FILE:?}" \
+       -f deploy/docker-compose.yml -f deploy/docker-compose.production.yml \
        -f deploy/docker-compose.modules.yml "$@"
    }
-   stack config --quiet
-   stack build
-   stack up -d vade-core
-   # After enrollment and policy review, start only the services you intend to test:
-   stack up -d vade-echo
-   stack ps
+   production_modules config --quiet &&
+   production_modules exec -T vade-core .venv/bin/python -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json &&
+   production_modules build vade-echo
+   # After enrollment and policy review, start only the selected module.
+   production_modules up -d --no-deps --no-build --pull never vade-echo
+   production_modules ps
    ```
+
+   For a trial stack keep the trial's original project name and base files.
+   Do not run the production commands against the trial volume.
 
 Inspect registration, actual calls, interruption, restart and recovery for
 each service. A parsed Compose file and a successful offline image check do

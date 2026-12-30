@@ -969,6 +969,13 @@ Historical incidents alone do not fail the probe.
 Follow the [production Compose steps](../deploy/README.md#production-compose-on-linux-x86-64)
 for the Linux x86-64 locked installer, production preflight and the post-start
 dual-listener check. Keep the same project and volume when upgrading.
+When a built-in provider or fallback needs a key, provision only the variable
+named by `llm.api_key_env` in the optional raw file `$VADE_RUNTIME_DIR/core-model.env`
+(0600, unquoted). A host export alone is insufficient. Omit the file for pure
+module routing. An empty `llm.model_module` allows automatic selection.
+To [add modules](../deploy/README.md#optional-seven-module-overlay-08-coordinated-pair),
+keep the same project, archive and production overlay, add the module overlay
+and start only the selected service with `--no-deps`.
 
 ### 12.3 Routine administration
 

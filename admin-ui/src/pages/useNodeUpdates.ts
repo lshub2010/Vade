@@ -16,21 +16,27 @@ export function useNodeUpdates(load: (signal: AbortSignal) => Promise<void>, pau
       const controller = new AbortController();
       const { signal } = controller;
       let timer = 0, retry = 0;
-      let active = false, dirty = false;
+      let active = false, dirty = false, urgent = false;
       const schedule = (delay = 800) => {
         if (signal.aborted) return;
         dirty = true;
-        if (active || timer) return;
+        // A gap can expedite a queued debounce. Never postpone a pending
+        // immediate read or start a second request while one is in flight.
+        if (timer && (delay > 0 || urgent)) return;
+        if (delay === 0) urgent = true;
+        if (active) return;
+        if (timer) window.clearTimeout(timer);
         timer = window.setTimeout(async () => {
           timer = 0;
           dirty = false;
+          urgent = false;
           active = true;
           try { await load(signal); }
           finally {
             active = false;
-            if (dirty) schedule();
+            if (dirty) schedule(urgent ? 0 : 800);
           }
-        }, delay);
+        }, urgent ? 0 : delay);
       };
       const listen = async () => {
         try {
@@ -45,7 +51,8 @@ export function useNodeUpdates(load: (signal: AbortSignal) => Promise<void>, pau
             event(raw) {
               try {
                 const type = JSON.parse(raw)?.type;
-                if (typeof type !== 'string' || type.startsWith('node.') || type.includes('reset')) schedule();
+                if (type === 'resync') schedule(0);
+                else if (typeof type !== 'string' || type.startsWith('node.') || type.includes('reset')) schedule();
               } catch { schedule(); }
             },
           });

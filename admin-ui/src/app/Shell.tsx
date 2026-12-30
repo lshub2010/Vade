@@ -1,6 +1,7 @@
 import { Icon } from './Icon';
 import { Brand } from './Brand';
 import type { ReactElement, ReactNode } from 'react';
+import { useState } from 'react';
 import { useAuth } from './auth';
 import { formatFingerprint } from './format';
 import { navigate } from './router';
@@ -43,6 +44,16 @@ export function Link({
 
 export function Shell({ path, children }: { path: string; children: ReactNode }): ReactElement {
   const { mode, fp8, readOnly, logout } = useAuth();
+  const [exit, setExit] = useState<'idle' | 'pending' | 'failed'>('idle');
+  const signOut = async () => {
+    if (exit === 'pending') return;
+    setExit('pending');
+    try {
+      await logout();
+    } catch {
+      setExit('failed');
+    }
+  };
 
   return (
     <div className="shell">
@@ -70,8 +81,9 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
           <span className="fp8-inline" title="core 身份指纹（SHA-256(core_identity_pub)[:16]）">
             fp8 <code>{formatFingerprint(fp8)}</code>
           </span>
-          <button type="button" className="Button Button-ghost Button-sm" onClick={() => void logout()}>
-            <Icon name="signOut" />退出
+          <button type="button" className="Button Button-ghost Button-sm"
+            disabled={exit === 'pending'} onClick={() => void signOut()}>
+            <Icon name="signOut" />{exit === 'pending' ? '退出中' : '退出'}
           </button>
         </div>
       </header>
@@ -83,6 +95,11 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
       ) : null}
 
       <main className="shell-main" id="main">
+        {exit === 'failed' && (
+          <div className="alert logout-error" role="alert">
+            无法确认退出，会话可能仍然有效。请检查连接后重试退出。
+          </div>
+        )}
         {children}
       </main>
 

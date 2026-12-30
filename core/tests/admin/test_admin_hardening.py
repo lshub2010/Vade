@@ -217,6 +217,16 @@ def test_browser_cookie_without_csrf_is_refused_on_every_non_get(tmp_path):
         csrf = login.json()["csrf_token"]
 
         headers = {"Sec-Fetch-Site": "same-origin"}
+        recovery = "/admin/api/session/csrf"
+        for refused in ({"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"},
+                        {"Sec-Fetch-Site": "none"}, {"Origin": ORIGIN},
+                        {**headers, "Origin": "https://other.invalid"}):
+            denied = await plain.get(recovery, headers=refused)
+            assert denied.status_code == 403 and csrf not in denied.text
+        current = await plain.get(recovery, headers=headers)
+        assert current.status_code == 200 and current.json() == {"csrf_token": csrf}
+        assert current.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in current.headers
         missing = await plain.post("/admin/api/logout", json={}, headers=headers)
         assert missing.status_code == 403, missing.text
         assert missing.json()["code"] == "ORIGIN_MISMATCH"
@@ -228,6 +238,7 @@ def test_browser_cookie_without_csrf_is_refused_on_every_non_get(tmp_path):
 
         good = await plain.post("/admin/api/logout", json={}, headers={**headers, CSRF_HEADER: csrf})
         assert good.status_code == 200, good.text
+        assert (await plain.get(recovery, headers=headers)).status_code == 401
 
     asyncio.run(scenario())
     ctx.audit.close()
@@ -244,6 +255,10 @@ def test_device_bearer_without_csrf_is_refused_too(tmp_path):
         assert login.status_code == 200, login.text
         tokens = login.json()
         assert tokens["csrf_token"]
+
+        denied = await client.get("/admin/api/session/csrf", headers={
+            **bearer(tokens["access_token"]), "Sec-Fetch-Site": "same-origin"})
+        assert denied.status_code == 403 and tokens["csrf_token"] not in denied.text
 
         missing = await client.post("/admin/api/logout", json={}, headers=bearer(tokens["access_token"]))
         assert missing.status_code == 200, missing.text

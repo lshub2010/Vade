@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Vade admin plane API
-  version: 1.7.0
+  version: 1.8.0
   x-vade-appends:
     - {version: 1.1.0, rfc: RFC-0025, status: proposed, adds: [nodes.governance_v1, nodes.disabled_ids]}
     - {version: 1.2.0, rfc: RFC-0026, status: proposed, adds: [config.limits, config.delivery]}
@@ -10,6 +10,7 @@ info:
     - {version: 1.5.0, rfc: RFC-0031, status: proposed, adds: [local-modules, local-modules.install]}
     - {version: 1.6.0, rfc: RFC-0033, status: proposed, adds: [skills.local_zip, skills.zip_review, skills.native_review_step_up]}
     - {version: 1.7.0, rfc: RFC-0034, status: proposed, adds: [invites.list]}
+    - {version: 1.8.0, rfc: RFC-0035, status: proposed, adds: [session.csrf]}
   x-contract-id: C-08
   x-owner: C5a
   x-status: frozen
@@ -298,6 +299,28 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/TokenPair"}
         "401": {$ref: "#/components/responses/Unauthorized"}
+  /admin/api/session/csrf:
+    get:
+      tags: [auth]
+      summary: 读取当前浏览器会话的 CSRF 值，供跨标签页退出使用
+      description: |
+        只允许同源浏览器 Cookie 会话，要求 Sec-Fetch-Site 为 same-origin，
+        拒绝 Authorization 头。不续期、不修改 Cookie。响应带 Cache-Control: no-store。
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: 当前会话的 CSRF 值
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [csrf_token]
+                properties:
+                  csrf_token: {type: string, minLength: 1}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
   /admin/api/logout:
     post:
       tags: [auth]

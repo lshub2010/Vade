@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import { api, getAccessToken, onUnauthorized, setAccessToken, setCsrfToken } from './api';
+import { api, getAccessToken, logoutSession, onUnauthorized, setCsrfToken } from './api';
 import { hostMode, readHost } from './host';
 import type { HostMode } from './host';
 import type {
@@ -8,7 +8,6 @@ import type {
   LoginChallenge,
   LoginResponse,
   NodeListResponse,
-  OkResponse,
 } from './types';
 
 export type AuthPhase = 'checking' | 'anon' | 'authed';
@@ -115,12 +114,7 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
   }, []);
 
   const logout = useCallback(async (): Promise<void> => {
-    try {
-      await api<OkResponse>('/admin/api/logout', { method: 'POST', quietAuthFailure: true });
-    } catch {
-      // 登出失败也要清本地状态：token 只在内存里，清掉就是登出。
-    }
-    setAccessToken(null);
+    await logoutSession();
     setPhase('anon');
   }, []);
 

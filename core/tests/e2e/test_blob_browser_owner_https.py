@@ -201,10 +201,13 @@ def _browser(base, cert, tmp_path, page, *, device_token=None):
         with connect(target["webSocketDebuggerUrl"], proxy=None, open_timeout=5, max_size=65536) as cdp:
             message_id = 0
 
-            def command(method, params=None):
+            def command(method, params=None, *, session=None):
                 nonlocal message_id
                 message_id += 1
-                cdp.send(json.dumps({"id":message_id, "method":method, "params":params or {}}))
+                packet = {"id": message_id, "method": method, "params": params or {}}
+                if session:
+                    packet["sessionId"] = session
+                cdp.send(json.dumps(packet))
                 while True:
                     msg = json.loads(cdp.recv(timeout=28))
                     if msg.get("id") == message_id:
@@ -310,6 +313,36 @@ async (password) => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, 'never-match-this-key');
   search.dispatchEvent(new Event('input', {bubbles:true}));
   await wait(() => !find('.readonly-row .config-key'), 'config filter');
+  return true;
+}
+"""
+
+
+_SECOND_TAB = r"""
+async () => {
+  const find = selector => document.querySelector(selector);
+  const wait = async (predicate, phase) => {
+    for (let i=0; i<120; i++) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(phase);
+  };
+  await wait(() => find('.pill-readonly') && find('#nodes-title'), 'shared cookie');
+  if (sessionStorage.getItem('vade.admin.csrf')) throw new Error('tab isolation');
+  const original = window.fetch;
+  let rejected = false;
+  window.fetch = (url, opts) => {
+    if (url === '/admin/api/logout') {
+      rejected = true;
+      return Promise.resolve(Response.json({code:'ORIGIN_MISMATCH'}, {status:403}));
+    }
+    return original(url, opts);
+  };
+  find('.shell-meta button').click();
+  await wait(() => rejected && find('.logout-error') && find('.shell-meta button:enabled'), 'logout warning');
+  if (find('#login-title') || !(await original('/admin/api/nodes')).ok) throw new Error('false logout');
+  window.fetch = original;
   find('.shell-meta button').click();
   await wait(() => find('#login-title') && !sessionStorage.getItem('vade.admin.csrf'), 'logout');
   return (await fetch('/admin/api/nodes')).status === 401;
@@ -340,6 +373,31 @@ def test_admin_dist_on_real_https_listener(tmp_path):
                 phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
                 pytest.fail(f"browser admin check failed at {phase}")
             assert checks["result"]["value"] is True
+            # No opener: login cookie shared, sessionStorage deliberately independent.
+            target = command("Target.createTarget", {"url": "about:blank"})["targetId"]
+            tab = command("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+            url = running[0]["admin_url"] + "/"
+            command("Page.navigate", {"url": url}, session=tab)
+            deadline = time.monotonic() + 10
+            while True:
+                ready = command("Runtime.evaluate", {"expression": "location.href"}, session=tab)
+                if ready["result"].get("value", "").split("#")[0] == url:
+                    break
+                assert time.monotonic() < deadline, "second tab did not load"
+                time.sleep(0.05)
+            result = command("Runtime.evaluate", {
+                "expression": f"({_SECOND_TAB})()", "returnByValue": True, "awaitPromise": True,
+            }, session=tab)
+            if "exceptionDetails" in result:
+                desc = result["exceptionDetails"].get("exception", {}).get("description", "")
+                phases = ("shared cookie", "tab isolation", "logout warning", "false logout", "logout")
+                phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
+                pytest.fail(f"cross-tab logout failed at {phase}")
+            assert result["result"]["value"] is True
+            original = command("Runtime.evaluate", {
+                "expression": "fetch('/admin/api/nodes').then(r=>r.status)", "awaitPromise": True,
+            })
+            assert original["result"]["value"] == 401
     finally:
         _stop_core(*running)
 
@@ -367,12 +425,41 @@ async () => {
       JSON.stringify(sessionStorage).includes(code)) throw new Error('storage');
   find('.invite-reveal button').click();
   await wait(() => !find('.invite-reveal'), 'hide');
+  // A synthetic gap in the event stream must trigger a real snapshot before
+  // the 30-second periodic fallback. Wait out the initial open reconciliation.
+  let stream, snapshots = 0;
+  const original = window.fetch;
+  window.fetch = (url, opts) => {
+    if (url === '/admin/api/stream') {
+      return Promise.resolve(new Response(new ReadableStream({start(controller) {stream = controller;}}),
+        {headers:{'Content-Type':'text/event-stream','X-Content-Type-Options':'nosniff'}}));
+    }
+    if (url.startsWith('/admin/api/nodes?')) snapshots++;
+    return original(url, opts);
+  };
   find('a[href="#/nodes"]').click();
-  await wait(() => find('#nodes-title'), 'leave');
+  await wait(() => find('#nodes-title') && stream && snapshots > 0, 'leave');
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  const baseline = snapshots;
+  stream.enqueue(new TextEncoder().encode('data: {"type":"resync","data":{"reason":"gap"}}\n\n'));
+  await wait(() => snapshots > baseline, 'resync');
+  window.fetch = original;
   find('a[href="#/settings"]').click();
   await wait(() => find('.invitation-list button:enabled'), 'reopen');
   if (document.body.textContent.includes(code)) throw new Error('redisplay');
-  find('.invitation-list button').click();
+  const trigger = find('.invitation-list button');
+  trigger.focus();
+  trigger.click();
+  await wait(() => find('.modal-actions .Button-ghost'), 'confirm');
+  const confirm = find('.modal-actions .Button-danger');
+  if (document.activeElement !== find('.modal-actions .Button-ghost')) throw new Error('focus');
+  confirm.focus();
+  const remaining = find('.invitation-list p').textContent;
+  await wait(() => find('.invitation-list p').textContent !== remaining, 'tick');
+  if (document.activeElement !== confirm) throw new Error('focus');
+  confirm.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
+  await wait(() => !find('[role=dialog]') && document.activeElement === trigger, 'escape');
+  trigger.click();
   await wait(() => find('.modal-actions .Button-ghost'), 'confirm');
   find('.modal-actions .Button-ghost').click();
   await wait(() => !find('[role=dialog]') && find('.invitation-list button'), 'cancel');
@@ -416,7 +503,8 @@ def test_cloud_chrome_device_projection_and_invite_management(tmp_path):
             if "exceptionDetails" in checks:
                 desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
                 phases = ("device", "phone nodes", "settings", "issue", "phone settings", "storage",
-                          "hide", "leave", "reopen", "redisplay", "confirm", "cancel", "revoke")
+                          "hide", "leave", "resync", "reopen", "redisplay", "confirm", "focus",
+                          "tick", "escape", "cancel", "revoke")
                 phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
                 pytest.fail(f"device projection check failed at {phase}")
             assert checks["result"]["value"] is True

@@ -1,9 +1,12 @@
+import { RefreshButton } from '../app/RefreshButton';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { api, describeError } from '../app/api';
 import { groupKeys, groups, nodeReport, summarizeNodes } from './nodeSummary';
 import type { Group } from './nodeSummary';
 import { useNodeUpdates } from './useNodeUpdates';
+import { Icon } from '../app/Icon';
+import { ModuleGlyph } from './ModuleGlyph';
 import { LocalModulesPanel } from './LocalModulesPanel';
 import { useAuth } from '../app/auth';
 import { RegistryToolbar } from '../canvas/RegistryToolbar';
@@ -90,6 +93,8 @@ export function NodesPage(): ReactElement {
   const { readOnly } = useAuth();
   const [nodes, setNodes] = useState<NodeView[]>([]);
   const [filter, setFilter] = useState('');
+  const [listView, setListView] = useState(false);
+  const [showLocal, setShowLocal] = useState(false);
   const [index, setIndex] = useState(0);
   const [group, setGroup] = useState<Group>('all');
   const [updated, setUpdated] = useState<number | null>(null);
@@ -189,55 +194,58 @@ export function NodesPage(): ReactElement {
   };
 
   return (
-    <section className="page" aria-labelledby="nodes-title">
-      <header className="page-head">
-        <div>
-          <h1 id="nodes-title">节点</h1>
-          <p className="muted">
-            共 {nodes.length} 个节点 · 数据来自 core 注册表
-            {readOnly ? ' · 只读' : ''}
-          </p>
+    <section className="page nodes-page" aria-labelledby="nodes-title">
+      <header className={readOnly ? 'page-summary summary-export' : 'page-summary'}>
+        <h1 id="nodes-title">节点管理</h1>
+        <div className="nodes-actions">
+          {readOnly && (
+            <button type="button" className="Button Button-sm Button-ghost" disabled={!updated || !!loadError}
+              onClick={download}>导出匿名统计</button>
+          )}
+          <button type="button" className="Button Button-sm Button-ghost" aria-expanded={showLocal}
+            onClick={() => setShowLocal(value => !value)}>
+            <Icon name="box" />本机模块
+          </button>
+          <button type="button" className="Button Button-sm Button-ghost" aria-pressed={paused}
+            aria-label="暂停自动更新" title={paused ? '恢复自动更新' : '暂停自动更新'}
+            onClick={() => setPaused(value => !value)}>
+            <Icon name={paused ? 'play' : 'pause'} />
+          </button>
+          <RefreshButton loading={loading} onClick={() => void load()} />
         </div>
-        <button
-          type="button"
-          className="Button Button-ghost"
-          onClick={() => void load()}
-          disabled={loading}
-        >
-          {loading ? '刷新中…' : '刷新'}
-        </button>
+        <p className="node-sync">
+          {updated && <span>在线工具 {snapshot.tools} 项</span>}
+          <span>{updates}</span>
+          <span>{updated ? new Date(updated).toLocaleTimeString() + ' 更新' : '等待首次同步'}</span>
+        </p>
       </header>
 
-      {readOnly ? (
-        <div className="notice" role="status">
-          浏览器会话只能查看。停用 / 启用 / 吊销 / 断开这些写操作在这个形态下不提供 —— 要用 Vade App 打开。
-        </div>
-      ) : null}
+      {showLocal && <LocalModulesPanel />}
 
       <section aria-label="节点概览" className="node-overview">
-        <div className="node-metrics">
+        <div className="node-metrics" role="group" aria-label="按状态筛选">
           {groupKeys.map(key => (
             <button key={key} type="button" aria-pressed={group === key} data-group={key}
               onClick={() => { setGroup(key); setIndex(0); setControlId(null); }}>
-              <span>{groups[key]}</span>
+              {groups[key]}
               <strong>{updated ? snapshot.buckets[key].length : '—'}</strong>
             </button>
           ))}
         </div>
-        <div className="node-sync">
-          <span className="muted">{updates} · {updated ? '上次成功 ' + new Date(updated).toLocaleTimeString() : '等待首次同步'}
-            {updated ? ' · 在线工具登记 ' + snapshot.tools + ' 项' : ''}</span>
-          <div className="card-head-actions">
-            <button type="button" className="Button Button-sm Button-ghost" aria-pressed={paused}
-              onClick={() => setPaused(value => !value)}>{paused ? '恢复自动更新' : '暂停自动更新'}</button>
-            {readOnly && <button type="button" className="Button Button-sm" disabled={!updated || !!loadError}
-              onClick={download}>导出匿名统计</button>}
-          </div>
-        </div>
-        {group === 'attention' && <p className="card-sub">包括降级、离线、被拒绝和未知状态，已停用或吊销的节点单独统计。</p>}
+        {nodes.length > 0 || filter.length > 0 ? (
+          <RegistryToolbar result={visible} filter={filter}
+            onFilter={value => { setFilter(value); setIndex(0); setControlId(null); }}
+            onPage={next => { setIndex(next); setControlId(null); }}>
+            <div className="view-switch" role="group" aria-label="节点布局">
+              <button type="button" aria-label="卡片视图" title="卡片视图" aria-pressed={!listView}
+                onClick={() => setListView(false)}><Icon name="grid" /></button>
+              <button type="button" aria-label="列表视图" title="列表视图" aria-pressed={listView}
+                onClick={() => setListView(true)}><Icon name="list" /></button>
+            </div>
+          </RegistryToolbar>
+        ) : null}
       </section>
-
-      <LocalModulesPanel />
+      {group === 'attention' && <p className="card-sub">包括降级、离线、被拒绝和未知状态，停用或吊销的节点单独统计。</p>}
 
       {loadError ? (
         <div className="alert" role="alert">
@@ -266,23 +274,24 @@ export function NodesPage(): ReactElement {
         </div>
       ) : null}
 
-      {nodes.length > 0 || filter.length > 0 ? (
-        <RegistryToolbar result={visible} filter={filter}
-          onFilter={value => { setFilter(value); setIndex(0); setControlId(null); }}
-          onPage={next => { setIndex(next); setControlId(null); }} />
-      ) : null}
       {nodes.length > 0 && visible.total === 0 ? <p className="muted">没有匹配的节点。</p> : null}
-      <ul className="node-list">
+      <ul className={listView ? 'node-list node-rows' : 'node-list'}>
         {visible.items.map((node) => {
           const isExpanded = expanded.has(node.id);
           const isDisabled = disabled.has(node.id);
           const busy = busyId === node.id;
+          const canManage = !readOnly && !node.revoked && node.kind === 'module'
+            && node.auth_mode === 'module_key' && node.state !== 'pending' && node.state !== 'rejected';
+          const managing = canManage && version === 2 && controlId === node.id;
           return (
-            <li key={node.id} className="node-card">
+            <li key={node.id} className="node-card registry-node">
               <div className="node-head">
+                <ModuleGlyph id={node.module_id} />
                 <div className="node-title">
                   <h2>{nodeName(node)}</h2>
-                  <code className="node-module">{node.module_id}</code>
+                  <code className="node-module">
+                    {node.module_id} <span aria-hidden="true">/</span> <span className="sr-only">实例</span>{node.instance_id}
+                  </code>
                 </div>
                 <div className="node-badges">
                   {node.revoked ? (
@@ -296,19 +305,11 @@ export function NodesPage(): ReactElement {
                 </div>
               </div>
 
+              <div className="node-endpoint" title="地址">
+                <span className="sr-only">地址</span>
+                <Icon name="link" /><code>{node.endpoint ?? '—'}</code>
+              </div>
               <dl className="node-meta">
-                <div>
-                  <dt>实例</dt>
-                  <dd>
-                    <code>{node.instance_id}</code>
-                  </dd>
-                </div>
-                <div className="node-meta-wide">
-                  <dt>地址</dt>
-                  <dd>
-                    <code>{node.endpoint ?? '—'}</code>
-                  </dd>
-                </div>
                 <div>
                   <dt>版本</dt>
                   <dd>{node.version ?? '—'}</dd>
@@ -321,65 +322,50 @@ export function NodesPage(): ReactElement {
                   <dt>最后心跳</dt>
                   <dd title={absoluteTime(node.last_seen)}>{relativeTime(node.last_seen, now)}</dd>
                 </div>
-                <div>
-                  <dt>工具</dt>
-                  <dd>
-                    <button
-                      type="button"
-                      className="link-button"
-                      aria-expanded={isExpanded}
-                      onClick={() => toggleTools(node.id)}
-                    >
-                      {node.tool_count} 个{node.tool_count > 0 ? (isExpanded ? ' · 收起' : ' · 查看') : ''}
-                    </button>
-                  </dd>
-                </div>
               </dl>
+
+              <div className="node-foot">
+                {node.tool_names.length > 0 ? (
+                  <button type="button" aria-expanded={isExpanded} onClick={() => toggleTools(node.id)}>
+                    {node.tool_count} 个工具 <Icon name="down" />
+                  </button>
+                ) : <span>{node.tool_count} 个工具</span>}
+                {canManage && (version === 2 ? (
+                  <button className="manage-instance" type="button" aria-expanded={managing}
+                    onClick={() => setControlId(value => value === node.id ? null : node.id)}>
+                    {managing ? '收起管理' : '管理实例'} <Icon name={managing ? 'down' : 'arrow'} />
+                  </button>
+                ) : version === 1 ? (
+                  <button type="button" disabled={busy}
+                    onClick={() => setPending({ node, kind: isDisabled ? 'enable' : 'disable' })}>
+                    {isDisabled ? '启用' : '停用'}
+                  </button>
+                ) : <span>未提供管理状态，请使用兼容版本核对。</span>)}
+              </div>
 
               {isExpanded && node.tool_names.length > 0 ? (
                 <ul className="tool-chips" aria-label="工具列表">
                   {node.tool_names.map((name) => (
-                    <li key={name}>
-                      <code>{name}</code>
-                    </li>
+                    <li key={name}><code>{name}</code></li>
                   ))}
                 </ul>
               ) : null}
 
-              {!readOnly && !node.revoked && node.kind === 'module' && node.auth_mode === 'module_key'
-                && node.state !== 'pending' && node.state !== 'rejected' && (version === 2 ? (
+              {managing && (
                 <div className="node-control-slot">
-                  <button className="Button Button-sm" type="button"
-                    aria-expanded={controlId === node.id}
-                    onClick={() => setControlId(value => value === node.id ? null : node.id)}>
-                    {controlId === node.id ? '收起管理' : '管理此实例'}
-                  </button>
-                  {controlId === node.id && (
-                    <NodeControls node={node} enabled={!isDisabled} onRefreshNode={() => load()}
-                      onClose={() => { setControlId(null); void load(); }}
-                      onEnabledChange={(id, enabled) => setDisabled(previous => {
-                        const next = new Set(previous);
-                        if (enabled) next.delete(id); else next.add(id);
-                        return next;
-                      })}
-                      onNotice={(tone, message) => {
-                        setFlash(tone === 'ok' ? message : '');
-                        setActionError(tone === 'error' ? message : '');
-                      }} />
-                  )}
+                  <NodeControls node={node} enabled={!isDisabled} onRefreshNode={() => load()}
+                    onClose={() => { setControlId(null); void load(); }}
+                    onEnabledChange={(id, enabled) => setDisabled(previous => {
+                      const next = new Set(previous);
+                      if (enabled) next.delete(id); else next.add(id);
+                      return next;
+                    })}
+                    onNotice={(tone, message) => {
+                      setFlash(tone === 'ok' ? message : '');
+                      setActionError(tone === 'error' ? message : '');
+                    }} />
                 </div>
-              ) : version === 1 ? (
-                <div className="node-actions">
-                  <button
-                    type="button"
-                    className="Button Button-sm"
-                    disabled={busy}
-                    onClick={() => setPending({ node, kind: isDisabled ? 'enable' : 'disable' })}
-                  >
-                    {isDisabled ? '启用' : '停用'}
-                  </button>
-                </div>
-              ) : <p className="muted">未提供管理状态，请使用兼容版本核对。</p>)}
+              )}
             </li>
           );
         })}

@@ -1,3 +1,4 @@
+import { Brand } from '../app/Brand';
 import { useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 import { describeError } from '../app/api';
@@ -30,17 +31,12 @@ export function LoginPage(): ReactElement {
   return (
     <div className="auth-page">
       <section className="auth-card" aria-labelledby="login-title">
-        <div className="auth-brand">
-          <span className="brand-mark" aria-hidden="true">
-            V
-          </span>
-          <span className="brand-name">Vade 管理面</span>
-        </div>
+        <Brand />
 
         <h1 id="login-title">登录</h1>
         <p className="auth-lede">
           {readOnly
-            ? '这是系统浏览器的只读会话：可以查看节点与审计，不能修改任何配置。'
+            ? '浏览器仅供查看。修改配置请在 Vade App 中打开管理面。'
             : '请回到 App 原生界面验证身份，然后重新打开管理页。'}
         </p>
 
@@ -58,12 +54,6 @@ export function LoginPage(): ReactElement {
               <code>python -m vade admin print-fingerprint --data-dir …</code> 核对。
               管理面没有端到端加密，密码只靠 TLS 保护。
             </p>
-          </div>
-        ) : null}
-
-        {readOnly ? (
-          <div className="notice notice-readonly" role="status">
-            当前为只读模式；要修改配置请用 Vade App 打开。
           </div>
         ) : null}
 

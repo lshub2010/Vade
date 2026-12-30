@@ -69,17 +69,12 @@ export function SettingsPage(): ReactElement {
 
   return (
     <section className="page" aria-labelledby="settings-title">
-      <header className="page-head">
-        <div>
-          <h1 id="settings-title">设置</h1>
-          <p className="muted">
-            登录与设备、默认模型、记忆与进化策略、生效配置
-            {readOnly ? ' · 当前会话只读' : ''}
-          </p>
-        </div>
+      <header className="page-summary">
+        <h1 id="settings-title">设置</h1>
         <span className={readOnly ? 'pill pill-readonly' : 'pill pill-full'}>
           {readOnly ? '只读' : '可写'}
         </span>
+        <p>登录与设备、默认模型、记忆与进化策略、生效配置</p>
       </header>
 
       <section className="card" aria-labelledby="settings-native-account">

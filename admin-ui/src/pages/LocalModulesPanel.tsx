@@ -5,7 +5,7 @@ import { documentMode } from '../app/host';
 import { readLocalModules } from '../app/localModules';
 import type { LocalModule } from '../app/localModules';
 
-function Catalog(): ReactElement {
+export function LocalModulesPanel(): ReactElement {
   const [rows, setRows] = useState<LocalModule[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -45,8 +45,9 @@ function Catalog(): ReactElement {
   }, [revision]);
 
   return (
-    <>
-      <p className="muted">这里仅展示上次核对的状态。要在 Core 主机安装并自动连接模块，请在已绑定的手机或桌面客户端打开管理页，选择「安装模块与查看状态」。</p>
+    <section className="local-modules" aria-label="Core 本机模块">
+      <h2>本机模块</h2>
+      <p className="muted">此处仅显示安装与连接状态。安装模块请在已绑定的手机或桌面客户端中打开「安装模块与查看状态」。</p>
       <div className="node-actions">
         <button className="Button Button-ghost" type="button" disabled={loading}
           onClick={() => refresh(previous => previous + 1)}>{loading ? '核对中…' : '刷新模块状态'}</button>
@@ -68,20 +69,6 @@ function Catalog(): ReactElement {
           </article>
         ))}
       </div>
-    </>
-  );
-}
-
-export function LocalModulesPanel(): ReactElement {
-  const [open, toggle] = useState(false);
-  return (
-    <section className="node-card" aria-label="Core 本机模块">
-      <header className="node-head">
-        <div className="node-title"><h2>Core 本机模块</h2><p className="muted">安装与连接状态 · 只读</p></div>
-        <button type="button" className="Button" aria-expanded={open}
-          onClick={() => toggle(!open)}>{open ? '收起' : '查看清单'}</button>
-      </header>
-      {open ? <Catalog /> : null}
     </section>
   );
 }

@@ -1,3 +1,4 @@
+import { RefreshButton } from '../app/RefreshButton';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactElement } from 'react';
 import { ApiError, api } from '../app/api';
@@ -215,22 +216,10 @@ export function SkillsPage(): ReactElement {
 
   return (
     <section className="page" aria-labelledby="skills-title">
-      <header className="page-head">
-        <div>
-          <h1 id="skills-title">技能</h1>
-          <p className="muted">
-            共 {rows.length} 个 · {pendingCount} 个待确认（提案 / 安装） · 生效变更从下一轮对话开始
-            {' · 只读'}
-          </p>
-        </div>
-        <button
-          type="button"
-          className="Button Button-ghost"
-          onClick={() => void load()}
-          disabled={loading}
-        >
-          {loading ? '刷新中…' : '刷新'}
-        </button>
+      <header className="page-summary">
+        <h1 id="skills-title">技能</h1>
+        <RefreshButton loading={loading} onClick={() => void load()} />
+        <p>共 {rows.length} 个技能 · {pendingCount} 个待确认 · 变更从下一轮对话生效</p>
       </header>
 
       {browser ? (

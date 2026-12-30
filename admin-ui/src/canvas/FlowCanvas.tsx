@@ -117,7 +117,7 @@ function Canvas({
       proOptions={{ hideAttribution: false }}
       aria-label="拓扑画布"
     >
-      <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="#232c3d" />
+      <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--border-strong)" />
       <Controls showInteractive={false} position="bottom-right" />
     </ReactFlow>
   );

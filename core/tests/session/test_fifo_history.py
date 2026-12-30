@@ -352,3 +352,52 @@ def test_hard_exit_recovers_executor_boundary(tmp_path, phase):
             await log.close()
 
     asyncio.run(recover())
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["cancel-chain", "execute-last-retry"])
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopen"])
+def test_cancelled_regenerations_follow_actual_execution(tmp_path, retry, reopen):
+    """Repeated cancellation keeps UI history but authorizes no future model input."""
+    async def scenario():
+        app = _app(tmp_path)
+        log = app.session
+        sid = log.create_session().id
+        entered, ready = asyncio.Event(), asyncio.Event()
+
+        async def hold_prompt(parts):
+            entered.set()
+            await asyncio.wait_for(ready.wait(), timeout=5)
+            return parts
+
+        app.prompt_hooks = [hold_prompt]
+        try:
+            await log.submit(sid, _text("first"), "hold")
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            original, _ = await log.submit(sid, _text("A"), "a-1")
+            assert await log.cancel(sid, original.id)
+            again = await log.regenerate(sid, original.id, "a-2")
+            assert await log.cancel(sid, again["turn_id"])
+            assert all(log.store.find_turn(sid, tid).started_at is None
+                       for tid in (original.id, again["turn_id"]))
+            ready.set()
+            await log.wait_idle(sid)
+            assert _prompts(app) == [["first"]]
+            if reopen:
+                await log.close()
+                app = _app(tmp_path)
+                log = app.session
+            prefix = ["first", "answer-1"]
+            if retry:
+                await log.regenerate(sid, again["turn_id"], "a-3")
+                await log.wait_idle(sid)
+                assert _prompts(app)[-1] == prefix + ["A"]
+                prefix += ["A", "answer-1" if reopen else "answer-2"]
+            await log.submit(sid, _text("B"), "b")
+            await log.wait_idle(sid)
+            assert _prompts(app)[-1] == prefix + ["B"]
+            assert [m.content for m in log.get_session(sid).messages if m.role == "user"] == ["first", "A", "B"]
+        finally:
+            ready.set()
+            await log.close()
+
+    asyncio.run(scenario())

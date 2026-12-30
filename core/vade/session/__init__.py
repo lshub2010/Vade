@@ -346,6 +346,9 @@ def _prompt_history(session: Session) -> list[Message]:
     # Pre-versioning rows without a known turn stay with the preceding
     # visible block, or at the front if they precede all known turns.
     buckets: dict[str | None, list[Message]] = {None: []}
+    # A regeneration references its original user row. Only an attempt in
+    # the executed FIFO prefix may claim it, never a queued/cancelled retry.
+    executed_inputs: dict[str, str] = {}
     for turn in session.turns:
         if turn.state == TurnState.QUEUED:
             continue
@@ -357,18 +360,23 @@ def _prompt_history(session: Session) -> list[Message]:
             or (turn.state in (TurnState.INTERRUPTED, TurnState.FAILED)
                 and turn.stopped_reason == CANCELLED_BEFORE_EXECUTION)
         )
-        if never_executed and turn.superseded_by is None:
+        if never_executed:
             continue
         buckets[turn.id] = []
+        if turn.parent_turn_id and turn.user_message_id:
+            executed_inputs.setdefault(turn.user_message_id, turn.id)
         if turn.state in (TurnState.RUNNING, TurnState.WAITING_INPUT, TurnState.WAITING_APPROVAL):
             break
 
     block = buckets[None]
     for message in filter_superseded(session.messages, session.turns):
         if message.turn_id in known:
-            if message.turn_id not in buckets:
-                continue
-            block = buckets[message.turn_id]
+            owner = message.turn_id
+            if owner not in buckets:
+                if message.role != "user" or message.id not in executed_inputs:
+                    continue
+                owner = executed_inputs[message.id]
+            block = buckets[owner]
         block.append(message)
     return [message for group in buckets.values() for message in group]
 
@@ -407,8 +415,6 @@ def _build_llm(cfg: Any, *, router: Any = None, registry: Any = None) -> Any:
     if provider == "module":
         from ..llm.module import ModuleLLMProvider
 
-        # `fallback_to_builtin` is read with a default because C-18 does not
-        # declare it yet (see RESULT: config schema gap, not a C3 decision).
         fallback = builtin if cfg.get("llm.fallback_to_builtin", True) else None
         return ModuleLLMProvider(
             router,

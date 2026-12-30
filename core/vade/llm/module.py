@@ -38,7 +38,8 @@ class ModuleLLMProvider:
     ) -> None:
         self.router = router
         self.registry = registry
-        self.model_module = model_module
+        # C-18 uses "" for an unpinned provider. Keep non-empty pins exact.
+        self.model_module = None if model_module == "" else model_module
         self.fallback = fallback
         self.temperature = temperature
         self.timeout_ms = timeout_ms

@@ -62,7 +62,7 @@ class FakeRouter:
         self.result = result
         self.calls: list[dict[str, Any]] = []
 
-    async def call(self, tool_id, args, *, session_id, call_id, deadline_ms):
+    async def call(self, tool_id, args, *, session_id, call_id, deadline_ms, manifest_filter, attribution):
         self.calls.append({"tool_id": tool_id, "args": dict(args), "session_id": session_id,
                            "call_id": call_id, "deadline_ms": deadline_ms})
         return self.result

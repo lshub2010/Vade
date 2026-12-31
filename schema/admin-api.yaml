@@ -325,6 +325,20 @@ paths:
     post:
       tags: [auth]
       summary: 登出当前会话（browser 模式清 cookie）
+      description: |
+        浏览器使用 Cookie 时必须同时提交当前会话的 X-CSRF-Token。
+        缺失或不匹配时返回 403 ORIGIN_MISMATCH，会话仍有效。
+        设备使用 Bearer 退出时无需此头。
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+          csrfToken: []
+      parameters:
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Cookie 会话必填。使用登录响应的 csrf_token，或从同源 GET /admin/api/session/csrf 获取。
+          schema: {type: string, minLength: 1}
       responses:
         "200":
           description: 已登出
@@ -332,6 +346,7 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Ok"}
         "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
   /admin/api/logout-all:
     post:
       tags: [auth]
@@ -1493,6 +1508,11 @@ components:
       description: "`<module_id>#<instance_id>`"
       schema: {type: string}
   securitySchemes:
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: 与当前浏览器 Cookie 会话绑定的 CSRF 令牌。
     bearerAuth:
       type: http
       scheme: bearer

@@ -280,13 +280,17 @@ class LoopEngine:
         history = list(self._history(turn.session_id))
         if layered and self._catalog is not None:
             history = await self._inject_catalog(turn, history, authored_text)
-        # RFC-0003 Q5: the catalog reminder is semantically load-bearing, so it
-        # must survive fitting; in legacy no catalog message can be in history
-        # (the session wiring filters them out), so the predicate stays off and
-        # the legacy path is byte-identical to pre-Q5 behaviour.
+
+        def protect(message: Message) -> bool:
+            # RFC-0006 §6.2: a retry reuses the user row, whose turn_id still
+            # names the original attempt. Protect it only for this request.
+            if message.role == "user" and message.id == turn.user_message_id:
+                return True
+            return layered and self._catalog_keeper(message)
+
         fitted = self.context.fit(
             history, ctx_tokens=self.config.ctx_tokens, current_turn_id=turn.id,
-            protect=self._catalog_keeper if layered else None,
+            protect=protect,
         )
         messages: list[dict[str, Any]] = [m.to_llm() for m in system_messages]
         messages.extend(m.to_llm() for m in fitted)

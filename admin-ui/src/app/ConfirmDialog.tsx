@@ -21,6 +21,7 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps): ReactElement {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
 
@@ -32,9 +33,30 @@ export function ConfirmDialog({
     };
   }, [danger]);
 
+  useLayoutEffect(() => {
+    // 两个操作都禁用时，避免焦点随按钮失效而回到背景页面。
+    if (busy) dialogRef.current?.focus();
+  }, [busy]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') onCancel();
+      const dialog = dialogRef.current;
+      if (!dialog || event.key !== 'Tab' || event.defaultPrevented ||
+          event.altKey || event.ctrlKey || event.metaKey) return;
+
+      // 只在边界接管 Tab，正文中的可操作元素仍按浏览器原有顺序遍历。
+      const stops = Array.from(dialog.querySelectorAll<HTMLElement>('*')).filter(
+        (el) => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') &&
+          el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible',
+      );
+      const first = stops[0] ?? dialog;
+      const last = stops.at(-1) ?? dialog;
+      const active = document.activeElement;
+      if (!stops.some((el) => el === active) || active === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -47,7 +69,7 @@ export function ConfirmDialog({
         if (event.target === event.currentTarget) onCancel();
       }}
     >
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div ref={dialogRef} tabIndex={-1} className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
         <h2 id="confirm-title" className="modal-title">
           {title}
         </h2>

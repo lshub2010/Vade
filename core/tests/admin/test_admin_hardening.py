@@ -20,6 +20,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 from vade.admin.app import CSRF_HEADER, create_admin_app, refresh_message
 from vade.admin import setup_token
@@ -203,6 +204,20 @@ def test_a_new_device_login_kicks_the_previous_refresh(tmp_path):
 
 
 # --------------------------------------------------------------- 3) CSRF for real
+def test_logout_contract_requires_csrf_for_cookie_only():
+    schema_path = Path(__file__).resolve().parents[3] / "schema/admin-api.yaml"
+    schema = yaml.safe_load(schema_path.read_text(encoding="utf-8"))
+    logout = schema["paths"]["/admin/api/logout"]["post"]
+    assert logout["security"] == [{"bearerAuth": []}, {"cookieAuth": [], "csrfToken": []}]
+    csrf = schema["components"]["securitySchemes"]["csrfToken"]
+    assert csrf["type"] == "apiKey" and csrf["in"] == "header"
+    assert csrf["name"].lower() == CSRF_HEADER
+    header, = [p for p in logout["parameters"] if p["in"] == "header" and p["name"] == csrf["name"]]
+    assert not header["required"] and header["schema"]["minLength"] == 1
+    assert {"200", "401", "403"} <= logout["responses"].keys()
+    assert logout["responses"]["403"]["$ref"] == "#/components/responses/Forbidden"
+
+
 def test_browser_cookie_without_csrf_is_refused_on_every_non_get(tmp_path):
     ctx = make_context(tmp_path)
     app = create_admin_app(ctx)
@@ -244,7 +259,7 @@ def test_browser_cookie_without_csrf_is_refused_on_every_non_get(tmp_path):
     ctx.audit.close()
 
 
-def test_device_bearer_without_csrf_is_refused_too(tmp_path):
+def test_device_bearer_logout_does_not_require_csrf(tmp_path):
     ctx = make_context(tmp_path)
     device, key = new_device(ctx)
     app = create_admin_app(ctx)

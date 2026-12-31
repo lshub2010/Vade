@@ -1087,14 +1087,8 @@ def create_admin_app(ctx: AdminContext, *, static_dist: Path | str | None = None
                                 actor=session.device_id or "browser", method=request.method,
                                 extra={"path": request.url.path})
                 raise VadeError("READ_ONLY_SESSION", "browser sessions are read-only; use the Vade App")
-        # CSRF double-submit, for real: the token issued at login must come back
-        # in `x-csrf-token` on every state-changing request. 31 §T4 ⑤ names the
-        # browser as the reason (cookies are attached automatically), but the
-        # check is cheap and uniform — an App already receives `csrf_token` in
-        # its TokenPair, and a request that forgets it is exactly the case a
-        # stolen/ambient credential would also forget (review P1-5).
-        # Bearer (device) sessions do not carry ambient authority, so CSRF is
-        # meaningless for them; browser cookies do.
+        # Browser cookies are sent automatically. Even logout requires the
+        # session's CSRF token. Device Bearer sessions do not use this check.
         if (request.method not in {"GET", "HEAD", "OPTIONS"}
                 and session.mode == "browser"):
             provided = request.headers.get(CSRF_HEADER) or ""

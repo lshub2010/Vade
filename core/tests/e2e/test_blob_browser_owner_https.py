@@ -403,7 +403,7 @@ def test_admin_dist_on_real_https_listener(tmp_path):
 
 
 _DEVICE_CHECK = r"""
-async () => {
+async function* () {
   const find = selector => document.querySelector(selector);
   const wait = async (predicate, phase) => {
     for (let i = 0; i < 100; i++) {
@@ -451,18 +451,36 @@ async () => {
   trigger.focus();
   trigger.click();
   await wait(() => find('.modal-actions .Button-ghost'), 'confirm');
+  const cancel = find('.modal-actions .Button-ghost');
   const confirm = find('.modal-actions .Button-danger');
-  if (document.activeElement !== find('.modal-actions .Button-ghost')) throw new Error('focus');
-  confirm.focus();
+  if (document.activeElement !== cancel) throw new Error('focus');
+  yield 'Tab';
+  if (document.activeElement !== confirm) throw new Error('tab');
   const remaining = find('.invitation-list p').textContent;
   await wait(() => find('.invitation-list p').textContent !== remaining, 'tick');
   if (document.activeElement !== confirm) throw new Error('focus');
-  confirm.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
+  yield 'Tab';
+  if (document.activeElement !== cancel) throw new Error('wrap');
+  yield 'Shift+Tab';
+  if (document.activeElement !== confirm) throw new Error('reverse wrap');
+  yield 'Shift+Tab';
+  if (document.activeElement !== cancel) throw new Error('reverse tab');
+  // Model changes to the available actions without sending a revoke request.
+  confirm.disabled = true;
+  yield 'Tab';
+  if (document.activeElement !== cancel) throw new Error('single action');
+  cancel.disabled = true;
+  yield 'Shift+Tab';
+  if (document.activeElement !== cancel.closest('[role=dialog]')) throw new Error('busy');
+  cancel.disabled = confirm.disabled = false;
+  yield 'Tab';
+  if (document.activeElement !== cancel) throw new Error('resume');
+  yield 'Escape';
   await wait(() => !find('[role=dialog]') && document.activeElement === trigger, 'escape');
   trigger.click();
   await wait(() => find('.modal-actions .Button-ghost'), 'confirm');
   find('.modal-actions .Button-ghost').click();
-  await wait(() => !find('[role=dialog]') && find('.invitation-list button'), 'cancel');
+  await wait(() => !find('[role=dialog]') && document.activeElement === trigger, 'cancel');
   find('.invitation-list button').click();
   await wait(() => find('.modal-actions .Button-danger'), 'confirm');
   find('.modal-actions .Button-danger').click();
@@ -497,17 +515,33 @@ def test_cloud_chrome_device_projection_and_invite_management(tmp_path):
     try:
         token = asyncio.run(signin())
         with _browser(base, tls[0], tmp_path, "/", device_token=token) as command:
-            checks = command("Runtime.evaluate", {
-                "expression": f"({_DEVICE_CHECK})()", "returnByValue": True, "awaitPromise": True,
-            })
-            if "exceptionDetails" in checks:
-                desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
-                phases = ("device", "phone nodes", "settings", "issue", "phone settings", "storage",
-                          "hide", "leave", "resync", "reopen", "redisplay", "confirm", "focus",
-                          "tick", "escape", "cancel", "revoke")
-                phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
-                pytest.fail(f"device projection check failed at {phase}")
-            assert checks["result"]["value"] is True
+            # JS yields each key to CDP so Chromium runs its actual focus traversal.
+            probe = command("Runtime.evaluate", {"expression": f"({_DEVICE_CHECK})()"})
+            while True:
+                checks = command("Runtime.callFunctionOn", {
+                    "objectId": probe["result"]["objectId"], "functionDeclaration": "function(){return this.next()}",
+                    "returnByValue": True, "awaitPromise": True,
+                })
+                if "exceptionDetails" in checks:
+                    desc = checks["exceptionDetails"].get("exception", {}).get("description", "")
+                    phases = ("device", "phone nodes", "settings", "issue", "phone settings", "storage",
+                              "hide", "leave", "resync", "reopen", "redisplay", "confirm", "focus",
+                              "tick", "tab", "wrap", "reverse wrap", "reverse tab", "single action",
+                              "busy", "resume", "escape", "cancel", "revoke")
+                    phase = next((k for k in phases if desc.startswith("Error: " + k + "\n")), "unexpected")
+                    pytest.fail(f"device projection check failed at {phase}")
+                step = checks["result"]["value"]
+                if step["done"]:
+                    assert step["value"] is True
+                    break
+                chord = step["value"]
+                assert chord in ("Tab", "Shift+Tab", "Escape")
+                key = chord.removeprefix("Shift+")
+                for event in ("rawKeyDown", "keyUp"):
+                    command("Input.dispatchKeyEvent", {
+                        "type": event, "key": key, "code": key, "windowsVirtualKeyCode": 9 if key == "Tab" else 27,
+                        "modifiers": 8 if chord == "Shift+Tab" else 0,
+                    })
         res = httpx.get(base + "/admin/api/invites", headers={"Authorization": f"Bearer {token}"},
                         verify=ssl.create_default_context(cafile=tls[0]), trust_env=False)
         assert res.status_code == 200 and res.json() == {"items": []}

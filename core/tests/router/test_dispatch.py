@@ -71,6 +71,27 @@ def test_pooled_picks_least_inflight_instance():
     asyncio.run(scenario())
 
 
+def test_pooled_peer_keeps_its_half_open_probe_until_it_is_dispatched():
+    """A call to another peer must not spend the recovering peer's one probe."""
+    registry = _registry(make_manifest(instance_id="a"), make_manifest(instance_id="b"))
+    now = [0.0]
+    breaker = CircuitBreaker(clock=lambda: now[0], failure_threshold=1)
+    router = Router(FakeCaller(), registry, breaker=breaker)
+    for peer in ("a", "b"):
+        breaker.record_failure("com.example.fs", peer)
+    now[0] += 31
+
+    async def run():
+        first = await router.call("com.example.fs/read_file", {"path": "one"}, session_id="s")
+        assert first.ok
+        registry.mark_disconnected("com.example.fs", first.instance_id)
+        second = await router.call("com.example.fs/read_file", {"path": "two"}, session_id="s")
+        assert second.ok
+        assert {first.instance_id, second.instance_id} == {"a", "b"}
+
+    asyncio.run(run())
+
+
 def test_ctx_session_id_injected_only_when_declared():
     async def scenario():
         registry = _registry(make_manifest(injects=("session_id",)))

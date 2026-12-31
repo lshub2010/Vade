@@ -1,9 +1,8 @@
 """`LLMProvider` backed by an M6 `model` module (T5, second half).
 
-Selection is registry-driven, never model-driven: online instances that declare
-the `chat` tool, highest `priority` first, ties broken by the freshest
-heartbeat. The module is addressed through the same `Router` as any tool, so
-deadlines, circuit breaking and error mapping are shared, not re-implemented.
+Select the provider module by priority and heartbeat. Its eligible instances
+share the same `Router` scheduling, deadlines, circuit breaking and error
+mapping as other tools.
 
 v1 is non-streaming on the module side (45-M6 §六): the module returns one
 complete OpenAI-shaped message and this adapter yields it as a single `Delta`.
@@ -23,6 +22,24 @@ __all__ = ["ModuleLLMProvider", "to_deltas"]
 
 #: M6's single tool; a candidate that does not declare it is not a model module.
 MODEL_TOOL = "chat"
+
+
+def _serves(manifest: Any, model: str | None) -> bool:
+    """Apply the same model constraint at provider selection and dispatch."""
+    tools = getattr(manifest, "tools", None)
+    if manifest.tool(MODEL_TOOL) is None or (tools is not None and len(tools) != 1):
+        # A memory/fs module with an extra chat tool must never receive prompts.
+        return False
+    if model is None:
+        return True
+    provider, _, name = model.partition("/")
+    if provider and manifest.module_id != provider:
+        return False
+    declared = getattr(manifest, "models", ()) or ()
+    if name == "*":
+        # Only an instance without a model list contributes this catalog entry.
+        return not declared
+    return not name or any(spec.name == name for spec in declared)
 
 
 class ModuleLLMProvider:
@@ -58,23 +75,12 @@ class ModuleLLMProvider:
         candidates = []
         for record in self.registry.snapshot():
             manifest = record.manifest
-            if manifest is None or record.connection_id is None:
+            if manifest is None or record.connection_id is None or not getattr(record, "enabled", True):
                 continue
             if self.model_module is not None and manifest.module_id != self.model_module:
                 continue
-            tools = getattr(manifest, "tools", None)
-            if manifest.tool(MODEL_TOOL) is None or (tools is not None and len(tools) != 1):
-                # `chat` must be the module's only tool: otherwise a memory/fs
-                # module could become the provider and read every prompt.
+            if not _serves(manifest, model):
                 continue
-            if model is not None:
-                provider, _, name = model.partition("/")
-                if provider and manifest.module_id != provider:
-                    continue
-                if name and name != "*":
-                    declared = tuple(getattr(manifest, "models", ()) or ())
-                    if not any(spec.name == name for spec in declared):
-                        continue
             health = getattr(record.health, "value", str(record.health))
             if health in ("offline", "rejected"):
                 continue
@@ -110,9 +116,6 @@ class ModuleLLMProvider:
                     yield delta
                 return
             raise VadeError("UNAVAILABLE", "no model module is online")
-        if attribution is not None:
-            attribution.update({"module_id": record.manifest.module_id,
-                                "instance_id": record.instance_id})
 
         args: dict[str, Any] = {"messages": [dict(m) for m in messages]}
         _, _, chosen = (model or "").partition("/")
@@ -125,10 +128,12 @@ class ModuleLLMProvider:
         args["temperature"] = self.temperature
         tool_id = f"{record.manifest.module_id}/{MODEL_TOOL}"
         # A model module is not session scoped: no `injects` on M6, so no ctx.
-        # Concurrent turns share the same instance. The SDK keys cancellation
-        # by call_id, so each dispatch needs its own opaque ID, even on retry.
+        # A pool can serve different models per instance. Recheck the live
+        # manifest, then let Router balance the eligible peers and identify the
+        # actual target for audit. Cancellation stays scoped to this call_id.
         result = await self.router.call(
-            tool_id, args, session_id="", call_id=f"llm-{uuid.uuid4().hex}", deadline_ms=self.timeout_ms
+            tool_id, args, session_id="", call_id=f"llm-{uuid.uuid4().hex}", deadline_ms=self.timeout_ms,
+            manifest_filter=lambda manifest: _serves(manifest, model), attribution=attribution,
         )
         if not result.ok:
             raise VadeError(result.code or "UNAVAILABLE", result.message or "model module call failed")

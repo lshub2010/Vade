@@ -136,6 +136,16 @@ def test_admin_plane_must_not_take_the_data_port():
     assert "8443" in excinfo.value.message
 
 
+@pytest.mark.parametrize(("admin", "data"), [
+    ("127.0.0.1", "0.0.0.0"),
+    ("0:0:0:0:0:0:0:0", "::1"),
+    ("Host.Example", "host.example"),
+])
+def test_admin_listener_rejects_overlapping_bind_hosts(admin, data):
+    with pytest.raises(VadeError, match="cannot share"):
+        admin_server.assert_isolated(admin, 18443, data_bind=(data, 18443))
+
+
 # ------------------------------------------------------------ TLS enforcement
 def test_make_server_refuses_a_remote_plane_without_tls():
     with pytest.raises(VadeError) as excinfo:

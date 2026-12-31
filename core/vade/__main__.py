@@ -450,13 +450,7 @@ def _preflight(config: Any, admin_allow_cidr: list[str] | None):
     # also means no data listener and no data-dir mutation on a bad config.
     admin_server.require_tls(admin_host, tls_cert, tls_key)
     security.require_data_tls(data_host, tls_cert, tls_key)
-    if admin_port != 0 and (admin_host, admin_port) == (data_host, data_port):
-        raise VadeError(
-            "INVALID_ARGUMENT",
-            f"the admin plane and the data plane cannot share {data_host}:{data_port}; "
-            "set [core].admin_host to a different port",
-        )
-    admin_server.assert_isolated(admin_host, admin_port)
+    admin_server.assert_isolated(admin_host, admin_port, data_bind=(data_host, data_port))
 
     # TLS preflight itself loads the private key. Set and verify the
     # process-only dump guard first; neither step may create the data dir.

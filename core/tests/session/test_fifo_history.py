@@ -15,8 +15,8 @@ from vade.session import _history_of, install
 from vade.session.models import Message, Session, Turn, TurnState
 
 
-def _app(tmp_path):
-    app = SimpleNamespace(config={"core.data_dir": str(tmp_path), "llm.provider": "mock"},
+def _app(tmp_path, **settings):
+    app = SimpleNamespace(config={"core.data_dir": str(tmp_path), "llm.provider": "mock", **settings},
                           registry=Registry(), module_caller=object())
     install(app)
     app.loop.llm = MockLLMProvider([[Delta(text=f"answer-{i}")] for i in range(1, 6)])
@@ -95,6 +95,54 @@ def test_regenerate_reuses_the_original_user_and_edit_replaces_it(tmp_path):
             await log.submit(sid, _text("next"), "a-4")
             await log.wait_idle(sid)
             assert _prompts(app) == [["one"], ["one"], ["edited"], ["edited", "answer-3", "next"]]
+        finally:
+            await log.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("injection", ["legacy", "layered"])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["completed", "cancelled-before-execution"])
+def test_compaction_preserves_only_the_current_retry_input(tmp_path, injection, cancelled):
+    async def scenario():
+        app = _app(tmp_path, **{"compaction.protect_last_n": 0, "prompt.injection": injection})
+        log = app.session
+        sid = log.create_session().id
+        try:
+            # Exceed the default compaction threshold. The protected prefix
+            # alone exceeds the target, so every unprotected row will go.
+            for key in ("a", "b"):
+                await log.submit(sid, _text(key * 32_000), key)
+                await log.wait_idle(sid)
+            original, _ = await log.submit(
+                sid, _text("retry me"), "c", can_start=(lambda: False) if cancelled else None,
+            )
+            await log.wait_idle(sid)
+            previous = log.store.find_turn(sid, original.id)
+            if cancelled:
+                assert previous.state is TurnState.CANCELLED and previous.started_at is None
+                assert len(app.loop.llm.calls) == 2
+            else:
+                assert previous.state is TurnState.COMPLETED
+                assert _prompts(app)[-1].count("retry me") == 1
+            before = log.get_session(sid).messages
+            question = next(m for m in before if m.id == original.user_message_id)
+            retry = await log.regenerate(sid, original.id, "retry")
+            await log.wait_idle(sid)
+
+            turn = log.store.find_turn(sid, retry["turn_id"])
+            assert turn.user_message_id == question.id
+            assert turn.state is TurnState.COMPLETED
+            prompt = _prompts(app)[-1]
+            assert prompt.count("retry me") == 1
+            assert "answer-3" not in prompt
+            assert [m for m in log.get_session(sid).messages if m.content == "retry me"] == [question]
+
+            # Only this request can protect the reused row by its ID.
+            await log.submit(sid, _text("next"), "d")
+            await log.wait_idle(sid)
+            assert "retry me" not in _prompts(app)[-1]
+            assert _prompts(app)[-1][-1] == "next"
         finally:
             await log.close()
 

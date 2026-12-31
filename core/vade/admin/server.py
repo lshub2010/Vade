@@ -133,7 +133,25 @@ def require_tls(host: str, cert: str | Path | None, key: str | Path | None = Non
     )
 
 
-def assert_isolated(host: str, port: int) -> None:
+def _bind_hosts_overlap(left: str, right: str) -> bool:
+    """Compare listener addresses offline, without resolving arbitrary DNS names."""
+    try:
+        a, b = ipaddress.ip_address(left), ipaddress.ip_address(right)
+    except ValueError:
+        return left.lower() == right.lower()
+    return a.version == b.version and (a == b or a.is_unspecified or b.is_unspecified)
+
+
+def assert_isolated(host: str, port: int, *, data_bind: tuple[str, int] | None = None) -> None:
+    if data_bind is not None:
+        data_host, data_port = data_bind
+        if port != 0 and port == data_port and _bind_hosts_overlap(host, data_host):
+            address = f"[{data_host}]" if ":" in data_host else data_host
+            raise VadeError(
+                "INVALID_ARGUMENT",
+                f"the admin plane and the data plane cannot share {address}:{data_port}; "
+                "set [core].admin_host to a different port",
+            )
     if port == DATA_PORT:
         raise VadeError(
             "INVALID_ARGUMENT",

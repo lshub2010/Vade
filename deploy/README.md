@@ -180,6 +180,8 @@ not embed tool implementations in Core. Optional modules stay independent.
    copy of `modules.env.example`. Keep its archive digest and runtime directory
    identical to the running Core's. If the installation uses another project
    name, use that name in both commands. Confirm Core is healthy before pairing.
+   After enrollment and policy review, run the entire block below. If any
+   step fails, correct the problem and rerun the block from the start.
 
    ```sh
    production_modules() {
@@ -189,9 +191,8 @@ not embed tool implementations in Core. Optional modules stay independent.
    }
    production_modules config --quiet &&
    production_modules exec -T vade-core .venv/bin/python -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json &&
-   production_modules build vade-echo
-   # After enrollment and policy review, start only the selected module.
-   production_modules up -d --no-deps --no-build --pull never vade-echo
+   production_modules build vade-echo &&
+   production_modules up -d --no-deps --no-build --pull never vade-echo &&
    production_modules ps
    ```
 

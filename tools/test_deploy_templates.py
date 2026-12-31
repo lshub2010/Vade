@@ -106,8 +106,41 @@ class DeploymentTests(unittest.TestCase):
         example = readme.split("production_modules() {", 1)[1].split("```", 1)[0]
         self.assertIn("production_modules exec -T vade-core", example)
         self.assertEqual([line.strip() for line in example.splitlines() if " up " in line],
-                         ["production_modules up -d --no-deps --no-build --pull never vade-echo"])
+                         ["production_modules up -d --no-deps --no-build --pull never vade-echo &&"])
         self.assertIn("production_modules build vade-echo", example)
+
+    @unittest.skipUnless(sys.platform == "linux", "production Compose targets Linux")
+    def test_production_module_example_stops_at_first_failure(self):
+        readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+        snippet, = [block for block in re.findall(r"```sh\n(.*?)```", readme, re.S)
+                    if "production_modules() {" in block]
+        # Run the published snippet without relying on caller-side 'set -e'.
+        # A shell function records Compose subcommands. No Docker daemon or CLI.
+        stub = """
+        docker() {
+          for arg do
+            case "$arg" in
+              config|exec|build|up|ps)
+                echo "$arg"
+                if [ "$arg" = "$FAIL" ]; then return 17; fi
+                return 0 ;;
+            esac
+          done
+          return 18
+        }
+        """
+        steps = ["config", "exec", "build", "up", "ps"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for failed in [*steps, ""]:
+                with self.subTest(failed=failed):
+                    run = subprocess.run(
+                        ["/bin/sh", "-c", stub + snippet], cwd=tmp, text=True,
+                        env={"PATH": tmp, "VADE_ENV_FILE": "modules.env", "FAIL": failed},
+                        capture_output=True, timeout=5,
+                    )
+                    expected = steps[:steps.index(failed) + 1] if failed else steps
+                    self.assertEqual(run.stdout.splitlines(), expected, run.stderr)
+                    self.assertEqual(run.returncode, 17 if failed else 0, run.stderr)
 
     @unittest.skipUnless(sys.platform == "linux", "the tarball packager targets Linux")
     def test_archive_contains_only_public_deployment_templates(self):

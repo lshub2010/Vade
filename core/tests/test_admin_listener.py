@@ -140,6 +140,10 @@ def test_admin_plane_must_not_take_the_data_port():
     ("127.0.0.1", "0.0.0.0"),
     ("0:0:0:0:0:0:0:0", "::1"),
     ("Host.Example", "host.example"),
+    ("localhost", "0.0.0.0"),
+    ("::", "LocalHost"),
+    ("localhost.", "127.0.0.1"),
+    ("LOCALHOST", "localhost."),
 ])
 def test_admin_listener_rejects_overlapping_bind_hosts(admin, data):
     with pytest.raises(VadeError, match="cannot share"):

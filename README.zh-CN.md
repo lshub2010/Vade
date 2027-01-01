@@ -1,16 +1,23 @@
-# Vade（偕行）
+![Vade 偕行 · 模块化智能体运行时](docs/assets/vade-banner.webp)
 
-[English](README.md) | 简体中文
+[English](README.md) · **简体中文**　 /　 [下载](https://github.com/lshub2010/Vade/releases) · [客户端](https://github.com/lshub2010/vade-client) · [部署指南](docs/DEPLOYMENT.zh-CN.md) · [Python SDK](sdk/python/)
 
-Vade 是一个以模块为主的 Agent 运行时。Core 负责接入鉴权、路由、会话和轮次循环，以及密钥、策略与审计。
-模型、工具和记忆可独立运行。[Android、桌面与 Web 客户端](https://github.com/lshub2010/vade-client)
-单独建仓。本仓的 `admin-ui/` 是管理前端，不是聊天客户端，也不是工具模块。
+# Vade 偕行
 
-> Vade 取自拉丁语 `vade mecum`（与我同行）；「偕行」取自《诗经》「与子偕行」。
+**在自己的设备上运行智能体，让工具在数据所在的地方工作。**
 
-> [!WARNING]
-> 本页描述开发树，不是发布公告。先备份再测试。使用[发行产物](https://github.com/lshub2010/Vade/releases)
-> 前请核对同一标签下的架构、校验和及已知限制。候选包、本地构建或已有工作流都不能证明已正式发布、签名或可用于生产。
+在手机上问一句「工作站里哪个测试没过？」工作站上的文件模块可以读取授权目录内的测试报告，模型根据报告给出修复建议。如果接下来需要执行命令，Core 可以先暂停，等你审批后再交给 Shell 模块。
+
+Core 负责保存会话、转发请求和记录决策。模型、工具和记忆分别跑在哪台机器上，由你决定。使用远程模型时，提交给模型的内容会离开本机。接入真实文件前，请先核对服务商和模块权限。
+
+| 想做什么 | 从这里开始 |
+| --- | --- |
+| [本机试跑](#在本机启动-core) | Linux 主机加内置模拟模型，无需 API 密钥。 |
+| [连接设备](docs/PAIRING.md) | 从[客户端仓库](https://github.com/lshub2010/vade-client)选择 Android、桌面或 Web。 |
+| [添加工具](#模块) | 先用 Echo 跑通调用，再选现有模块或用 SDK 编写自己的工具。 |
+| [部署服务](docs/DEPLOYMENT.zh-CN.md) | 安装 Linux 包，配置 TLS、管理面访问、备份和恢复。 |
+
+**0.10.0** · 先看[本次变化与数据库升级说明](docs/release/v0.10.0.md)。可下载版本以[发行页](https://github.com/lshub2010/Vade/releases)为准。首次打开旧会话库前请备份。
 
 ## 在本机启动 Core
 
@@ -26,7 +33,7 @@ export PYTHONPATH="core:protocol/core/python"
 .venv/bin/python -c "import vade, vade_protocol; print(vade.__version__)"
 ```
 
-若要使用管理前端，另用 Node.js 22 和 npm 执行 `(cd admin-ui && npm ci && npm run build)`。
+仓库已包含管理页静态资源。如需重新构建，请使用 Node.js 22 和 npm 执行 `(cd admin-ui && npm ci && npm run build)`。
 缺少构建产物时可能只能访问管理 API 和 JSON 发现接口。此步骤不会打包或托管 Web 聊天客户端。
 
 为本机测试**新建** `core.toml`。不要覆盖已有配置，也不要复用真实数据目录。模拟模型不会请求外部模型服务。
@@ -113,6 +120,14 @@ PYTHONPATH="core:protocol/core/python:sdk/python" .venv/bin/python -m pytest sdk
 | [Python SDK](sdk/python/) · [技术设计](docs/design.md) | 实现和接入模块。 |
 | [快速开始](docs/QUICKSTART.md) · [English deployment guide](docs/DEPLOYMENT.md) | 本机开发和部署。 |
 | [历次发行说明](docs/release/) · [Alpha 验收记录](docs/ALPHA.md) | 历史证据，不是当前检出的验收结论。 |
+
+## 三部分如何配合
+
+- **Core** 管理会话、身份、路由与审批策略。数据端口连接客户端和模块，独立的管理端口提供仓库内置的 React 管理页。
+- **客户端** 提供 Android、桌面和 Web 工作区。管理页可单独查看节点、管理邀请和检查审计状态。
+- **模块** 以独立进程运行。按需启动，为每个进程分配它实际需要的目录、网络和凭据权限。
+
+Vade 取自拉丁语 *vade mecum*（与我同行）。中文名「偕行」取自《诗经》「与子偕行」。
 
 ## 参与开发
 

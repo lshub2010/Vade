@@ -8,6 +8,7 @@ readable "no capability" turn instead of crashing (FR-1.4).
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -378,7 +379,43 @@ def _prompt_history(session: Session) -> list[Message]:
                 owner = executed_inputs[message.id]
             block = buckets[owner]
         block.append(message)
-    return [message for group in buckets.values() for message in group]
+    return _paired_tool_history([message for group in buckets.values() for message in group])
+
+
+def _paired_tool_history(rows: list[Message]) -> list[Message]:
+    """Keep complete tool batches in the prompt after FIFO/version filtering.
+
+    Older files have results without call metadata. An interrupt can also
+    leave a partial batch. Preserve ordinary assistant text, but never invent
+    arguments, replay a tool, or modify the UI transcript to repair a prompt.
+    """
+    kept: list[Message] = []
+    index = 0
+    while index < len(rows):
+        head = rows[index]
+        index += 1
+        if head.role == "tool":
+            continue  # no preceding assistant in this view
+        if head.role != "assistant":
+            kept.append(head)
+            continue
+
+        start = index
+        while index < len(rows) and rows[index].role == "tool":
+            index += 1
+        if not head.tool_calls and start == index:
+            kept.append(head)
+            continue
+        results = rows[start:index]
+        ids = {call.get("id") for call in head.tool_calls}
+        if (len(ids) == len(head.tool_calls) == len(results) and all(ids)
+                and all(m.turn_id == head.turn_id for m in results)
+                and ids == {m.tool_call_id for m in results}):
+            kept.append(head)
+            kept.extend(results)
+        elif head.content or head.parts:
+            kept.append(replace(head, tool_calls=()))
+    return kept
 
 
 def _history_of(log: Any, *, layered: bool = False) -> Any:

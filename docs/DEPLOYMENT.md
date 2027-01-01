@@ -765,6 +765,8 @@ Removing the catalogue is **not** revocation.
 
 Use a build containing these options. Verify the archive and prepare the account, configuration and persistent directory in sections 3–5. Stop writers and take a consistent backup of configuration, Core and module data. Install in a fresh directory and retain the previous release.
 
+Core adds a nullable `messages.tool_calls` column when it opens an older session database. New messages retain call IDs, function names and original arguments so results stay paired across turns and restarts. Arguments can contain sensitive data. Restrict access to the database and backups. When older records lack matching calls, Core omits unpaired tool records from model requests, preserves the UI history and never replays those tools.
+
 For Linux x86-64 with glibc 2.34+ and CPython 3.12, prepare the wheels on a connected machine with the same platform. Transfer the directory to the host. The offline installer requires a fresh virtual environment and verifies all wheel hashes.
 
 ```bash
@@ -783,6 +785,7 @@ export PYTHONPATH="$PWD/core:$PWD/protocol/core/python"
 
 Exit 0 confirms effective settings, listener addresses, process protection and any configured TLS pair. This check does not bind sockets, initialize storage, rotate credentials or contact the model. Check port availability, remote admin enrollment and an actual model turn at runtime. An explicit missing or unreadable configuration stops startup.
 
+- An admin listener on `localhost` may bind both `127.0.0.1` and `::1`. Use a different admin port if the data plane listens on either address or the corresponding wildcard. Preflight exits with code 2 on overlap.
 - `--production` enables strict assembly, requires an absolute data directory, rejects `dev.allow_all` and mock providers, suppresses startup pairing and rejects setup token printing.
 - Builtin routing or fallback requires an HTTPS URL without user information, query or fragment, a model and any named key variable. An empty key name selects an unauthenticated endpoint. With `provider = "module"` and `fallback_to_builtin = false`, modules may register later.
 - An authorized admin device can request a browser code with `POST /admin/api/invites` and `{"purpose":"browser","ttl":180}`. Deliver the response privately. A read-only browser cannot do this.

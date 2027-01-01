@@ -237,7 +237,7 @@ def test_retirement_message_survives_compaction(tmp_path):
     asyncio.run(scenario())
 
 
-def test_every_catalog_generation_survives_compaction(tmp_path):
+def test_compaction_protects_latest_catalog_and_keeps_every_generation_in_log(tmp_path):
     async def scenario():
         write_skill(tmp_path / "skills", "kb-guide")
         loader = _layered_loader(tmp_path)
@@ -259,8 +259,8 @@ def test_every_catalog_generation_survives_compaction(tmp_path):
         third = await _run_turn(engine, recorder, llm, "t3")  # compaction fires
 
         reminders = _reminders(third)
-        # BOTH generations survive; the last one wins and carries the new digest:
-        assert [m["content"] for m in reminders] == generations
+        assert [m["content"] for m in reminders] == generations[-1:]
+        assert _catalog_texts(recorder) == generations
         assert "api-tips" in reminders[-1]["content"]
         assert parse_catalog_digest(reminders[-1]["content"]) == payloads[1]["digest"]
 
@@ -359,7 +359,8 @@ def test_digest_change_still_resends_after_compaction(tmp_path):
         payloads = [p for t, p in recorder.events if t == "turn.skill_catalog"]
         assert len(payloads) == 2  # t1 and t3 — compaction did not mute the resend
         reminders = _reminders(third)
-        assert len(reminders) == 2
+        assert len(reminders) == 1
+        assert len(_catalog_texts(recorder)) == 2
         assert "api-tips" in reminders[-1]["content"]
         assert payloads[0]["digest"] != payloads[1]["digest"]
         assert parse_catalog_digest(reminders[-1]["content"]) == payloads[1]["digest"]

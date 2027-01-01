@@ -22,7 +22,7 @@ from ..router.dispatch import Router, ToolCallResult, digest_args
 from ..session.limits import content_text
 from ..session.models import Message, Turn, new_id, now_ms
 from .builtins import BuiltinContext, BuiltinRegistry
-from .catalog import is_catalog_message, parse_catalog_digest
+from .catalog import parse_catalog_digest
 from .context import CompactionConfig, ContextBuilder
 from .coretools import STICKY_K, more_tools_line
 from .ports import ApprovalDecision, ApprovalPort, ApprovalRequest, AuditPort, MemoryPort, NullApprovalPort, NullAuditPort
@@ -279,15 +279,16 @@ class LoopEngine:
         system_messages = assemble(parts, injection="layered" if layered else "legacy")
 
         history = list(self._history(turn.session_id))
-        if layered and self._catalog is not None:
-            history = await self._inject_catalog(turn, history, authored_text)
+        # Earlier snapshots can change on every query. Only the last full
+        # replacement (including a retirement notice) must survive fitting.
+        current_catalog = await self._inject_catalog(turn, history, authored_text) if layered else None
 
         def protect(message: Message) -> bool:
             # RFC-0006 §6.2: a retry reuses the user row, whose turn_id still
             # names the original attempt. Protect it only for this request.
             if message.role == "user" and message.id == turn.user_message_id:
                 return True
-            return layered and self._catalog_keeper(message)
+            return message is current_catalog
 
         prefix_tokens = self.context.tokens(system_messages)
 
@@ -735,8 +736,8 @@ class LoopEngine:
             core_tool,
         )
 
-    async def _inject_catalog(self, turn: Turn, history: list[Message], authored_text: str) -> list[Message]:
-        """§4.2.2: resend decision against the LOG, not memory.
+    async def _inject_catalog(self, turn: Turn, history: list[Message], authored_text: str) -> Message | None:
+        """§4.2.2: return the current reminder, appending it only on change.
 
         The baseline is the last visible catalog message in the session log, so
         a restart / reconnect / compaction cannot make the loop think a catalog
@@ -744,15 +745,17 @@ class LoopEngine:
         send; same digest = send nothing; new digest or empty catalog = one full
         replacement message (user role, persisted with its own seq).
         """
-        info = self._catalog.view(authored_text or "")
-        last: str | None = None
+        info = self._catalog.view(authored_text or "") if self._catalog is not None else None
         for message in reversed(history):
-            digest = parse_catalog_digest(getattr(message, "content", ""))
-            if digest is not None and getattr(message, "role", "") == "user":
-                last = digest
+            if message.role != "user":
+                continue
+            digest = parse_catalog_digest(message.content)
+            if digest is not None:
+                if info is None or digest == info.digest:
+                    return message
                 break
-        if last == info.digest:
-            return history
+        if info is None:
+            return None
         message = Message(
             id=new_id(), session_id=turn.session_id, turn_id=turn.id,
             role="user", content=info.text, created_at=now_ms(),
@@ -764,24 +767,7 @@ class LoopEngine:
             messages=[message],
         )
         history.append(message)
-        return history
-
-    def _catalog_keeper(self, message: Message) -> bool:
-        """RFC-0003 Q5 (§4.2.2): which messages compaction must never lose.
-
-        The catalog reminder is an ordinary user-role message; once it sits
-        deeper than `protect_last_n` in the history, `fit()` would drop it from
-        the fitted view while `_inject_catalog`'s resend decision — made
-        against the RAW log, which still holds it — sees the digest as
-        unchanged and sends nothing. The model would then run with no visible
-        catalog until the digest next changes, and every turn in between is
-        broken. Protecting EVERY catalog message (not just the last) also
-        keeps the fitted bytes stable across turns: a drop anywhere shifts the
-        whole history after it, which a provider prefix cache would pay for.
-        The cost is bounded by how often digests change (install / uninstall /
-        enable / disable), not by session length.
-        """
-        return message.role == "user" and is_catalog_message(message.content)
+        return message
 
     def _chat(
         self,

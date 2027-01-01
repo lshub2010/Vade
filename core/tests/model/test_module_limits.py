@@ -145,3 +145,53 @@ async def test_reopen_overlimit_sqlite_session_preserves_history(tmp_path):
             assert len(saved) == len(original) + 2 * (i + 1)
         finally:
             await log.close()
+
+
+@pytest.mark.asyncio
+async def test_layered_catalog_rotation_recovers_after_reopen_and_retirement(tmp_path):
+    from vade.loop.catalog import is_catalog_message
+    from vade.skill.port import LayeredCatalogPort
+
+    # Each topic makes a different subset of the 18 skills fit in L0.
+    entries = [SimpleNamespace(name=f"skill-{i:02d}", description="d" * 184) for i in range(18)]
+    loader = SimpleNamespace(catalog=lambda: entries, catalog_matches=lambda query: [
+        s.name for s in (entries[:9] if query == "alpha" else entries[9:])
+    ])
+    port = LayeredCatalogPort(loader)
+    a, b = port.view("alpha"), port.view("beta")
+    assert a.digest != b.digest
+    transport = Transport()
+
+    def reopen():
+        config = make_config(**{"core.data_dir": str(tmp_path), "prompt.injection": "layered",
+                                "llm.provider": "module", "llm.fallback_to_builtin": False})
+        app = SimpleNamespace(config=config, skill_loader=loader,
+                              registry=registry_of(chat_manifest()), module_caller=transport)
+        install(app)
+        return app.session
+
+    log = reopen()
+    sid = log.create_session().id
+    snapshots = [Message(new_id(), sid, "user", info.text) for info in [a, b] * 15]
+    assert sum(len(m.content.encode()) for m in snapshots) > MAX_TOOL_CALL_PLAINTEXT
+    log.store.append(sid, snapshots, [])
+    await log.close()
+    log = reopen()
+    try:
+        for i, topic in enumerate(("beta", "alpha", "beta", "retire", "still empty")):
+            if topic == "retire":
+                entries.clear()
+            turn, _ = await log.submit(sid, [{"type": "text", "text": topic}], str(i))
+            await log.wait_idle(sid)
+            assert log.store.find_turn(sid, turn.id).state is TurnState.COMPLETED
+            assert len(transport.requests) == i + 1
+            sent = transport.requests[-1]
+            catalogs = [m["content"] for m in sent if is_catalog_message(m.get("content"))]
+            assert catalogs[-1] == port.view(topic).text
+            assert len(catalogs) < len(snapshots)
+            assert any(m["content"] == topic for m in sent)
+        assert list(log.store.load(sid).messages[:len(snapshots)]) == snapshots
+        changes = [e for e in log.store.read_since(sid, 0) if e.type == "turn.skill_catalog"]
+        assert [e.payload["empty"] for e in changes] == [False, False, True]
+    finally:
+        await log.close()

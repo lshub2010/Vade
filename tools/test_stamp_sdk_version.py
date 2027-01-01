@@ -1,7 +1,10 @@
 """Run with: python -m unittest discover -s tools -p test_stamp_sdk_version.py"""
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from stamp_sdk_version import sdk_version, stamp
 
@@ -55,6 +58,18 @@ class ReleaseSdkVersionTests(unittest.TestCase):
                 stamp(self.root, "v0.2.0-beta.1", PIN)
             self.assertEqual(before, [p.read_bytes() for p in (self.pyproject, self.init)])
 
+    def test_exact_stable_010_sdk(self):
+        from stamp_sdk_version import COORDINATED, release_pin
+        self.assertNotIn("v0.10.0", COORDINATED)  # no access to a beta promotion lane
+        pin = release_pin("v0.10.0")
+        self.assertEqual(pin, "==0.10.*")
+        self.assertEqual(stamp(self.root, "v0.10.0", pin), "0.10.0")
+        self.assertEqual(self.pyproject.read_text(), '[project]\nversion = "0.10.0"\n')
+        self.assertEqual(self.init.read_text(), '__version__ = "0.10.0"\n')
+        for tag in ("v0.10.0-beta", "v0.10.0-", "0.10.0", "v0.10.1", "v0.10.00", "v0.11.0"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                release_pin(tag)
+
 
 class CoordinatedReleaseTests(unittest.TestCase):
     SOURCE = '''[project]
@@ -104,9 +119,50 @@ core = ["vade-sdk[core]"]
                     stage_module(self.root, "v0.8.0-beta", module, sdk)
                 self.assertEqual(self.project.read_text(encoding="utf-8"), contents)
 
+    def test_stable_module_metadata_and_wrong_installed_sdk(self):
+        from stamp_sdk_version import stage_module
+        with self.assertRaises(ValueError):
+            stage_module(self.root, "v0.10.0", "echo", "0.8.0+b01")
+        self.assertEqual(self.project.read_text(), self.SOURCE)
+        stage_module(self.root, "v0.10.0", "echo", "0.10.0")
+        self.assertEqual(self.project.read_text(), self.SOURCE.replace("==0.2.*", "==0.10.0")
+                         .replace('version = "1.0.0"', 'version = "1.0.0+sdk0100"'))
+
+    def test_stable_lock_is_accepted_by_manual_ci(self):
+        from checkout_ci_module import parse
+        from stamp_sdk_version import STABLE_MODULE_SHAS
+        cmd = [sys.executable, str(Path(__file__).with_name("stamp_sdk_version.py").resolve()),
+               "--module-shas"]
+        raw = subprocess.check_output([*cmd, "v0.10.0"], cwd=self.root, text=True)
+        self.assertEqual(parse(raw), STABLE_MODULE_SHAS)
+        self.assertNotEqual(subprocess.run([*cmd, "v0.10.1"], cwd=self.root, capture_output=True).returncode, 0)
+
+    def test_stable_source_must_be_clean_and_pinned(self):
+        from stamp_sdk_version import STABLE_MODULE_SHAS, verify_stable_source
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+
+        git("init", "-q")
+        git("add", "pyproject.toml")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "commit", "--no-gpg-sign", "-qm", "fixture")
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            verify_stable_source(self.root, "echo")
+        with patch.dict(STABLE_MODULE_SHAS, echo=git("rev-parse", "HEAD")):
+            verify_stable_source(self.root, "echo")
+            with self.assertRaisesRegex(ValueError, "unexpected"):
+                verify_stable_source(self.root, "unknown")
+            extra = self.root / "extra.py"
+            extra.write_text("pass")
+            with self.assertRaisesRegex(ValueError, "dirty"):
+                verify_stable_source(self.root, "echo")
+            extra.unlink()
+            self.project.write_text(self.SOURCE + "\n# changed\n")
+            with self.assertRaisesRegex(ValueError, "dirty"):
+                verify_stable_source(self.root, "echo")
+
     def test_old_release_tag_need_not_contain_the_helper(self):
-        import subprocess
-        import sys
         helper = Path(__file__).with_name("stamp_sdk_version.py").resolve()
         sdk = self.root / "sdk" / "python"
         (sdk / "vade_sdk").mkdir(parents=True)

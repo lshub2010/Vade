@@ -226,7 +226,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertIn("symlinked", denied.stderr)
 
     @unittest.skipUnless(sys.platform == "linux", "the tarball packager targets Linux")
-    def test_beta_archive_has_matching_runtime_versions_without_editing_sources(self):
+    def test_release_archive_has_matching_runtime_versions_without_editing_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for folder in ("core/vade", "sdk/python/vade_sdk", "protocol/core/python",
@@ -245,17 +245,24 @@ class DeploymentTests(unittest.TestCase):
             original = core.read_bytes()
             cmd = ["bash", str(ROOT / "tools/package_core.sh"), "0.8.0-beta",
                    "x86_64", "libvade_protocol.so", "out"]
-            sdk.write_text('__version__ = "0.1.0"')
+            for version, expected in (("0.8.0-beta", "0.8.0+b00"), ("0.8.0-beta.1", "0.8.0+b01"),
+                                      ("0.10.0", "0.10.0")):
+                with self.subTest(version=version):
+                    cmd[2] = version
+                    sdk.write_text('__version__ = "0.1.0"')
+                    self.assertNotEqual(subprocess.run(cmd, cwd=root, capture_output=True).returncode, 0)
+                    sdk.write_text(f'__version__ = "{expected}"')
+                    result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+                    with tarfile.open(root / result.stdout.strip()) as package:
+                        prefix = f"vade-core-{version}-linux-x86_64/"
+                        self.assertIn(f'__version__ = "{version}"'.encode(),
+                                      package.extractfile(prefix + "core/vade/__init__.py").read())
+                        self.assertEqual(package.extractfile(prefix + "sdk/python/vade_sdk/__init__.py").read(),
+                                         sdk.read_bytes())
+                    self.assertEqual(core.read_bytes(), original)
+            cmd[2] = "0.10.1"
             self.assertNotEqual(subprocess.run(cmd, cwd=root, capture_output=True).returncode, 0)
-            sdk.write_text('__version__ = "0.8.0+b00"')
-            result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
-            with tarfile.open(root / result.stdout.strip()) as package:
-                prefix = "vade-core-0.8.0-beta-linux-x86_64/"
-                self.assertIn(b'__version__ = "0.8.0-beta"',
-                              package.extractfile(prefix + "core/vade/__init__.py").read())
-                self.assertEqual(package.extractfile(prefix + "sdk/python/vade_sdk/__init__.py").read(),
-                                 sdk.read_bytes())
-            self.assertEqual(core.read_bytes(), original)
+            cmd[2] = "0.10.0"
             core.write_bytes(original + b'__version__ = "wrong"')
             self.assertNotEqual(subprocess.run(cmd, cwd=root, capture_output=True).returncode, 0)
 

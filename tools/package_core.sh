@@ -15,6 +15,8 @@ case "$VERSION" in
   0.8.0-beta) sdk_version=0.8.0+b00 ;;
   0.8.0-beta.1) sdk_version=0.8.0+b01 ;;
   0.8.*) echo "package_core: unreviewed 0.8 release" >&2; exit 1 ;;
+  0.10.0) sdk_version=0.10.0 ;;
+  0.10.*) echo "package_core: unreviewed 0.10 release" >&2; exit 1 ;;
   *) sdk_version= ;;
 esac
 

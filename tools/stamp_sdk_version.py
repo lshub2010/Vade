@@ -1,7 +1,9 @@
 """Stamp the SDK in the current release checkout, before either packaging job."""
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,10 +20,37 @@ COORDINATED = {
     NUMBERED_BETA: ("0.8.0+b01", "1.0.0+sdk080b01"),
 }
 BASELINE = frozenset({"echo", "fs", "shell", "web", "model", "memory", "mcp-bridge"})
+# Keep the stable pair out of COORDINATED, which grants beta promotion access.
+# The release workflow checks out only this file alongside each source clone.
+STABLE_TAG = "v0.10.0"
+RELEASE_PAIRS = {**COORDINATED, STABLE_TAG: ("0.10.0", "1.0.0+sdk0100")}
+STABLE_MODULE_SHAS = {
+    "echo": "187ce3b7188aef07ba1c9aead77b4214e7bac181",
+    "fs": "882889ca135d3a9cbab2c5875ce12b434c6a9b48",
+    "mcp-bridge": "8f73beb325651784528136d10ed3ace519de3f2d",
+    "memory": "c14c2f076452b0cbe0f744c5606f84028c758767",
+    "model": "39126f8b6c987486e63095637637045da2d40ede",
+    "shell": "7679399fb6cc4833357cc872a7b558d8fca7dae4",
+    "web": "b483a29553d2e7cd2585fd975783862c484b4a0f",
+}
+
+
+def verify_stable_source(root: Path, module: str) -> None:
+    """Check the exact input before changing metadata in a disposable clone."""
+    if module not in BASELINE or STABLE_MODULE_SHAS.keys() != BASELINE:
+        raise ValueError("unexpected stable module set")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if head != STABLE_MODULE_SHAS[module]:
+        raise ValueError(f"unreviewed {module} commit for {STABLE_TAG}")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all",
+                                "--ignored"], cwd=root):
+        raise ValueError(f"dirty {module} source for {STABLE_TAG}")
 
 
 def release_pin(tag: str) -> str:
-    pin = "==0.8.*" if tag in COORDINATED else "==0.2.*"
+    pin = "==0.2.*"
+    if tag in RELEASE_PAIRS:
+        pin = f"=={RELEASE_PAIRS[tag][0].rsplit('.', 1)[0]}.*"
     sdk_version(tag, pin)
     return pin
 
@@ -33,6 +62,8 @@ def sdk_version(tag: str, module_pin: str) -> str:
         raise ValueError("expected a release tag with a numeric major.minor.patch")
     if base.startswith("0.8.") and tag not in COORDINATED:
         raise ValueError("unreviewed coordinated SDK tag")
+    if base.startswith("0.10.") and tag != STABLE_TAG:
+        raise ValueError("unreviewed stable SDK tag")
     if module_pin != f"=={base.rsplit('.', 1)[0]}.*":
         raise ValueError(f"{base} does not match the module pin {module_pin}")
     # A PEP 440 local version, not a prerelease, satisfies the modules' ==0.2.*.
@@ -78,9 +109,9 @@ def stage_module(root: Path, tag: str, module: str, installed_sdk: str) -> None:
     expected = sdk_version(tag, release_pin(tag))
     if module not in BASELINE or installed_sdk != expected:
         raise ValueError("unexpected module or SDK artifact")
-    if tag not in COORDINATED:
+    if tag not in RELEASE_PAIRS:
         return
-    sdk, module_version = COORDINATED[tag]
+    sdk, module_version = RELEASE_PAIRS[tag]
     import tomllib  # release runner uses Python 3.12
     path = root / "pyproject.toml"
     if path.is_symlink() or not path.is_file():
@@ -110,13 +141,20 @@ def stage_module(root: Path, tag: str, module: str, installed_sdk: str) -> None:
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--pin":
         print(release_pin(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--module-shas":
+        if sys.argv[2] != STABLE_TAG:
+            raise SystemExit("no stable module lock for this tag")
+        print(json.dumps(STABLE_MODULE_SHAS, sort_keys=True, separators=(",", ":")))
     elif len(sys.argv) == 5 and sys.argv[1] == "--stage-module":
         import importlib.metadata
         if sys.argv[4] != "--disposable-clone":
             raise SystemExit("module staging requires a disposable clone")
+        if sys.argv[2] == STABLE_TAG:
+            verify_stable_source(Path.cwd(), sys.argv[3])
         stage_module(Path.cwd(), sys.argv[2], sys.argv[3], importlib.metadata.version("vade-sdk"))
     elif len(sys.argv) == 3:
         print(stamp(Path.cwd(), sys.argv[1], sys.argv[2]))
     else:
         raise SystemExit("usage: stamp_sdk_version.py RELEASE_TAG MODULE_PIN | "
-                         "--pin RELEASE_TAG | --stage-module RELEASE_TAG MODULE --disposable-clone")
+                         "--pin RELEASE_TAG | --module-shas RELEASE_TAG | "
+                         "--stage-module RELEASE_TAG MODULE --disposable-clone")

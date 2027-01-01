@@ -215,6 +215,25 @@ class UpstreamState:
             return list(self.requests), dict(self.tools), self.problem
 
 
+def _paired_tools(messages: list[dict[str, Any]]) -> bool:
+    """Reject dangling results and unfinished batches like a strict upstream."""
+    pending: set[str] = set()
+    for message in messages:
+        if message["role"] == "tool":
+            result_id = message.get("tool_call_id")
+            if result_id not in pending:
+                return False
+            pending.remove(result_id)
+        elif pending:
+            return False
+        elif message.get("tool_calls"):
+            ids = [call.get("id") for call in message["tool_calls"]]
+            pending = set(ids)
+            if message["role"] != "assistant" or not all(ids) or len(pending) != len(ids):
+                return False
+    return not pending
+
+
 class FakeOpenAIHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "T3FakeUpstream/1.0"
@@ -247,6 +266,10 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
 
         calls = self.state.record(body)
         messages = body.get("messages") or []
+        if not _paired_tools(messages):
+            self.state.fail("unpaired tool history")
+            self._send(400, {"error": {"type": "bad_request", "message": "unpaired tool history"}})
+            return
         tool_messages = [m for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
 
         if tool_messages or not calls:
@@ -418,6 +441,7 @@ async def _history_cases(app, state: UpstreamState, prefix_count: int, approve, 
         check(f"{count} messages then one Echo pair", problem is None and len(actual) == 2
               and actual[0] == count and actual[1] <= 200,
               f"messages={actual} problem={problem}")
+        expected_pair = requests[1]["messages"][-2:] if len(requests) == 2 else []
         if len(requests) == 2:
             first, second = (r["messages"] for r in requests)
             if count + 2 == 200:
@@ -440,12 +464,16 @@ async def _history_cases(app, state: UpstreamState, prefix_count: int, approve, 
         state.begin_case(())
         await app.session.submit(sid, [{"type": "text", "text": "next"}], "next")
         await app.session.wait_idle(sid, timeout=30)
-        requests, _, _ = state.snapshot()
+        requests, _, problem = state.snapshot()
         saved = app.session_store.load(sid)
-        check("same over-limit session can continue",
-              len(requests) == 1 and len(requests[0]["messages"]) <= 200
-              and requests[0]["messages"][-1]["content"] == "next"
-              and saved.turns[-1].state.value == "completed" and saved.messages[-1].content == FINAL_TEXT)
+        followup = requests[0]["messages"] if len(requests) == 1 else []
+        check("follow-up preserves the Echo pair with no replay",
+              problem is None and 4 <= len(followup) <= 200
+              and followup[-1]["content"] == "next"
+              and followup[-4:-2] == expected_pair
+              and saved.turns[-1].state.value == "completed" and saved.messages[-1].content == FINAL_TEXT
+              and [e.type for e in app.session_store.read_since(sid, 0)
+                   if e.type in ("turn.tool_call", "turn.tool_result")] == trace, problem or "")
 
 
 async def _attachment_case(app, state: UpstreamState, check) -> None:

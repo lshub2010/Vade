@@ -373,6 +373,11 @@ class LoopEngine:
             if not calls:
                 break
 
+            # Allocate any missing ID once, before recording the assistant.
+            # The live request, persisted call, approval and result must agree.
+            for index, call in calls.items():
+                if not call["id"]:
+                    call["id"] = f"call-{turn.id[:8]}-{step}-{index}"
             assistant = Message(
                 id=new_id(), session_id=turn.session_id, turn_id=turn.id,
                 role="assistant", content=text,
@@ -385,7 +390,7 @@ class LoopEngine:
             first = True
             for index in sorted(calls):
                 call = calls[index]
-                call_id = call["id"] or f"call-{turn.id[:8]}-{step}-{index}"
+                call_id = call["id"]
                 name = call["name"]
                 args = _parse_args(call["arguments"])
                 entry = snapshot.get(name)

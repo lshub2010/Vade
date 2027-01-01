@@ -216,13 +216,16 @@ CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent
     ON subagent_runs(parent_session_id, created_at);
 """
 
-#: RFC-0006 §9.1 rows 12: appended columns, applied to pre-existing databases.
-#: The three ALTERs per table are additive; SQLite has no `ADD COLUMN IF NOT
+#: Appended columns, applied to new and pre-existing databases.
+#: The ALTERs are additive; SQLite has no `ADD COLUMN IF NOT
 #: EXISTS`, so the presence check happens in `_ensure_columns`.
 _APPENDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "messages": (
         ("partial", "INTEGER NOT NULL DEFAULT 0"),
         ("superseded_by", "TEXT"),
+        # Model-only function calls. turns.tool_calls holds audit summaries,
+        # which cannot reproduce the original IDs, argument strings or batches.
+        ("tool_calls", "TEXT"),
     ),
     "turns": (
         ("root_turn_id", "TEXT"),
@@ -277,6 +280,27 @@ def _parts_json(message: Message) -> str | None:
     return json.dumps([dict(p) for p in message.parts], ensure_ascii=False)
 
 
+def _stored_calls(raw: str | None) -> tuple[dict[str, Any], ...]:
+    """Read a complete assistant batch or leave it unpaired for prompt filtering."""
+    if not raw:
+        return ()
+    try:
+        calls = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return ()
+    if not isinstance(calls, list):
+        return ()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            return ()
+        fn = call.get("function")
+        if (not isinstance(call.get("id"), str) or not call["id"]
+                or not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]
+                or not isinstance(fn.get("arguments"), str)):
+            return ()
+    return tuple(calls)
+
+
 def _message_from_row(row: sqlite3.Row) -> Message:
     """Decode one row, tolerating a database that predates `parts`.
 
@@ -303,6 +327,7 @@ def _message_from_row(row: sqlite3.Row) -> Message:
         partial=bool(row["partial"]) if "partial" in columns else False,
         superseded_by=row["superseded_by"] if "superseded_by" in columns else None,
         parts=parts,
+        tool_calls=_stored_calls(row["tool_calls"]) if "tool_calls" in columns else (),
     )
 
 
@@ -1007,13 +1032,14 @@ class SQLiteStore(SessionStore):
         if msgs:
             conn.executemany(
                 "INSERT INTO messages(id, session_id, turn_id, role, content, seq, name,"
-                " tool_call_id, created_at, partial, superseded_by, parts)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                " tool_call_id, created_at, partial, superseded_by, parts, tool_calls)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     (m.id, m.session_id, m.turn_id, m.role, m.content,
                      m.seq if message_seq is None else message_seq,
                      m.name, m.tool_call_id, m.created_at, int(bool(m.partial)),
-                     m.superseded_by, _parts_json(m))
+                     m.superseded_by, _parts_json(m),
+                     json.dumps(m.tool_calls, ensure_ascii=False) if m.tool_calls else None)
                     for m in msgs
                 ],
             )

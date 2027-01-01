@@ -24,6 +24,20 @@ __all__ = ["ModuleLLMProvider", "to_deltas"]
 MODEL_TOOL = "chat"
 
 
+def _module_message(message: Mapping[str, Any]) -> dict[str, Any]:
+    """M6 v1 accepts strings. RFC-0004 file hints are already text blocks."""
+    payload = dict(message)
+    blocks = payload.get("content")
+    # Convert the whole text projection or leave it untouched. Never discard
+    # real image blocks, stringify arbitrary input or mutate the session view.
+    if isinstance(blocks, (list, tuple)) and blocks and all(
+        isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        for block in blocks
+    ):
+        payload["content"] = "\n".join(block["text"] for block in blocks)
+    return payload
+
+
 def _serves(manifest: Any, model: str | None) -> bool:
     """Apply the same model constraint at provider selection and dispatch."""
     tools = getattr(manifest, "tools", None)
@@ -117,7 +131,7 @@ class ModuleLLMProvider:
                 return
             raise VadeError("UNAVAILABLE", "no model module is online")
 
-        args: dict[str, Any] = {"messages": [dict(m) for m in messages]}
+        args: dict[str, Any] = {"messages": [_module_message(m) for m in messages]}
         _, _, chosen = (model or "").partition("/")
         if chosen and chosen != "*":
             # §4.3: `/<module>/*` means "the module's own default", so the

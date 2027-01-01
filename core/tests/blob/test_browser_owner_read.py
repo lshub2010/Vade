@@ -21,11 +21,11 @@ TOKEN = "local-cookie-owner-test"
 FULL = b"owned retained synthetic attachment\n"
 
 
-def upload(env, *, image=False, downgraded=False):
+def upload(env, *, image=False, downgraded=False, file_mime="text/html"):
     # Exercise the existing real cookie upload path to assign ownership.
     body = png() if image or downgraded else FULL
     digest = hashlib.sha256(body).hexdigest()
-    mime = "image/png" if image or downgraded else "text/html"
+    mime = "image/png" if image or downgraded else file_mime
     payload = {"kind": "image" if image else "file", "mime": mime, "name": "saved.png" if image or downgraded else "saved.txt",
                "sha256": digest, "size": len(body)}
     if image or downgraded:
@@ -45,6 +45,68 @@ def read(env, file_id, *, variant="stored", headers=None):
     if headers is None:
         headers = cookie_headers(env, token=TOKEN, device=OWNER)
     return env.client.post(PATH, headers=headers, body=json.dumps({"file_id": file_id, "variant": variant}).encode())
+
+
+@pytest.mark.parametrize("old_failure", [False, True], ids=["new-turn", "reopen-failed-turn"])
+def test_text_attachment_and_followup_reach_string_only_model(tmp_path, env, old_failure):
+    from types import SimpleNamespace
+
+    from vade.session import install
+    from vade.session.models import TurnState
+    from ..model.helpers import chat_manifest, make_config, registry_of
+
+    fid, body = upload(env, file_mime="text/plain")
+    parts = [{"type": "text", "text": "附件"},
+             {"type": "file", "file_id": fid, "mime": "text/plain", "name": "saved.txt", "size": len(body)},
+             {"type": "text", "text": "请确认"}]
+    hint = "附件\n[file: saved.txt · text/plain]\n请确认"
+    requests = []
+
+    async def chat(target, method, params, deadline_ms):
+        messages = params["args"]["messages"]
+        requests.append([m["content"] for m in messages if m["role"] == "user"])
+        # Simulate the original module refusal to seed a persisted failed turn.
+        if (old_failure and len(requests) == 1) or any(
+            m.get("content") is not None and not isinstance(m["content"], str) for m in messages
+        ):
+            return {"ok": False, "error": {"code": "INVALID_ARGUMENT", "message": "expected text"}}
+        return {"ok": True, "result": {"message": {"content": "ok"}}}
+
+    def open_log():
+        config = make_config(**{"core.data_dir": str(tmp_path / "core"), "llm.provider": "module",
+                                "llm.fallback_to_builtin": False})
+        app = SimpleNamespace(config=config, blob=env.service, registry=registry_of(chat_manifest()),
+                              module_caller=SimpleNamespace(call=chat))
+        install(app)
+        return app.session
+
+    async def scenario():
+        log = open_log()
+        try:
+            sid = log.create_session().id
+            first, _ = await log.submit(sid, parts, "first", device_id=OWNER)
+            await log.wait_idle(sid)
+            row = log.store.find_turn(sid, first.id)
+            if old_failure:
+                assert row.state is TurnState.FAILED and row.error_code == "INVALID_ARGUMENT"
+                await log.close()
+                log = open_log()
+            else:
+                assert row.state is TurnState.COMPLETED
+                assert requests == [[hint]]
+            second, _ = await log.submit(sid, [{"type": "text", "text": "继续"}], "next", device_id=OWNER)
+            await log.wait_idle(sid)
+            assert log.store.find_turn(sid, second.id).state is TurnState.COMPLETED
+            assert requests[1:] == [[hint, "继续"]]
+            assert log.store.load(sid).messages[0].wire_parts() == parts
+            assert log.snapshot(sid)["messages"][0]["parts"] == parts
+        finally:
+            await log.close()
+
+    asyncio.run(scenario())
+    assert env.service.store.get_blob(fid).pinned
+    assert read(env, fid).body == body
+    assert read(env, fid, headers=cookie_headers(env, device=OTHER)).status == 404
 
 
 def test_capability_is_explicit_scoped_and_not_authentication(env):

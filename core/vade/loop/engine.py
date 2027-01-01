@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 
 from ..errors import VadeError
+from ..llm.base import MessageRetention
 from ..router.dispatch import Router, ToolCallResult, digest_args
 from ..session.limits import content_text
 from ..session.models import Message, Turn, new_id, now_ms
@@ -288,12 +289,7 @@ class LoopEngine:
                 return True
             return layered and self._catalog_keeper(message)
 
-        fitted = self.context.fit(
-            history, ctx_tokens=self.config.ctx_tokens, current_turn_id=turn.id,
-            protect=protect,
-        )
-        messages: list[dict[str, Any]] = [m.to_llm() for m in system_messages]
-        messages.extend(m.to_llm() for m in fitted)
+        prefix_tokens = self.context.tokens(system_messages)
 
         # One frozen tool surface per turn: module snapshot + built-in tools,
         # in that order (the snapshot is per-turn; built-ins are static).
@@ -324,8 +320,14 @@ class LoopEngine:
                 # RFC-0008 §14: core-owned tools are appended after the frozen
                 # module table, so their position never shifts a module entry.
                 tools.extend(self.builtins.schemas())
-            stream = self._chat(messages, tools, turn.model_id, attribution, getattr(turn, "reasoning_effort", None))
             try:
+                # Tool calls and results grow the request within a single turn.
+                # Refit only this local view, never the durable transcript.
+                history = self.context.fit(
+                    history, ctx_tokens=self.config.ctx_tokens, reserved_tokens=prefix_tokens,
+                    current_turn_id=turn.id, protect=protect,
+                )
+                stream = self._chat(system_messages, history, tools, turn, attribution, protect)
                 async for delta in stream:
                     # A provider whose `chat()` swallows the cancellation (or answers
                     # after the stream was cancelled) must not append a delta to a
@@ -375,7 +377,7 @@ class LoopEngine:
                 role="assistant", content=text,
                 tool_calls=tuple(_openai_call(c) for _, c in sorted(calls.items())),
             )
-            messages.append(assistant.to_llm())
+            history.append(assistant)
             # RFC-0006 §5.3: one id per assistant model step. It means "same
             # batch", never "parallel" — v1 awaits these calls one by one.
             batch_id = "bat_" + new_id()[:16]
@@ -438,7 +440,7 @@ class LoopEngine:
                          "result_ref": _result_ref(tool_message)},
                         messages=[tool_message],
                     )
-                    messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": message})
+                    history.append(tool_message)
                     recorded.append({"tool": name, "args_digest": digest_args(args), "ok": False})
                     continue
 
@@ -461,10 +463,10 @@ class LoopEngine:
                              "session_id": turn.session_id,
                              **_approval_attribution(turn)},
                         )
-                    messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": message})
                     tool_message = Message(id=new_id(), session_id=turn.session_id,
                                            turn_id=turn.id, role="tool", name=name,
                                            tool_call_id=call_id, content=message)
+                    history.append(tool_message)
                     await self._turn_emit(
                         turn, "turn.tool_result",
                         {"turn_id": turn.id, "call_id": call_id, "ok": False,
@@ -528,7 +530,7 @@ class LoopEngine:
                 await self._turn_emit(
                     turn, "turn.tool_result", payload, messages=[tool_message],
                 )
-                messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": tool_content})
+                history.append(tool_message)
                 if (self._result_observer is not None and builtin is None and core_tool is None
                         and result.ok is True and getattr(result, "observed_connection", None)):
                     try:
@@ -783,11 +785,12 @@ class LoopEngine:
 
     def _chat(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        prefix: Sequence[Message],
+        history: Sequence[Message],
         tools: Sequence[Mapping[str, Any]],
-        model_id: str | None,
+        turn: Turn,
         attribution: dict[str, Any],
-        reasoning_effort: str | None = None,
+        protect: Callable[[Message], bool],
     ) -> AsyncIterator[Any]:
         """One provider call, with the RFC-0005 append applied by capability.
 
@@ -805,14 +808,27 @@ class LoopEngine:
             params = {}
         kwargs: dict[str, Any] = {"tools": tools, "stream": True}
         if "model" in params:
-            kwargs["model"] = model_id
+            kwargs["model"] = turn.model_id
         if "attribution" in params:
             kwargs["attribution"] = attribution
+        if "message_retention" in params:
+            # IDs and turn ownership would be lost after to_llm(). Keep them
+            # local, including user-role sections of a layered prompt.
+            cfg = self.context.config
+            required = set(range(len(prefix)))
+            preferred = set()
+            for i, message in enumerate(history):
+                if message.turn_id == turn.id or protect(message):
+                    required.add(len(prefix) + i)
+                elif i < cfg.protect_first_n or i >= len(history) - cfg.protect_last_n:
+                    preferred.add(len(prefix) + i)
+            kwargs["message_retention"] = MessageRetention(frozenset(required), frozenset(preferred))
+        reasoning_effort = getattr(turn, "reasoning_effort", None)
         if reasoning_effort is not None:
             if "reasoning_effort" not in params:
                 raise VadeError("UNAVAILABLE", "provider cannot apply the selected reasoning effort")
             kwargs["reasoning_effort"] = reasoning_effort
-        return fn(messages, **kwargs)
+        return fn([m.to_llm() for m in (*prefix, *history)], **kwargs)
 
     def _audit_llm_call(
         self,

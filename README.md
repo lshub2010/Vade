@@ -97,8 +97,7 @@ permission to import a module’s implementation.
 | [mcp-bridge](https://github.com/lshub2010/Vade-module-mcp-bridge) | Dynamic tools from configured stdio or HTTP upstreams; unknown risk defaults to high |
 
 1. Use the module’s own checkout, virtual environment and tests. Install a verified
-   SDK wheel compatible with its `pyproject.toml`. The SDK’s source placeholder is
-   not the release version. Check `--check` and the module's standalone examples
+   SDK wheel compatible with its `pyproject.toml`. Check that the source, wheel and runtime versions agree. Check `--check` and the module's standalone examples
    before attempting a real connection. Standalone calls do not go through Core approval.
 2. Connected modules require the C-01 binding, their own persistent identity, a
    matching Core allowlist entry and the verified Core Noise public key. The original

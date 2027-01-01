@@ -241,14 +241,16 @@ class DeploymentTests(unittest.TestCase):
                 (root / item).write_bytes(b"fixture")
             core = root / "core/vade/__init__.py"
             sdk = root / "sdk/python/vade_sdk/__init__.py"
-            core.write_bytes((ROOT / "core/vade/__init__.py").read_bytes())
-            original = core.read_bytes()
+            stable_source = (ROOT / "core/vade/__init__.py").read_bytes()
             cmd = ["bash", str(ROOT / "tools/package_core.sh"), "0.8.0-beta",
                    "x86_64", "libvade_protocol.so", "out"]
             for version, expected in (("0.8.0-beta", "0.8.0+b00"), ("0.8.0-beta.1", "0.8.0+b01"),
                                       ("0.10.0", "0.10.0")):
                 with self.subTest(version=version):
                     cmd[2] = version
+                    original = (stable_source if version == "0.10.0" else
+                                stable_source.replace(b'"0.10.0"', b'"0.2.0-beta.1"'))
+                    core.write_bytes(original)
                     sdk.write_text('__version__ = "0.1.0"')
                     self.assertNotEqual(subprocess.run(cmd, cwd=root, capture_output=True).returncode, 0)
                     sdk.write_text(f'__version__ = "{expected}"')

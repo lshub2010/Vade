@@ -51,7 +51,7 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 for rel, before, after in (
-    ("core/vade/__init__.py", "0.2.0-beta.1", sys.argv[2]),
+    ("core/vade/__init__.py", "0.10.0" if sys.argv[2] == "0.10.0" else "0.2.0-beta.1", sys.argv[2]),
     ("sdk/python/vade_sdk/__init__.py", sys.argv[3], sys.argv[3]),
 ):
     path = root / rel

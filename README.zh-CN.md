@@ -86,7 +86,7 @@ PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --config core.to
 | [mcp-bridge](https://github.com/lshub2010/Vade-module-mcp-bridge) | 按配置桥接 stdio / HTTP 上游工具；未知风险按高风险处理 |
 
 1. 每个模块使用独立源码、虚拟环境和测试。安装经过校验且符合本模块 `pyproject.toml` 约束的 SDK wheel。
-   SDK 源码占位版本不是发行版本。先跑 `--check` 和模块文档中的独立示例。独立调用不经过 Core 审批。
+   核对 SDK 源码、发行包和运行时版本一致。先跑 `--check` 和模块文档中的独立示例。独立调用不经过 Core 审批。
 2. 联机需配套的 C-01 绑定、独立持久化身份、Core 白名单登记及核实过的 Core Noise 公钥。
    原始 `v0.2.0-beta.1` SDK 需预先登记；可选模块邀请需 Core 与 SDK 同时支持，见[部署指南 §9](docs/DEPLOYMENT.zh-CN.md)。
 3. 记忆演进默认关闭。需本地明确启用、SDK 支持并获授相应事件订阅。依赖模型的路径还要在模块侧单独配置模型。

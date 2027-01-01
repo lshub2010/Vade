@@ -25,13 +25,13 @@ BASELINE = frozenset({"echo", "fs", "shell", "web", "model", "memory", "mcp-brid
 STABLE_TAG = "v0.10.0"
 RELEASE_PAIRS = {**COORDINATED, STABLE_TAG: ("0.10.0", "1.0.0+sdk0100")}
 STABLE_MODULE_SHAS = {
-    "echo": "187ce3b7188aef07ba1c9aead77b4214e7bac181",
-    "fs": "882889ca135d3a9cbab2c5875ce12b434c6a9b48",
-    "mcp-bridge": "8f73beb325651784528136d10ed3ace519de3f2d",
-    "memory": "c14c2f076452b0cbe0f744c5606f84028c758767",
-    "model": "39126f8b6c987486e63095637637045da2d40ede",
-    "shell": "7679399fb6cc4833357cc872a7b558d8fca7dae4",
-    "web": "b483a29553d2e7cd2585fd975783862c484b4a0f",
+    "echo": "3e319c42648bf921283477b0da7923847596afc1",
+    "fs": "1f9f01a874f03867a2a37b28cf807573be45be13",
+    "mcp-bridge": "7b0da4d39a2d3eb439323e2b6a6b53f8937749ff",
+    "memory": "f01763e8f5e53eb3d67b4bdf026b2a93fe8e8981",
+    "model": "5666fde7d203060357e20890c96c679fe476808a",
+    "shell": "3ae1510efbba26ce345bba4f8d217dad2d804563",
+    "web": "910f9119c27583835a1dfecef56e3b60f280b6ea",
 }
 
 
@@ -86,12 +86,15 @@ def stamp(root: Path, tag: str, module_pin: str) -> str:
                       (sdk / "vade_sdk" / "__init__.py", "__version__")):
         source = path.read_text(encoding="utf-8")
         matches = re.findall(rf"^{key}\s*=.*$", source, flags=re.MULTILINE)
-        literal = f'{key} = "0.1.0"'
+        before = version if tag == STABLE_TAG else "0.1.0"
+        literal = f'{key} = "{before}"'
         if matches != [literal]:
             raise ValueError(f"expected exactly one {literal} in {path.name}")
         updates[path] = re.sub(rf"^{re.escape(literal)}$", f'{key} = "{version}"',
                                source, flags=re.MULTILINE)
     # Check both inputs before writing either; a stale placeholder must fail CI.
+    if tag == STABLE_TAG:
+        return version  # Stable source and installed SDK must be identical.
     for path, data in updates.items():
         path.write_text(data, encoding="utf-8")
         if path.read_text(encoding="utf-8") != data:
@@ -119,11 +122,16 @@ def stage_module(root: Path, tag: str, module: str, installed_sdk: str) -> None:
     source = path.read_text(encoding="utf-8")
     config = tomllib.loads(source)
     project = config.get("project", {})
+    stable = tag == STABLE_TAG
+    source_version = module_version if stable else "1.0.0"
+    source_pin = expected if stable else "0.2.*"
     if (expected != sdk or project.get("name") != module + "-module"
-            or project.get("version") != "1.0.0"
-            or project.get("dependencies") != ["vade-sdk==0.2.*"]
+            or project.get("version") != source_version
+            or project.get("dependencies") != [f"vade-sdk=={source_pin}"]
             or project.get("optional-dependencies", {}).get("core") != ["vade-sdk[core]"]):
         raise ValueError("unexpected module metadata, review source before staging")
+    if stable:
+        return
     staged = source
     for key, old, new in (("version", '"1.0.0"', f'"{module_version}"'),
                           ("dependencies", '["vade-sdk==0.2.*"]', f'["vade-sdk=={expected}"]')):

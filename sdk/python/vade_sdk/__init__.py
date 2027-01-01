@@ -20,5 +20,5 @@ from .spec import ToolSpec
 
 __all__ = ["ModuleApp", "ToolSpec", "ToolError", "run", "current_call_context"]
 
-#: Source placeholder. Stamped with the matching release by tools/stamp_sdk_version.py.
-__version__ = "0.1.0"
+#: Validated against the distribution metadata by tools/stamp_sdk_version.py.
+__version__ = "0.10.0"

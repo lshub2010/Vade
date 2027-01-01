@@ -63,6 +63,10 @@ class ReleaseSdkVersionTests(unittest.TestCase):
         self.assertNotIn("v0.10.0", COORDINATED)  # no access to a beta promotion lane
         pin = release_pin("v0.10.0")
         self.assertEqual(pin, "==0.10.*")
+        with self.assertRaises(ValueError):
+            stamp(self.root, "v0.10.0", pin)
+        for path in (self.pyproject, self.init):
+            path.write_text(path.read_text().replace("0.1.0", "0.10.0"))
         self.assertEqual(stamp(self.root, "v0.10.0", pin), "0.10.0")
         self.assertEqual(self.pyproject.read_text(), '[project]\nversion = "0.10.0"\n')
         self.assertEqual(self.init.read_text(), '__version__ = "0.10.0"\n')
@@ -124,9 +128,13 @@ core = ["vade-sdk[core]"]
         with self.assertRaises(ValueError):
             stage_module(self.root, "v0.10.0", "echo", "0.8.0+b01")
         self.assertEqual(self.project.read_text(), self.SOURCE)
+        with self.assertRaises(ValueError):
+            stage_module(self.root, "v0.10.0", "echo", "0.10.0")
+        stable = self.SOURCE.replace("==0.2.*", "==0.10.0").replace(
+            'version = "1.0.0"', 'version = "1.0.0+sdk0100"')
+        self.project.write_text(stable)
         stage_module(self.root, "v0.10.0", "echo", "0.10.0")
-        self.assertEqual(self.project.read_text(), self.SOURCE.replace("==0.2.*", "==0.10.0")
-                         .replace('version = "1.0.0"', 'version = "1.0.0+sdk0100"'))
+        self.assertEqual(self.project.read_text(), stable)
 
     def test_stable_lock_is_accepted_by_manual_ci(self):
         from checkout_ci_module import parse
@@ -181,7 +189,8 @@ core = ["vade-sdk[core]"]
         text = workflow.read_text(encoding="utf-8")
         self.assertEqual(text.count('ref: ${{ github.workflow_sha }}'), 3)
         self.assertEqual(text.count('sparse-checkout: tools/stamp_sdk_version.py'), 3)
-        self.assertEqual(text.count('ref: refs/tags/${{ env.RELEASE_TAG }}'), 3)
+        self.assertEqual(text.count('ref: refs/tags/${{ env.RELEASE_TAG }}'), 2)
+        self.assertIn("github.sha || format('refs/tags/{0}', env.RELEASE_TAG)", text)
         self.assertEqual(text.count('python "$STAMP_HELPER" --pin "$RELEASE_TAG"'), 2)
         self.assertNotIn('python tools/stamp_sdk_version.py', text)
         self.assertIn('--stage-module "$RELEASE_TAG" "${{ matrix.module }}" --disposable-clone', text)

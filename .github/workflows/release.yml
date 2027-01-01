@@ -20,6 +20,8 @@ on:
       # 不要收窄成 `v*`：那会连 `v1`、`vault` 这种 tag 一起触发。
       - "v*.*.*"
       - "v*.*.*-*"
+      # Tagging alone must not publish a stable build before the client is reviewed.
+      - "!v0.10.0"
       - "!v0.8.0-beta.1"
       - "!v0.8.0-beta"
   workflow_dispatch:
@@ -31,10 +33,10 @@ on:
 
       ci_run_id:
         type: string
-        description: "0.8 only: successful manual CI run for this Core + seven module SHAs"
+        description: "0.8 beta or 0.10.0: manual CI run for this Core + seven module SHAs"
       client_manifest_sha256:
         type: string
-        description: "0.8 only: SHA-256 of independently verified client manifest"
+        description: "0.8 beta or 0.10.0: SHA-256 of independently verified client manifest"
 
 permissions:
   actions: read
@@ -76,14 +78,15 @@ jobs:
           # Fail even if a manual caller uses a different target on its tag.
           case "${RELEASE_TAG,,}" in v0.8.0-beta.1|refs/tags/v0.8.0-beta.1) exit 1 ;; esac
           [[ "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta.1 ]]
-          if [[ "$RELEASE_TAG" != v0.8.0-beta ]]; then
+          if [[ "$RELEASE_TAG" != v0.8.0-beta && "$RELEASE_TAG" != v0.10.0 ]]; then
+            [[ "${GITHUB_REF,,}" != refs/tags/v0.10.0 ]]
             [[ "${RELEASE_TAG,,}" != v0.8.0-beta && "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta ]]
             exit 0
           fi
           test "$GITHUB_REPOSITORY" = lshub2010/Vade
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$GITHUB_REF" = refs/tags/v0.8.0-beta
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
           test "${{ github.workflow_sha }}" = "$GITHUB_SHA"
           [[ "$CI_RUN" =~ ^[1-9][0-9]*$ && "$CLIENT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" | jq -e --arg run "$CI_RUN" '
@@ -93,17 +96,20 @@ jobs:
             .status == "completed" and .conclusion == "success"'
 
       - uses: actions/checkout@v4
-        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        if: env.RELEASE_TAG == 'v0.8.0-beta' || env.RELEASE_TAG == 'v0.10.0'
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
-        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        if: env.RELEASE_TAG == 'v0.8.0-beta' || env.RELEASE_TAG == 'v0.10.0'
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.ci_run_id }}
           name: candidate-module-shas
           path: candidate-module-shas
+      - name: Require the exact stable Core and seven module revisions in manual CI
+        if: env.RELEASE_TAG == 'v0.10.0'
+        run: python3 tools/stable_release.py ci candidate-module-shas/module-shas.json "$GITHUB_SHA"
       - name: Verify the CI receipt and all seven tags before any build
         if: env.RELEASE_TAG == 'v0.8.0-beta'
         id: receipt
@@ -131,7 +137,7 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Check Core HEAD before installing or running any build tools
-        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        if: env.RELEASE_TAG == 'v0.8.0-beta' || env.RELEASE_TAG == 'v0.10.0'
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       # workflow_dispatch can rebuild an older tag without the stamp helper.
       # Execute the workflow revision's helper against the separate tag sources.
@@ -183,7 +189,7 @@ jobs:
           npm ci
           npm run build
       - name: Check the source tag did not move
-        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        if: env.RELEASE_TAG == 'v0.8.0-beta' || env.RELEASE_TAG == 'v0.10.0'
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Stamp the SDK sources in the Core archive
         run: |
@@ -214,7 +220,7 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Check Core HEAD before installing or running any build tools
-        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        if: env.RELEASE_TAG == 'v0.8.0-beta' || env.RELEASE_TAG == 'v0.10.0'
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       # workflow_dispatch can rebuild an older tag without the stamp helper.
       # Execute the workflow revision's helper against the separate tag sources.
@@ -230,7 +236,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check the source tag did not move
-        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        if: env.RELEASE_TAG == 'v0.8.0-beta' || env.RELEASE_TAG == 'v0.10.0'
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install build tooling
         run: python -m pip install -U pip build packaging
@@ -348,7 +354,7 @@ jobs:
           print("vade-sdk resolved to", md.version("vade-sdk"))
           ' "${{ matrix.module }}-module"
           /tmp/module-verify/bin/pip check
-          if [[ "$RELEASE_TAG" = v0.8.0-beta ]]; then
+          if [[ "$RELEASE_TAG" = v0.8.0-beta || "$RELEASE_TAG" = v0.10.0 ]]; then
             module="${{ matrix.module }}_module"
             if [[ "$module" = mcp-bridge_module ]]; then module=mcp_bridge; fi
             /tmp/module-verify/bin/python -m "$module" --check > installed.json
@@ -423,11 +429,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ env.RELEASE_TAG == 'v0.10.0' && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
+      - name: Verify all nine main branches, immutable inputs and the reviewed client
+        if: env.RELEASE_TAG == 'v0.10.0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWED: ${{ inputs.client_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 tools/stable_release.py publish dist/client "$GITHUB_SHA" "$REVIEWED"
+          matches=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.tag_name == "v0.10.0") | .id' | wc -l)
+          test "$matches" = 0
       - name: Resolve release notes
         id: notes
         run: |
@@ -481,6 +498,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
+          overwrite_files: ${{ env.RELEASE_TAG != 'v0.10.0' }}
           name: Vade ${{ env.RELEASE_TAG }}
           # 字符串 "true"/"false"：GitHub Actions 的 input 一律是字符串，
           # action 内部转布尔。不要写成 `== 'true'` 的表达式，那会把表达式

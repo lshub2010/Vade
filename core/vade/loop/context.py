@@ -162,19 +162,21 @@ class ContextBuilder:
         self.config = replace(self.config, threshold=threshold, target_ratio=target_ratio,
                               protect_last_n=protect_last_n)
 
-    def tokens(self, messages: Sequence[Message]) -> int:
-        total = 0
-        for message in messages:
-            total += self._count(message.content) + 4
-            for call in message.tool_calls:
-                total += self._count(str(call.get("function", {}).get("arguments", "")))
+    def _message_tokens(self, message: Message) -> int:
+        total = self._count(message.content) + 4
+        for call in message.tool_calls:
+            total += self._count(str(call.get("function", {}).get("arguments", "")))
         return total
+
+    def tokens(self, messages: Sequence[Message]) -> int:
+        return sum(self._message_tokens(message) for message in messages)
 
     def fit(
         self,
         messages: Sequence[Message],
         *,
         ctx_tokens: int | None = None,
+        reserved_tokens: int = 0,
         current_turn_id: str | None = None,
         protect: Callable[[Message], bool] | None = None,
     ) -> list[Message]:
@@ -194,11 +196,24 @@ class ContextBuilder:
         # re-enters the configuration surface between the three phases.
         cfg = self.config
         ctx = ctx_tokens or cfg.ctx_tokens
-        if self.tokens(messages) <= cfg.threshold * ctx:
+        # The assembled prefix consumes context too, but is outside the
+        # history windows (protect_first_n still refers to session rows).
+        threshold = cfg.threshold * ctx - reserved_tokens
+        target = cfg.target_ratio * ctx - reserved_tokens
+        costs = [self._message_tokens(message) for message in messages]
+        total = sum(costs)
+        if total <= threshold:
             return list(messages)
 
         keep = self._protected_indices(messages, current_turn_id, cfg=cfg, protect=protect)
         working = list(messages)
+
+        def replace_text(index: int, text: str) -> None:
+            nonlocal total
+            working[index] = _replace_content(working[index], text)
+            revised = self._message_tokens(working[index])
+            total += revised - costs[index]
+            costs[index] = revised
 
         # 1) prune old oversized tool results without calling a model
         if cfg.proactive_prune_tokens > 0 and self.blobs is not None:
@@ -208,32 +223,31 @@ class ContextBuilder:
                 if len(message.content) <= cfg.min_result_chars:
                     continue
                 blob_id = self.blobs.put(message.content)
-                working[index] = _replace_content(
-                    message, f"[pruned tool result blob_id={blob_id}] " + message.content[:200]
-                )
-                if self.tokens(working) <= cfg.threshold * ctx:
+                replace_text(index, f"[pruned tool result blob_id={blob_id}] " + message.content[:200])
+                if total <= threshold:
                     break
 
         # 2) earliest assistant text first
         for index, message in enumerate(working):
-            if self.tokens(working) <= cfg.target_ratio * ctx:
+            if total <= target:
                 return working
             if index in keep or message.role != "assistant" or message.tool_calls:
                 continue
-            working[index] = _replace_content(message, "[trimmed]")
+            replace_text(index, "[trimmed]")
 
-        # 3) drop whole oldest non-protected messages
+        # 3) Drop oldest batches in one pass. Keeping original indices avoids
+        # rescanning the entire transcript after every discarded message.
+        retained: list[Message] = []
         index = 0
-        while index < len(working) and self.tokens(working) > cfg.target_ratio * ctx:
-            if index in keep:
-                index += 1
-                continue
-            # A tighter tail must not leave a bare tool result in the next
-            # model request. A protected member protects the whole batch.
+        while index < len(working) and total > target:
             end = self._batch_end(working, index)
-            del working[index:end]
-            keep = {i - (end - index) if i >= end else i for i in keep}
-        return working
+            if index in keep:
+                retained.extend(working[index:end])
+            else:
+                total -= sum(costs[index:end])
+            index = end
+        retained.extend(working[index:])
+        return retained
 
     @staticmethod
     def _batch_end(messages: Sequence[Message], start: int) -> int:

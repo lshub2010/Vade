@@ -15,13 +15,15 @@ import uuid
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..errors import VadeError
-from ..router.dispatch import Router
-from .base import Delta, ToolCallDelta, flatten_usage
+from ..router.dispatch import MAX_DEADLINE_MS, MAX_TOOL_CALL_PLAINTEXT, Router
+from .base import Delta, MessageRetention, ToolCallDelta, flatten_usage
 
 __all__ = ["ModuleLLMProvider", "to_deltas"]
 
 #: M6's single tool; a candidate that does not declare it is not a model module.
 MODEL_TOOL = "chat"
+# M6 §四 limits the complete list, including the prompt and tool results.
+MAX_MESSAGES = 200
 
 
 def _module_message(message: Mapping[str, Any]) -> dict[str, Any]:
@@ -36,6 +38,53 @@ def _module_message(message: Mapping[str, Any]) -> dict[str, Any]:
     ):
         payload["content"] = "\n".join(block["text"] for block in blocks)
     return payload
+
+
+def _fit_request(args: dict[str, Any], call_id: str, retention: MessageRetention | None) -> None:
+    """Fit the private M6 request after rendering, without splitting tool batches.
+
+    The router's single-frame limit is tighter than M6's 64/512 KiB limits.
+    Count the full tools/call envelope using its JSON spacing and the widest
+    possible deadline. The router still independently enforces the frame cap.
+    """
+    rows = args["messages"]
+    params = {"call_id": call_id, "tool": MODEL_TOOL, "args": args, "deadline_ms": MAX_DEADLINE_MS}
+    size = len(json.dumps(params, ensure_ascii=False).encode("utf-8"))
+    count = len(rows)
+    if count <= MAX_MESSAGES and size <= MAX_TOOL_CALL_PLAINTEXT:
+        return
+
+    # Direct callers have no turn IDs. Keep the latest user input and all
+    # follow-up calls/results after it. The loop supplies exact indices for
+    # retries, skill reminders and the assembled prompt.
+    if retention is None:
+        last = next((i for i in reversed(range(count)) if rows[i]["role"] == "user"), count - 1)
+        retention = MessageRetention(frozenset(range(last, count)), frozenset())
+    ordinary, preferred = [], []
+    start = 0
+    while start < len(rows):
+        end = start + 1
+        if rows[start]["role"] == "assistant" and rows[start].get("tool_calls"):
+            while end < len(rows) and rows[end]["role"] == "tool":
+                end += 1
+        batch = range(start, end)
+        if rows[start]["role"] != "system" and retention.required.isdisjoint(batch):
+            queue = ordinary if retention.preferred.isdisjoint(batch) else preferred
+            queue.append(batch)
+        start = end
+
+    # The configured first/last windows are preferences when they alone
+    # exceed a hard provider limit. Drop oldest first within each tier.
+    removed: set[int] = set()
+    for batch in (*ordinary, *preferred):
+        removed.update(batch)
+        count -= len(batch)
+        # The two array brackets cost exactly one inter-message ", ".
+        size -= len(json.dumps(rows[batch.start:batch.stop], ensure_ascii=False).encode("utf-8"))
+        if count <= MAX_MESSAGES and size <= MAX_TOOL_CALL_PLAINTEXT:
+            args["messages"] = [row for i, row in enumerate(rows) if i not in removed]
+            return
+    raise VadeError("PAYLOAD_TOO_LARGE", "required model input exceeds the module request limits")
 
 
 def _serves(manifest: Any, model: str | None) -> bool:
@@ -113,6 +162,7 @@ class ModuleLLMProvider:
         stream: bool = True,
         model: str | None = None,
         attribution: dict[str, Any] | None = None,
+        message_retention: MessageRetention | None = None,
     ) -> AsyncIterator[Delta]:
         if model is not None and model.startswith("builtin/"):
             # The resolver picked the builtin: this adapter is only a facade in
@@ -140,13 +190,15 @@ class ModuleLLMProvider:
         if tools:
             args["tools"] = list(tools)
         args["temperature"] = self.temperature
+        call_id = f"llm-{uuid.uuid4().hex}"
+        _fit_request(args, call_id, message_retention)
         tool_id = f"{record.manifest.module_id}/{MODEL_TOOL}"
         # A model module is not session scoped: no `injects` on M6, so no ctx.
         # A pool can serve different models per instance. Recheck the live
         # manifest, then let Router balance the eligible peers and identify the
         # actual target for audit. Cancellation stays scoped to this call_id.
         result = await self.router.call(
-            tool_id, args, session_id="", call_id=f"llm-{uuid.uuid4().hex}", deadline_ms=self.timeout_ms,
+            tool_id, args, session_id="", call_id=call_id, deadline_ms=self.timeout_ms,
             manifest_filter=lambda manifest: _serves(manifest, model), attribution=attribution,
         )
         if not result.ok:

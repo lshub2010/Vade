@@ -135,6 +135,19 @@ def require_tls(host: str, cert: str | Path | None, key: str | Path | None = Non
 
 def _bind_hosts_overlap(left: str, right: str) -> bool:
     """Compare listener addresses offline, without resolving arbitrary DNS names."""
+    # data_bind already pins the data plane's localhost to IPv4. An unpinned
+    # localhost (notably on the admin plane) may bind both loopback addresses.
+    # Other addresses in 127/8 are distinct listeners.
+    left_local = left.lower().removesuffix(".") == "localhost"
+    right_local = right.lower().removesuffix(".") == "localhost"
+    if left_local or right_local:
+        if left_local and right_local:
+            return True
+        try:
+            addr = ipaddress.ip_address(right if left_local else left)
+        except ValueError:
+            return False
+        return addr.is_unspecified or str(addr) in ("127.0.0.1", "::1")
     try:
         a, b = ipaddress.ip_address(left), ipaddress.ip_address(right)
     except ValueError:

@@ -369,8 +369,11 @@ def test_reserved_admin_port_refused_before_state_io(tmp_path, before_lock, data
 @pytest.mark.parametrize(("data", "admin"), [
     ("[::1]:18443", "[0:0:0:0:0:0:0:1]:18443"),
     ("[0000:0000:0000:0000:0000:0000:0000:0001]:18443", "[::1]:18443"),
+    ("127.0.0.1:47161", "localhost:47161"),
+    ("localhost:47161", "127.0.0.1:47161"),
+    ("[::1]:47161", "localhost:47161"),
 ])
-def test_equivalent_ipv6_listeners_refused_before_state_io(tmp_path, before_lock, data, admin, capsys):
+def test_equivalent_listeners_refused_before_state_io(tmp_path, before_lock, data, admin, capsys):
     args = ["--config", _service_file(tmp_path), "--production", "--check-config",
             "--bind", data, "--admin-bind", admin]
     assert cli.main(args) == 2
@@ -385,6 +388,11 @@ def test_equivalent_ipv6_listeners_refused_before_state_io(tmp_path, before_lock
     ("[::1]:18443", "[0:0:0:0:0:0:0:1]:18444"),
     ("[::1]:0", "[0:0:0:0:0:0:0:1]:0"),
     ("127.0.0.1:18443", "[::1]:18443"),
+    # data_bind pins localhost to IPv4, so an explicit IPv6 admin bind is distinct.
+    ("localhost:47161", "[0:0:0:0:0:0:0:1]:47161"),
+    ("localhost:18443", "127.0.0.1:18444"),
+    ("127.0.0.2:18443", "localhost:18443"),
+    ("localhost:0", "127.0.0.1:0"),
 ])
 def test_distinct_or_ephemeral_listeners_allowed(tmp_path, before_lock, data, admin):
     assert cli.main(["--config", _service_file(tmp_path), "--production", "--check-config",

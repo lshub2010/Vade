@@ -155,6 +155,30 @@ def test_chat_falls_back_when_no_model_module_is_online():
     assert fallback.calls, "the fallback provider must actually run"
 
 
+@pytest.mark.asyncio
+async def test_module_flattens_only_text_blocks_without_changing_images_or_builtin_view():
+    from vade.session.models import Message
+
+    row = Message("m", "s", "user", "", parts=(
+        {"type": "quote", "text": "一\n二", "message_id": "a" * 32},
+        {"type": "image", "name": "x.png", "file_id": "image"},
+        {"type": "text", "text": "  说明  "},
+    ))
+    messages = [row.to_llm(), row.to_llm(images={"image": "data:image/png;base64,AA=="})]
+    original = json.loads(json.dumps(messages))
+    router = FakeRouter(_ok({}))
+    builtin = MockLLMProvider()
+    provider = ModuleLLMProvider(router, FakeRegistry([FakeRecord("m.chat")]), fallback=builtin)
+    _ = [d async for d in provider.chat(messages)]
+    assert router.calls[0]["args"]["messages"] == [
+        {"role": "user", "content": "> 一\n> 二\n[image: x.png]\n  说明  "},
+        original[1],
+    ]
+    assert messages == original
+    _ = [d async for d in provider.chat(messages, model="builtin/test")]
+    assert builtin.calls[0]["messages"] == original
+
+
 def test_chat_without_candidate_or_fallback_is_unavailable():
     provider = ModuleLLMProvider(FakeRouter(_ok({})), FakeRegistry([]))
     with pytest.raises(VadeError) as exc:

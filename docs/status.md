@@ -5,29 +5,29 @@
 
 | 批次 | Agent | 状态 | 交付 commit | R1 | R2 | R3 | 返工次数 | 备注 |
 |---|---|---|---|---|---|---|---|---|
-| C0a | `c0a-uniffi` | 未开工 | — | — | — | — | 0 | 硬时限 3 天 |
-| C0b | `c0b-wasm` | 未开工 | — | — | — | — | 0 | 硬时限 3 天，出 ADR-001 |
+| C0a | `c0a-uniffi` | 已合并 | `protocol/core/python/vade_protocol.py`（绑定）+ 原生库 | — | — | — | 0 | **已合并**：`protocol/core/python/vade_protocol.py` + 原生库；`C0a` 的 UniFFI 接口被 C1 全面使用。本行历史值（未开工）为 2026-11 初口径，已按仓库事实订正。 |
+| C0b | `c0b-wasm` | 已合并 | `protocol/`（wasm32 目标） | — | — | — | 0 | **已合并**：wasm32 目标可构建（`rustup target list --installed` 含 `wasm32-unknown-unknown`），ADR-001 见 `docs/adr/`。 |
 | C0c | `c0c-miuix` | 已合并 | `3c55e50`（merge，含 808189f / ee72a77） | — | R2 **fail→修正**（`../Vade-REVIEW-c0c-r2.md`） | — | 2 | **三端可行**。证据：16 张截图（8 张真实窗口 466×893 + 8 张无头 480×420，无手绘替身）；Android 需 **AGP 9.5.1 + Gradle 9.6.1 + compileSdk 37 + `android.builtInKotlin=false` + `android.newDsl=false`**，出 APK 13,575,772 B（compileSdk 37 / minSdk 24 / targetSdk 36）；Wasm 同界面替换口径 gzip 936,611 B vs Material 1,013,216 B（小 76,605 B，三皮肤共存增量需 U2 另测）；**OverlayDialog 归因已订正**：它只注册 DialogState，绘制由 `MiuixPopupHost` 完成，而 host 只在 Miuix `Scaffold` 内——脱离 Scaffold 时三端都不绘制（不等于 Desktop popup 缺陷）；真实形态是**底部 sheet**。未验：Wasm/Android 弹窗、Android 运行时、浏览器运行时、release 体积 |
-| C1 | `c1-protocol` | 未开工 | — | — | — | — | 0 | 冻结 C-01/C-02（**W1 末**）与 **C-15**（W1 第 2 天），C2 只消费 |
-| C2 | `c2-registry` | 未开工 | — | — | — | — | 0 | 冻结 C-03/04/05/**C-15**/**C-18**（W2 中，config schema） |
-| C3 | `c3-loop` | 未开工 | — | — | — | — | 0 | 冻结 C-06 |
-| C3b | `c3b-skill` | 未开工 | — | — | — | — | 0 | 冻结 C-11；可与 C4/C5a/U1 并行 |
-| C3d | `c3d-events` | 未开工 | — | — | — | — | 0 | 冻结 C-13/C-14；与 C3b 同批 |
-| C4 | `c4-sdk` | 未开工 | — | — | — | — | 0 | **G1**，冻结 C-07 |
-| C5a | `c5a-admin` | 未开工 | — | — | — | — | 0 | **G2**，第 1 天冻结 C-08、第 2 天冻结 **C-17**（获准写 `schema/`）；独立 listener :8444；setup token + 密码 + **设备密钥**；+`identity.py`（core 身份键）+`/admin/setup/unlock` +`/admin/bind` +`/settings` `/skills` `/memory`；**11 个子命令** |
-| C5b | `c5b-canvas` | 未开工 | — | — | — | — | 0 | 依赖 C-08 |
-| M1 | `m1-fs` | 未开工 | — | — | — | — | 0 | |
-| M2 | `m2-shell` | 未开工 | — | — | — | — | 0 | |
-| M3 | `m3-web` | 未开工 | — | — | — | — | 0 | |
-| M4a | `m4-memory` | 未开工 | — | — | — | — | 0 | 冻结 C-12；v1.17 加 `kind/evidence/verified_at` 列、字符闸 `MEMORY_FULL` |
-| M4b | `m4b-evolve` | 未开工 | — | — | — | — | 0 | 依赖 M4a + C3b + C3d，不与其他模块并行；v1.17 改五触发器 + `turn_review` + `lesson` |
-| M5 | `m5-mcp` | 未开工 | — | — | — | — | 0 | |
-| M6 | `m6-model` | 未开工 | — | — | — | — | 0 | |
+| C1 | `c1-protocol` | 已合并 | `protocol/core/src/` | — | — | — | 0 | **已合并**：Noise IK/XXpsk3、分帧、ChaCha20-Poly1305、重放防护；KAT 在 `protocol/v1/kat.json`。 |
+| C2 | `c2-registry` | 已合并 | `core/vade/{registry,transport,router}/` | — | — | — | 0 | **已合并**：注册表（`registry/` 6 文件）、传输（`transport/` 4）、路由器（`router/` 5，含熔断器）。契约 C-03/04/05/18 已冻结并纳入 `tools/check_contracts.py` 门禁。 |
+| C3 | `c3-loop` | 已合并 | `core/vade/{session,loop}/` | — | — | — | 0 | **已合并**：会话（13 文件）、Agent 循环（10 文件，含 `loop/tools.py` 快照、`loop/builtins.py`）。 |
+| C3b | `c3b-skill` | 已合并 | `core/vade/skill/` | — | — | — | 0 | **已合并**：技能加载器 10 文件（frontmatter、pending→active、`requires_tools`）。 |
+| C3d | `c3d-events` | 已合并 | `core/vade/events/` | — | — | — | 0 | **已合并**：事件族 4 文件，34 事件（C-06 2.0.0）。 |
+| C4 | `c4-sdk` | 已合并 | `sdk/python/vade_sdk/` | — | — | — | 0 | **已合并**：SDK（`app.py`/`transport.py`），含 `on_rpc`/`on_event`/`current_call_context` 与私有 RPC 超时。 |
+| C5a | `c5a-admin` | 已合并 | `core/vade/admin/` | — | — | — | 0 | **已合并**：管理面 16 文件（密码/设备/绑定/审批/记忆/技能/SSE），独立 listener，`/admin/api/*` 全量。 |
+| C5b | `c5b-canvas` | 已合并 | `core/vade/modulepage/` | — | — | — | 0 | **已合并**：模块页面 4 文件（RFC-0009，C-19），含 `ui/modules`（RFC-0015）。 |
+| M1 | `m1-fs` | 已合并 | `Vade-module-fs` | — | — | — | 0 | **已合并**：独立仓 `lshub2010/Vade-module-fs`，随 `v0.1.0-beta.3` 发版。 |
+| M2 | `m2-shell` | 已合并 | `Vade-module-shell` | — | — | — | 0 | **已合并**：独立仓，同上。 |
+| M3 | `m3-web` | 已合并 | `Vade-module-web` | — | — | — | 0 | **已合并**：独立仓，同上。 |
+| M4a | `m4-memory` | 已合并 | `Vade-module-memory` | — | — | — | 0 | **已合并**：两层记忆（`memories/staging/archive/meta`）、C-12 四键 evidence、配额双闸。 |
+| M4b | `m4b-evolve` | 已合并 | `Vade-module-memory`（`evolve/`） | — | — | — | 0 | **已合并**：五触发器、`skillgen.py`、真实 OpenAI 兼容上游（`evolve/openai_compat.py`）；C-16 1.1.0 上报连接状态（RFC-0017）。 |
+| M5 | `m5-mcp` | 已合并 | `Vade-module-mcp-bridge` | — | — | — | 0 | **已合并**：独立仓，98 passed（本地含 SDK）。 |
+| M6 | `m6-model` | 已合并 | `Vade-module-model` | — | — | — | 0 | **已合并**：`chat` 独占单工具契约（防越权），多模型并存已支持。 |
 | U1 | `u1-ui` | 已合并（**客户端仓**） | 见 `vade-client` `main` @ `31f8f9a` | — | — | — | — | **G3**。`ui/` 已于 2026-11-14 迁出为独立仓 `vade-client`，本行不再跟踪单一批次，实际进度见该仓 `docs/QUICKSTART.md` 状态表与主仓 `docs/rfc/LEDGER.md`。**已核实**（2026-11-15 复核，见 `docs/ALPHA.md` §三 A6）：客户端 1122 tests / 0 failures / 1 skipped（`shots/g-module-page/RESULT.md` 门禁）、三目标绿、APK 22,915,908 B（2026-11-15 实测）、MSI 93,312,713 B。**未完成**：聊天写侧不出网（`ui/submit`/`ui/interrupt`/`approval/decide` 生产调用点 0，读侧已接）；`SessionMetaHost`（会话行动作/分组管理）仍无生产挂载点；模块页面生产三洞（清单首拉/页面体/在线态）；ask_user 卡片（`c-askuser`）未合并；配对引导未做。T5b 管理页 WebView 宿主未开工。U1 行的历史数字（368 tests / APK 21,878,888 B / Wasm 13,681,513 B）为 2026-11-14 当时口径 |
 | U2 | `u2-miuix` | 未开工（占位） | — | — | — | — | 0 | `MiuixSkin` 仍是**返回 material token 的占位实现**（`vade-client` `skin/Skins.kt`，带「未安装」角标），未注册真 Miuix 组件。底色板已支持暗色（`MiuixSkinEntry.dark`） |
 | U3 | `u3-glass` | 未开工（占位） | — | — | — | — | 0 | `skin/glass/GlassSurface`（haze 24dp + 26%/34% 染色 + `colorEffects` tint）**已存在并被顶栏/底栏调用**，但 glass 皮肤本身仍是占位。⚠️ 用户已两次指出「看不出模糊」，根因是**玻璃背后没有内容经过**（容器内边距把内容裁在栏下），修复在 `g-glass` 进行中 |
 | U4 | `u4-ios` | 暂缓 | — | — | — | — | 0 | **暂缓（用户 2026-11-13 决定）**：v1 首批只做 Android / Desktop / Web 三端，**G4 不作当前门禁**；原「G4；含 T6 iOS WebView 宿主 + P-256 设备绑定（+2 天）」保留为历史范围，恢复需用户重新拍板 |
-| F1 | `f1-release` | 未开工 | — | — | — | — | 0 | **G5** |
+| F1 | `f1-release` | 进行中 | `v0.1.0-beta.3` | — | — | — | 0 | **进行中**：beta.1/2/3 已发（各 28 资产）；G5 应用层 0 泄漏已达成（真机 tcpdump 未做）。 |
 
 ### 附录：非批次变更
 
@@ -74,11 +74,11 @@
 
 | 里程碑 | 状态 | 证据链接 |
 |---|---|---|
-| G1 端到端 + SDK 冻结 | 未达成 | — |
-| G2 审批/审计/Admin 闭环 | 未达成 | — |
-| G3 三端聊天 | 未达成 | — |
+| G1 端到端 + SDK 冻结 | **已达成**（T3 真模块 e2e 进 CI，`ci.yml` 的 `t3-e2e` job） | `sdk/python/tests/t3_model_tools_e2e.py` |
+| G2 审批/审计/Admin 闭环 | **已达成** | `core/vade/admin/`、`core/vade/audit/` |
+| G3 三端聊天 | **进行中**：三端可构建，聊天写侧已接 | `vade-client` `v0.1.0-beta.3` |
 | G4 iOS 真机 | 暂缓（用户 2026-11-13 决定） | — |
-| G5 抓包 0 泄漏、可交付 | 未达成 | — |
+| G5 抓包 0 泄漏、可交付 | **已达成（应用层）** | `core/tests/e2e/test_g5_wire_capture.py` |
 
 ## 待定 / 风险
 
@@ -117,3 +117,36 @@
 | 31 | 失败/自纠能不能学到东西 | **已定（v1.17）：能，但只产 `lesson`**（D81），带证据、标 unverified；不产 skill | 编排者 |
 | 32 | 配置项散落没有 schema | **已定（v1.17）：C-18 全量 schema**，未知键拒绝启动（D85） | 编排者 |
 | 33 | 产品叫什么 | **已定：Vade Agent Runtime / 简称 Vade**（原名 Vademecum，现更名），中文「偕行」；技术标识一律小写 `vade`，配置文件名沿用 `core.toml` | 用户 |
+
+### G5 验收证据（AC-3）
+
+判据 `docs/requirements.md:144`：工具参数关键字在抓包结果中 0 命中。
+`docs/agents/60-F1-integration.md:84-98` 强调「只证明传输层挡住明文是假绿」。
+
+本仓传输层是**明文 WebSocket + 应用层 Noise IK**（`ws://`，无 TLS）。
+
+`core/tests/e2e/test_g5_wire_capture.py` 三条用例，缺一不可：
+
+| 用例 | 作用 | 实测 |
+|---|---|---|
+| 主用例 | 真 core + 真模块握手 + 真 RPC，记录双向字节，**解开 WS 掩码**后检查 | 原始 1097 B → 解出 868 B，首字节 vade 帧头，可打印占比 35%，canary / `read_file` / `jsonrpc` 均 0 命中 |
+| 阴性对照 | 同一解码器 + 手写明文 WS 帧 | canary **命中**（证明解码器确实能看见载荷） |
+| 阳性对照 | Noise seal 后密文不含 canary，且能解回原文 | 通过（AEAD 本身生效） |
+
+**三个曾让验收假绿的因素**（都已排除，值得记住）：
+
+1. **WS 掩码**（RFC 6455 §5.3）：客户端帧必须 XOR 掩码，明文永远不以原始形式出现在
+   TCP 里——**即使完全没加密**。第一版直接 grep 原始字节，恒真。
+   修法：`unmask_client_frames` 暴力对齐帧边界后解掩码。
+2. **permessage-deflate**：`websockets` 默认开启压缩，压缩本身就掩盖明文。
+   修法：G5 用 `compression=None` 连接（`FakeModule` 新增可选参数，默认不变）。
+3. **载荷是 Noise 密文，本来就不该有 `jsonrpc`**：第一版断言「解出载荷必须含
+   jsonrpc」，与加密目标自相矛盾。修法：改为断言「解出足够字节 + 首字节是 vade
+   帧头（版本 1）+ 高熵不可读」。
+
+**自证强度**：主用例断言解出 ≥32 字节、首字节 `0x01`、无 `jsonrpc`、可打印字符
+占比 <90%。任何一条不满足都会先炸，避免「解码器解出空串 → 0 命中 → 假绿」。
+
+**未覆盖**：真机/真网络环境的 tcpdump 复验（容器内 `libpcap0.8t64` 镜像 404 装不上，
+改用记录型 TCP 代理，观测面一致）。端到端变异（把 seal 改成明文）会让协议直接坏掉、
+以超时而非断言失败收场，因此靠阴性对照 + 载荷熵断言来证明测试有效。

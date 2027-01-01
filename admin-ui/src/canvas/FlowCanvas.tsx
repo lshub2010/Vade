@@ -7,7 +7,7 @@
  * - 可视化编码、边的状态全部来自 graph.ts，不在这里二次判断。
  */
 
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { ReactElement } from 'react';
 import {
   Background,
@@ -63,8 +63,8 @@ export interface FlowCanvasProps {
   items: NodeView[];
   positions?: BuildGraphOptions['positions'];
   edgeStates?: BuildGraphOptions['edgeStates'];
-  /** 布局未加载完时不允许拖：否则第一次拖动会把未知的整表布局覆盖掉。 */
-  layoutReady: boolean;
+  /** 只有可写会话已加载布局后，才允许修改节点位置。 */
+  canEditLayout: boolean;
   onMoveNode: (id: string, x: number, y: number) => void;
   onOpenNode: (id: string) => void;
 }
@@ -73,7 +73,7 @@ function Canvas({
   items,
   positions,
   edgeStates,
-  layoutReady,
+  canEditLayout,
   onMoveNode,
   onOpenNode,
 }: FlowCanvasProps): ReactElement {
@@ -81,7 +81,10 @@ function Canvas({
     () => buildGraph(items, { positions, edgeStates }),
     [items, positions, edgeStates],
   );
-  const nodes = useMemo(() => [...graph.groups, ...graph.nodes], [graph]);
+  const nodes = useMemo(() => {
+    const all = [...graph.groups, ...graph.nodes];
+    return canEditLayout ? all : all.map((node) => ({ ...node, draggable: false }));
+  }, [canEditLayout, graph]);
 
   const isSelectableTarget = (id: string): boolean => id !== CORE_NODE_ID && !id.startsWith('group:');
 
@@ -92,12 +95,12 @@ function Canvas({
       nodeTypes={NODE_TYPES}
       edgeTypes={EDGE_TYPES}
       defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
-      nodesDraggable={layoutReady}
+      nodesDraggable={canEditLayout}
       nodesConnectable={false}
       edgesReconnectable={false}
       onError={reportFlowError}
       onNodeDragStop={(_event, node: FlowNode) => {
-        if (!isSelectableTarget(node.id)) return;
+        if (!canEditLayout || !isSelectableTarget(node.id)) return;
         onMoveNode(node.id, Math.round(node.position.x), Math.round(node.position.y));
       }}
       onNodeDoubleClick={(_event, node: FlowNode) => {
@@ -114,13 +117,13 @@ function Canvas({
       proOptions={{ hideAttribution: false }}
       aria-label="拓扑画布"
     >
-      <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="#232c3d" />
+      <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--border-strong)" />
       <Controls showInteractive={false} position="bottom-right" />
     </ReactFlow>
   );
 }
 
-export function FlowCanvas(props: FlowCanvasProps): ReactElement {
+export const FlowCanvas = memo(function FlowCanvas(props: FlowCanvasProps): ReactElement {
   const count = props.items.length;
   return (
     <div className={count > 50 ? 'topo-canvas topo-no-flow' : 'topo-canvas'}>
@@ -129,4 +132,4 @@ export function FlowCanvas(props: FlowCanvasProps): ReactElement {
       </ReactFlowProvider>
     </div>
   );
-}
+});

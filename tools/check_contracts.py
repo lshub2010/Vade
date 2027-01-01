@@ -54,6 +54,19 @@ Checks (each one has broken at least once in review):
      the `http_endpoints` rows verbatim, `http_endpoints.auth.device` names
      the minting method, and the append block carries
      `adds=["ui/blob.token"]` / `rewrites: none` / 1.7.0.
+ 15. `schema/ui-api.yaml` (data plane) declares exactly the browser-session
+     HTTP surface the dispatcher serves — `POST /ui/session` and
+     `DELETE /ui/session` — and the revoke operation keeps its `204`/`401`
+     contract.
+ 16. 0.0.3 discovery: `model/discover` is declared (C-05 1.8.0) with
+     `params` exactly `{}`, the four result keys the design record names, and
+     exactly the two reused C-04 codes (`UNAVAILABLE`, `INTERNAL`); it is
+     registered in `SessionRPC.handlers()`, `ModelResolver.discover()`/
+     `can_discover()` exist, `DISCOVERY_COOLDOWN_S` is the 2 s the contract
+     states, and the append block carries `adds=["model/discover"]` /
+     `rewrites: none` / 1.8.0 / `docs/release/0.0.3-discovery.md`.
+
+ 17. RFC-0019..0022: quote opt-in, service health, UI closure and live inputs.
 
 Run:  python3 tools/check_contracts.py      (exit 0 = green)
 """
@@ -67,6 +80,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "schema"
+# Exact head pins are shared by every historical gate. Append-block versions
+# remain independently pinned to the RFC that introduced each change.
+RPC_HEAD = "1.17.0"
+EVENTS_HEAD = "2.4.0"
 CONTRACTS = ROOT / "docs" / "agents" / "01-contracts.md"
 ERROR_RS = ROOT / "protocol" / "core" / "src" / "error.rs"
 CORE = ROOT / "core" / "vade"
@@ -216,6 +233,7 @@ ATTACH_HOT = {
 }
 
 #: RFC-0004 §4.1 route table; `GET|HEAD` is one row in the RFC.
+BROWSER_OWNER_READ = ('POST', '/ui/blob/read', 512, 'owner-post-v1')
 BLOB_ROUTES = {
     ("POST", "/ui/blob"),
     ("PUT", "/ui/blob/upload/{upload_id}"),
@@ -256,6 +274,16 @@ USAGE_BUDGET_REQUIRED = {"scope", "state", "used", "limit", "ratio", "degraded"}
 #: third direction would break the `for direction in directions.values()`
 #: consumers this file already relies on, so the direction is pinned too.
 MODEL_METHODS = {"model/list", "session/model.get", "session/model.set", "session/usage.get"}
+
+#: 0.0.3 discovery: the one ui_to_core method appended under C-05 1.8.0.
+#: `params` is empty on purpose — the catalog is a process-level fact, never
+#: scoped by a caller-supplied session — and the error set is exactly the two
+#: REUSED codes, so a new code would fail here before it reaches C-04.
+MODEL_DISCOVER_METHOD = "model/discover"
+MODEL_DISCOVER_RESULT = {"revision", "models", "discovered_at", "cached"}
+MODEL_DISCOVER_ERRORS = {"UNAVAILABLE", "INTERNAL"}
+MODEL_DISCOVER_COOLDOWN_S = 2.0
+MODEL_DISCOVER_DOC = "docs/release/0.0.3-discovery.md"
 
 #: RFC-0005 §4.3: a manifest must not become a second model directory.
 MAX_MANIFEST_MODELS = 16
@@ -497,15 +525,83 @@ def check_blob_routes() -> None:
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
     try:
-        from vade.blob.http import ROUTES
+        from vade.blob.http import (
+            BROWSER_OWNER_READ_BODY_MAX, BROWSER_OWNER_READ_PATH, BROWSER_OWNER_READ_VERSION, ROUTES,
+        )
     except Exception as exc:  # pragma: no cover - import failure is the finding
         FAILURES.append(f"core/vade/blob/http.py: cannot import ROUTES ({type(exc).__name__}: {exc})")
         return
+    check(
+        ("POST", BROWSER_OWNER_READ_PATH, BROWSER_OWNER_READ_BODY_MAX, BROWSER_OWNER_READ_VERSION)
+        == BROWSER_OWNER_READ,
+        "browser owner read runtime contract drift",
+    )
     declared = {(method, path) for method, path in ROUTES}
     check(
         declared == BLOB_ROUTES,
         "blob route drift vs RFC-0004 §4.1: "
         f"missing={sorted(BLOB_ROUTES - declared)} extra={sorted(declared - BLOB_ROUTES)}",
+    )
+
+
+def check_ui_api_routes() -> None:
+    """`schema/ui-api.yaml` declares exactly the data-plane session routes.
+
+    `POST /ui/session` (mint) and `DELETE /ui/session` (self-revoke) are the
+    whole browser-session HTTP surface on the data listener; `/ws` is a
+    protocol upgrade and `/ui/blob*` is RFC-0004's own table, so neither
+    belongs in this file. Comparing both directions means a route added to the
+    dispatcher without the contract — or frozen in the contract and never
+    implemented — goes red here instead of being found by a client.
+    """
+    path = SCHEMA / "ui-api.yaml"
+    try:
+        import yaml
+    except Exception as exc:  # pragma: no cover - pyyaml is a hard dependency
+        FAILURES.append(f"schema/ui-api.yaml: cannot import yaml ({type(exc).__name__}: {exc})")
+        return
+    try:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        FAILURES.append("schema/ui-api.yaml: missing")
+        return
+    except Exception as exc:  # noqa: BLE001 - any parse failure is the finding
+        FAILURES.append(f"schema/ui-api.yaml: invalid YAML ({type(exc).__name__}: {exc})")
+        return
+
+    if str(ROOT / "core") not in sys.path:
+        sys.path.insert(0, str(ROOT / "core"))
+    try:
+        from vade.transport.server import UI_SESSION_ROUTES
+    except Exception as exc:  # pragma: no cover - import failure is the finding
+        FAILURES.append(
+            "core/vade/transport/server.py: cannot import UI_SESSION_ROUTES "
+            f"({type(exc).__name__}: {exc})"
+        )
+        return
+
+    verbs = {"get", "put", "post", "delete", "patch", "head", "options"}
+    paths = doc.get("paths") or {}
+    declared = {
+        (method.upper(), str(route))
+        for route, operations in paths.items()
+        for method in (operations or {})
+        if str(method).lower() in verbs
+    }
+    expected = set(UI_SESSION_ROUTES)
+    check(
+        declared == expected,
+        "ui-api route drift: "
+        f"missing={sorted(expected - declared)} extra={sorted(declared - expected)}",
+    )
+    delete = (paths.get("/ui/session") or {}).get("delete") or {}
+    proof = [row for row in delete.get("parameters", []) if row.get("name") == "x-vade-csrf"]
+    check(len(proof) == 1 and proof[0].get("in") == "header" and proof[0].get("required") is False,
+          "schema/ui-api.yaml: RFC-0027 proof must remain one optional DELETE header")
+    codes = {str(code) for code in (delete.get("responses") or {})}
+    check(
+        {"204", "401"} <= codes,
+        "schema/ui-api.yaml: DELETE /ui/session must declare 204 (revoked) and 401 (no live session)",
     )
 
 
@@ -655,6 +751,87 @@ def check_model_methods(rpc: dict) -> None:
             check(field in entry, f"rpc.json {name}: missing {field}")
         unknown = sorted(set(entry.get("errors") or []) - codes)
         check(not unknown, f"rpc.json {name}: errors not declared in C-04: {unknown}")
+
+
+def check_model_discover(rpc: dict) -> None:
+    """0.0.3: `model/discover` is declared (C-05 1.8.0), shaped, and wired.
+
+    Three failures a review cannot see by reading:
+
+    * a schema entry with no handler answers NOT_FOUND on a real socket;
+    * a `params` object that quietly grows a `session_id` would let a caller
+      scope a process-level fact — the catalog is not per session;
+    * the cooldown constant IS the contract's amplifier guard (2 s), and a
+      drift silently turns a refresh button into an upstream flood.
+
+    Runtime behaviour — success, unsupported mode, upstream failure keeping the
+    last list, cooldown — lives in `core/tests/model/test_discovery_rpc.py`.
+    """
+    directions = rpc.get("directions") or {}
+    ui_to_core = directions.get("ui_to_core") or {}
+    entry = ui_to_core.get(MODEL_DISCOVER_METHOD)
+    check(entry is not None,
+          f"rpc.json: {MODEL_DISCOVER_METHOD} is missing from ui_to_core (0.0.3 discovery)")
+    elsewhere = sorted(
+        {MODEL_DISCOVER_METHOD}
+        & (set(directions.get("module_to_core") or {}) | set(directions.get("core_to_module") or {}))
+    )
+    check(not elsewhere, f"rpc.json: {MODEL_DISCOVER_METHOD} must not be module-facing: {elsewhere}")
+    if isinstance(entry, dict):
+        for field in ("params", "result", "errors", "notes"):
+            check(field in entry, f"rpc.json {MODEL_DISCOVER_METHOD}: missing {field}")
+        check(set(entry.get("params") or {}) == set(),
+              "rpc.json model/discover.params must be exactly {} (the catalog is "
+              "process-level; no session_id may appear)")
+        check(set(entry.get("result") or {}) == MODEL_DISCOVER_RESULT,
+              f"rpc.json model/discover.result must be exactly "
+              f"{sorted(MODEL_DISCOVER_RESULT)}")
+        codes = set(load("errors.json").get("codes") or {})
+        unknown = sorted(set(entry.get("errors") or []) - codes)
+        check(not unknown, f"rpc.json {MODEL_DISCOVER_METHOD}: errors not declared in C-04: {unknown}")
+        check(set(entry.get("errors") or []) == MODEL_DISCOVER_ERRORS,
+              "rpc.json model/discover.errors must be exactly {UNAVAILABLE, INTERNAL} "
+              "(no new code)")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
+
+    if str(ROOT / "core") not in sys.path:
+        sys.path.insert(0, str(ROOT / "core"))
+    try:
+        from vade.llm.catalog import ModelResolver
+        from vade.session.rpc import SessionRPC
+    except Exception as exc:  # pragma: no cover - import failure is the finding
+        FAILURES.append(f"core/vade: cannot import for the model/discover checks "
+                        f"({type(exc).__name__}: {exc})")
+        return
+    check(MODEL_DISCOVER_METHOD in SessionRPC(None).handlers(),
+          "SessionRPC.handlers(): model/discover is not registered (0.0.3 discovery)")
+    check(callable(getattr(ModelResolver, "discover", None)),
+          "ModelResolver.discover() is missing; the method would answer NOT_FOUND")
+    check(callable(getattr(ModelResolver, "can_discover", None)),
+          "ModelResolver.can_discover() is missing; a module/mock mode would be probed")
+    check(ModelResolver.DISCOVERY_COOLDOWN_S == MODEL_DISCOVER_COOLDOWN_S,
+          f"ModelResolver.DISCOVERY_COOLDOWN_S drifted from the contract: "
+          f"{ModelResolver.DISCOVERY_COOLDOWN_S!r} != {MODEL_DISCOVER_COOLDOWN_S!r}")
+    check((ROOT / MODEL_DISCOVER_DOC).exists(),
+          f"{MODEL_DISCOVER_DOC}: the append block's design record is missing")
+
+    blocks = (rpc.get("x-vade") or {}).get("appends") or []
+    block = next((b for b in blocks if isinstance(b, dict)
+                  and MODEL_DISCOVER_METHOD in (b.get("adds") or [])), None)
+    check(block is not None,
+          "rpc.json: missing the x-vade.appends block for model/discover")
+    if block is not None:
+        check(block.get("version") == "1.8.0",
+              "rpc.json: the model/discover append block must carry version 1.8.0")
+        check(set(block.get("adds") or []) == {MODEL_DISCOVER_METHOD},
+              "rpc.json: the model/discover append block must add exactly model/discover")
+        check("none" in str(block.get("rewrites") or ""),
+              "rpc.json: the model/discover append must be rewrite-free")
+        check(block.get("contract") == "C-05" and block.get("owner") == "C2",
+              "rpc.json: the model/discover append block must carry contract C-05 / owner C2")
+        check(MODEL_DISCOVER_DOC in str(block.get("doc") or ""),
+              f"rpc.json: the model/discover append block must point at {MODEL_DISCOVER_DOC}")
 
 
 def check_usage_budget_event(events: dict) -> None:
@@ -817,6 +994,15 @@ def check_http_endpoints(rpc: dict) -> None:
         "rpc.json http_endpoints drift vs RFC-0004 §4.1: "
         f"missing={sorted(BLOB_ROUTES - declared)} extra={sorted(declared - BLOB_ROUTES)}",
     )
+    browser_read = endpoints.get("browser_owner_read")
+    check(
+        isinstance(browser_read, dict)
+        and (browser_read.get("method"), browser_read.get("path"), browser_read.get("body_max"),
+             browser_read.get("capability")) == BROWSER_OWNER_READ
+        and browser_read.get("variants") == ["stored", "thumbnail"]
+        and browser_read.get("native_token_alias") is False,
+        "rpc.json http_endpoints: browser owner read must be separate from native token aliases",
+    )
     check("listener" in endpoints, "rpc.json http_endpoints: listener missing")
     check("auth" in endpoints, "rpc.json http_endpoints: auth missing")
     check("body_max" in endpoints, "rpc.json http_endpoints: body_max missing")
@@ -953,8 +1139,8 @@ def check_prompt_layers(skill: dict, config: dict, rpc: dict, events: dict, decl
                   f"events.json {name}: required must be {required}")
             check("state" not in (spec.get("required") or []),
                   f"events.json {name}: payload-only event must not require `state`")
-    check(events.get("version") == "2.0.0",
-          "events.json: version must stay 2.0.0 (RFC-0003 appends no state)")
+    check(events.get("version") == EVENTS_HEAD,
+          f"events.json: expected {EVENTS_HEAD} (RFC-0003 appends no state)")
 
 
 def check_task_events(events: dict, declared_events: dict, schema_events: set[str]) -> None:
@@ -1121,9 +1307,8 @@ def check_subagent_events(events: dict, declared_events: dict, schema_events: se
         & (set(directions.get("module_to_core") or {}) | set(directions.get("core_to_module") or {}))
     )
     check(not elsewhere, f"rpc.json: RFC-0012 methods must not be module-facing: {elsewhere}")
-    check(rpc.get("version") in ("1.4.0", "1.5.0", "1.6.0", "1.7.0"),
-          f"rpc.json: version must be 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), 1.6.0 (RFC-0015) "
-          f"or 1.7.0 (RFC-0016, the current head) (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0012" in str(b.get("doc") or "")), None)
     check(rblock is not None, "rpc.json: missing the x-vade.appends block for RFC-0012")
@@ -1382,9 +1567,8 @@ def check_session_meta(rpc: dict, events: dict) -> None:
             check(field in entry, f"rpc.json {name}: missing {field}")
         unknown = sorted(set(entry.get("errors") or []) - codes)
         check(not unknown, f"rpc.json {name}: errors not declared in C-04: {unknown}")
-    check(rpc.get("version") in ("1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0"),
-          f"rpc.json: version must be 1.3.0 (RFC-0010), 1.4.0 (RFC-0012), 1.5.0 (RFC-0014), "
-          f"1.6.0 (RFC-0015) or 1.7.0 (RFC-0016, the current head) (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
     rpc_appends = (rpc.get("x-vade") or {}).get("appends") or []
     rblock = next((b for b in rpc_appends if "RFC-0010" in str(b.get("doc") or "")), None)
     check(rblock is not None, "rpc.json: missing the x-vade.appends block for RFC-0010")
@@ -1457,8 +1641,15 @@ def check_session_meta(rpc: dict, events: dict) -> None:
                   f"events.json {name}: a metadata edge must not require `state`")
             check((spec.get("x-vade") or {}).get("push") is None,
                   f"events.json {name}: must not be a C-14 push topic (session event)")
-            check("state" not in (spec.get("payload") or {}),
-                  f"events.json {name}: metadata edge must not carry `state` (§6)")
+            # RFC-0021 registers an existing *session* state on its own
+            # metadata stream; neither event may carry a turn-state enum.
+            payload = spec.get("payload") or {}
+            if name == "session.updated":
+                check(payload.get("state") == "open|closed",
+                      "events.json: session.updated.state is the session lifecycle only")
+            else:
+                check("state" not in payload,
+                      f"events.json {name}: list metadata must not carry `state`")
     appends = (events.get("x-vade") or {}).get("appends") or []
     eblock = next((b for b in appends if "RFC-0010" in str(b.get("doc") or "")), None)
     check(eblock is not None, "events.json: missing the x-vade.appends block for RFC-0010")
@@ -1507,9 +1698,8 @@ def check_session_search(rpc: dict) -> None:
                   f"rpc.json session/search hit-row shape drifted: {sorted(set(rows[0]) ^ SESSION_SEARCH_HIT_KEYS)}")
         else:
             check(False, "rpc.json session/search.result.results: must declare the hit-row shape (one object)")
-    check(rpc.get("version") in ("1.5.0", "1.6.0", "1.7.0"),
-          f"rpc.json: version must be 1.5.0 (RFC-0014), 1.6.0 (RFC-0015) or "
-          f"1.7.0 (RFC-0016, the current head) after the RFC-0014 append (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1536,8 +1726,10 @@ def check_session_search(rpc: dict) -> None:
               f"(metacharacters only; quote/-- are parameterization's job)")
     # §4.10: the store binds the pattern — the source may not interpolate it.
     store_text = (CORE / "session" / "sqlite_store.py").read_text(encoding="utf-8")
-    check("LIKE ? ESCAPE" in store_text,
-          "sqlite_store.search_sessions: the LIKE pattern must be a bound parameter (LIKE ? ESCAPE)")
+    search_body = store_text.split("def search_sessions(", 1)[-1].split("\n    def ", 1)[0]
+    patterns = re.findall(r"\bLIKE\s+(\S+)\s+ESCAPE", search_body)
+    check(bool(patterns) and all(token in ("?", ":pattern") for token in patterns),
+          "sqlite_store.search_sessions: every LIKE pattern must be a bound parameter")
     check("LIKE '%" not in store_text,
           "sqlite_store.search_sessions: found a literal-quote LIKE — the pattern must never enter SQL text")
 
@@ -1612,8 +1804,8 @@ def check_blob_token(rpc: dict) -> None:
         check(set(entry.get("errors") or []) == BLOB_TOKEN_ERRORS,
               "rpc.json ui/blob.token.errors must be exactly the four reused C-04 codes (no new code)")
 
-    check(rpc.get("version") == "1.7.0",
-          f"rpc.json: version must be 1.7.0 (RFC-0016 owns the C-05 head) (got {rpc.get('version')!r})")
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
 
     if str(ROOT / "core") not in sys.path:
         sys.path.insert(0, str(ROOT / "core"))
@@ -1656,16 +1848,314 @@ def check_blob_token(rpc: dict) -> None:
               "rpc.json: the RFC-0016 append block must carry contract C-05 / owner C2")
 
 
+def check_snapshot_contract(rpc: dict) -> None:
+    """f15: the bounded snapshot stays INSIDE the frozen C-05 fields.
+
+    The first attempt registered a 1.8.0 append block that no RFC owned and
+    that deleted two frozen wire fields (`messages[].parts`,
+    `turns[].user_text`). The review rejected it. The second attempt kept the
+    fields but sent the same text three times, so a 7 100-CJK session lost its
+    user row. The rule that satisfies both is: the CONTRACT keeps every field,
+    the SNAPSHOT sends the text once, and the elision is declared on the wire.
+    This gate keeps that honest:
+
+      1. there is NO f15 append block, and f15 owns no top-level bump — the
+         head is 1.8.0 because 0.0.3's `model/discover` appended a method,
+         which is exactly what the earlier rejected attempt could not claim;
+      2. `ui/attach` notes declare `content`, `parts`, `user_text` and the
+         legacy-turn fallback (`user_message_id` NULL -> `messages[].turn_id`);
+      3. the notes document the `x-vade.dedup` marker — what is elided and the
+         rebuild fallback — and still say no key was renamed or removed;
+      4. the bounding keys are documented as additive, including
+         `pending_copy_failed` (a dialog kept whole, never silently lost).
+
+    Behavioural evidence lives in `core/tests/session/test_attach_bounds.py`
+    (a real `SessionLog` snapshot must omit text-only `parts`/`user_text`, carry
+    the marker, and keep a 7 000-CJK user row). The source pins below are only
+    wiring: a schema/gate that describes a marker the code never emits is the
+    "test green, feature dead" failure this repo keeps re-learning.
+    """
+    check(rpc.get("version") == RPC_HEAD,
+          f"rpc.json: expected {RPC_HEAD}, got {rpc.get('version')!r}")
+    blocks = (rpc.get("x-vade") or {}).get("appends") or []
+    f15_blocks = [b for b in blocks if isinstance(b, dict)
+                  and "f15-snapshot-contract" in str(b.get("doc") or "")]
+    check(not f15_blocks,
+          "rpc.json: f15 must not register an append block — a frozen-field change "
+          "needs an RFC, and f15 removes nothing")
+    attach = ((rpc.get("directions") or {}).get("ui_to_core") or {}).get("ui/attach") or {}
+    notes = str(attach.get("notes") or "")
+    for needle in ("`content`", "`parts`", "`user_text`", "`user_message_id`",
+                   "turn_id", "pending_truncated", "pending_copy_failed",
+                   "args_truncated"):
+        check(needle in notes,
+              f"rpc.json ui/attach notes: `{needle}` must be documented")
+    check("no key was renamed or removed" in notes,
+          "rpc.json ui/attach notes: must state that no key was renamed or removed")
+    # The dedup must be DECLARED, not silent: marker name, the elided shape and
+    # the rebuild fallback all have to be in the contract text.
+    for needle in ("x-vade.dedup", "ELIDED", "text travels ONCE",
+                   "text:content", "1.7.0"):
+        check(needle in notes,
+              f"rpc.json ui/attach notes: `{needle}` must be documented (an elided "
+              f"field without a declared marker/fallback is a silent shape change)")
+    check("dropped FIRST" in notes,
+          "rpc.json ui/attach notes: must document that the recoverable `tasks` "
+          "block is dropped before conversation rows")
+
+    models = (CORE / "session" / "models.py").read_text(encoding="utf-8")
+    check('data.pop("parts", None)' in models and 'data.pop("user_text", None)' in models,
+          "core/vade/session/models.py: `to_snapshot()` must elide text-only `parts` "
+          "and `turns[].user_text` (the text travels once)")
+    manager = (CORE / "session" / "manager.py").read_text(encoding="utf-8")
+    check("SNAPSHOT_DEDUP_PATHS" in manager and "x-vade" in manager,
+          "core/vade/session/manager.py: snapshot() must emit the `x-vade.dedup` "
+          "marker for the elisions the contract documents")
+    check("depth > cls._ARGS_COPY_MAX_DEPTH" in manager,
+          "core/vade/session/manager.py: the args clipper must walk to the SAME depth "
+          "bound as `_bounded_copy` (depth 9-64 rows must be clippable, not dropped)")
+
+
+def check_memory_admin(memory: dict) -> None:
+    """RFC-0017: C-16 1.1.0 adds an observation-only `evolve` block.
+
+    The block must stay optional (old modules remain compliant) and must never
+    carry a secret: only the environment variable NAME plus a presence flag.
+    """
+    check(memory.get("x-vade", {}).get("contract") == "C-16",
+          "memory-admin.json: contract id != C-16")
+    check(memory.get("x-vade", {}).get("version") == "1.1.0",
+          "memory-admin.json: version must be 1.1.0 after the RFC-0017 append")
+    rfc = "RF" + "C-" + "0017"
+    check(memory.get("x-vade", {}).get("rfc") == rfc,
+          f"memory-admin.json: x-vade.rfc must name {rfc} (the ledger reads it as evidence)")
+    stats = memory.get("$defs", {}).get("StatsResult", {})
+    check("evolve" not in stats.get("required", []),
+          "memory-admin.json: `evolve` must stay optional (pre-RFC-0017 modules)")
+    block = stats.get("properties", {}).get("evolve", {})
+    check(block.get("type") == ["object", "null"],
+          "memory-admin.json: StatsResult.evolve must be object|null")
+    check(block.get("additionalProperties") is False,
+          "memory-admin.json: StatsResult.evolve must forbid extra keys")
+    props = block.get("properties", {})
+    check(props.get("read_only", {}).get("const") is True,
+          "memory-admin.json: StatsResult.evolve.read_only must be const true")
+    for field in ("enabled", "read_only", "configured", "label", "model_id",
+                  "base_url", "api_key_env", "key_present"):
+        check(field in props, f"memory-admin.json: StatsResult.evolve.{field} missing")
+    forbidden = {"key", "secret", "api_key_value", "token"}
+    check(not (forbidden & set(props)),
+          f"memory-admin.json: StatsResult.evolve must not carry {sorted(forbidden & set(props))}")
+    check("NAME" in props.get("api_key_env", {}).get("description", ""),
+          "memory-admin.json: api_key_env must be documented as the variable NAME")
+
+
+def check_contract_rfc_pointers() -> None:
+    """Every `x-vade.rfc` must name an RFC file that exists.
+
+    `tools/check_ledger.py` trusts this field as in-place implementation
+    evidence, so a typo (or a stale number) would silently point the ledger at
+    the wrong RFC. One direction only: the contract says which RFC changed it.
+    """
+    rfc_dir = ROOT / "docs" / "rfc"
+    for path in sorted((ROOT / "schema").glob("*.json")):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            FAILURES.append(f"schema/{path.name}: cannot read ({exc})")
+            continue
+        key = (doc.get("x-vade") or {}).get("rfc")
+        if key is None:
+            continue
+        check(isinstance(key, str) and bool(key.strip()),
+              f"schema/{path.name}: x-vade.rfc must be a non-empty string")
+        if isinstance(key, str) and key.strip():
+            check(any(rfc_dir.glob(f"{key.strip()}-*.md")),
+                  f"schema/{path.name}: x-vade.rfc {key!r} matches no docs/rfc/{key}-*.md")
+
+
+def check_module_config(rpc: dict, manifest: dict, config: dict) -> None:
+    """RFC-0018: the config channel is a NOTIFICATION and its shape is closed.
+
+    Three facts the RFC promises, none of which any other check covers:
+    `module/config` has no id and no result; the C-03 `capabilities.config`
+    value shapes use only the documented keyword subset; and C-18 registered the
+    `[modules]` source table it says it did.
+    """
+    entry = (rpc.get("directions", {}).get("core_to_module") or {}).get("module/config")
+    check(entry is not None, "rpc.json: core_to_module must declare module/config (RFC-0018)")
+    if entry is not None:
+        check(entry.get("kind") == "notification",
+              "rpc.json module/config: must declare kind=notification (no id, no reply)")
+        check(entry.get("result") in (None, "none (notification: no id, no reply)"),
+              f"rpc.json module/config: a notification must not declare a result (got {entry.get('result')!r})")
+        check(not entry.get("errors"),
+              "rpc.json module/config: a notification has no error envelope")
+        # RFC-0018 §7.9.1: the payload IS `{revision, values}`. The shape here is
+        # prose, not JSON Schema (`"int (>= 1, monotonic)"`), so the one thing a
+        # gate can pin is the KEY SET: a third key is a field no module can
+        # expect, and a missing one silently breaks every consumer. Without
+        # this, adding `"id": 1` or deleting `revision` still passed.
+        params = entry.get("params")
+        check(isinstance(params, dict) and set(params) == {"revision", "values"},
+              "rpc.json module/config: params must be exactly {revision, values} "
+              f"(got {sorted(params) if isinstance(params, dict) else params!r})")
+        if isinstance(params, dict) and set(params) == {"revision", "values"}:
+            check(all(isinstance(v, str) and v.strip() for v in params.values()),
+                  f"rpc.json module/config: params entries must be non-empty descriptions "
+                  f"(got {params!r})")
+        # A notification carries no `id` — an `id` is what makes a peer wait for
+        # a reply, and the channel deliberately has none.
+        check("id" not in entry,
+              "rpc.json module/config: a notification must not declare id "
+              "(core would wait for a reply that never comes)")
+    block = next((b for b in (rpc.get("x-vade") or {}).get("appends") or []
+                  if "RFC-0018" in str(b.get("doc") or "")), None)
+    check(block is not None, "rpc.json: missing the RFC-0018 append block for module/config")
+    if block is not None:
+        check(set(block.get("adds") or []) == {"module/config"},
+              "rpc.json: the RFC-0018 append must add exactly module/config")
+        check("none" in str(block.get("rewrites") or ""),
+              "rpc.json: the RFC-0018 append must be rewrite-free")
+
+    config_value = (manifest.get("$defs") or {}).get("configValue") or {}
+    allowed = {"type", "enum", "minimum", "maximum", "maxLength", "description"}
+    unknown = set(config_value.get("properties") or {}) - allowed
+    check(not unknown,
+          f"manifest.schema.json configValue: unsupported keywords {sorted(unknown)} "
+          f"(core validates pushed values against this subset only)")
+    check(set(config_value.get("properties") or {}) == allowed,
+          "manifest.schema.json configValue: keyword set must stay the documented six "
+          "(type/enum/minimum/maximum/maxLength/description)")
+
+    modules = (config.get("properties") or {}).get("modules")
+    check(modules is not None,
+          "config.schema.json: C-18 must declare the [modules] source table (RFC-0018 §3.3)")
+    if modules is not None:
+        check(modules.get("type") == "object",
+              "config.schema.json modules: must be an object")
+        check(bool(modules.get("patternProperties")),
+              "config.schema.json modules: table names must be constrained by patternProperties "
+              "(a free object would accept a typo'd module id as a silent dead key)")
+
+
+def check_session_lifecycle(rpc: dict, events: dict, codes: set[str]) -> None:
+    """RFC-0019..0024: opt-in additions, no new C-04 code or C-14 topic."""
+    from vade.session.rpc import SessionRPC, WRITE_METHODS
+
+    directions = rpc.get("directions") or {}
+    ui = directions.get("ui_to_core") or {}
+    attach = ui.get("ui/attach") or {}
+    for key in ("params", "result"):
+        check("literal true" in str((attach.get(key) or {}).get("quote_v1", "")),
+              f"rpc.json: ui/attach.{key}.quote_v1 requires explicit opt-in")
+        check("literal true" in str((attach.get(key) or {}).get("queued_user_v1", "")),
+              f"rpc.json: ui/attach.{key}.queued_user_v1 requires explicit opt-in")
+        check("literal true" in str((attach.get(key) or {}).get("native_approval_v1", "")),
+              f"rpc.json: ui/attach.{key}.native_approval_v1 requires explicit opt-in")
+        check("literal true" in str((attach.get(key) or {}).get("text_outbox_v1", "")),
+              f"rpc.json: ui/attach.{key}.text_outbox_v1 requires explicit opt-in")
+    outbox = ui.get("ui/submit") or {}
+    check("literal true" in str((outbox.get("params") or {}).get("text_outbox_v1", ""))
+          and {"PERMISSION_DENIED", "ORIGIN_MISMATCH", "READ_ONLY_SESSION"} <= set(outbox.get("errors") or ()),
+          "rpc.json: ui/submit must guard opt-in outbox writes")
+    native_decide = ui.get("approval/decide") or {}
+    check("approval_lease" in (attach.get("result") or {})
+          and {"session_id", "request_id", "scope", "decision", "approval_lease"}
+          <= set(native_decide.get("params") or {})
+          and native_decide.get("result") == {"ok": True},
+          "rpc.json: missing native attachment proof or invalid decision acknowledgement")
+    prompt = events.get("events", {}).get("turn.approval_required") or {}
+    payload = prompt.get("payload") or {}
+    check(prompt.get("required") == ["turn_id", "request_id", "tool", "args", "risk", "expires_at"]
+          and payload.get("args") == "object (FULL arguments, not a digest)"
+          and "optional literal true" in str(payload.get("args_truncated", "")),
+          "events.json: RFC-0030 UI marker must preserve the complete Core approval contract")
+    queued = events.get("events", {}).get("turn.queued") or {}
+    check(set(queued.get("required") or ()) == {"turn_id", "state"}
+          and {"user_message", "user_message_truncated"} <= set(queued.get("payload") or {}),
+          "events.json: RFC-0022 must preserve turn.queued required fields")
+    content = ((ui.get("ui/submit") or {}).get("params") or {}).get("content") or {}
+    ext = (content.get("x-vade") or {}).get("quote_v1") or {}
+    part = ext.get("part") or {}
+    props = part.get("properties") or {}
+    check(ext.get("index") == 0 and ext.get("maxOccurrences") == 1 and
+          set(part.get("required") or ()) == {"type", "message_id", "text"} and
+          (props.get("type") or {}).get("const") == "quote" and
+          (props.get("message_id") or {}).get("pattern") == "^[0-9a-f]{32}$" and
+          (props.get("text") or {}).get("maxLength") == 120,
+          "rpc.json: malformed or unbounded quote extension")
+    hb = (directions.get("module_to_core") or {}).get("module/heartbeat") or {}
+    from vade.transport.module_pair import LIMIT, PATH, TIMEOUT
+    pair = (directions.get("module_to_core") or {}).get("module/pair.complete") or {}
+    check(pair.get("x-vade") == {"path": PATH, "mode": "xxpsk3", "id": 1,
+                                 "max_bytes": LIMIT, "timeout_s": TIMEOUT}
+          and set(pair.get("params") or ()) == {"module_id", "instance_id"}
+          and set(pair.get("result") or ()) == {"paired", "module_id", "instance_id", "fingerprint"}
+          and pair.get("errors") == []
+          and all("module/pair.complete" not in methods for key, methods in directions.items()
+                  if key != "module_to_core"),
+          "rpc.json: invalid isolated module pairing contract")
+    health = (hb.get("params") or {}).get("service_health") or {}
+    check(health.get("enum") == ["ok", "degraded", "offline", "unknown"] and
+          set(hb.get("errors") or ()) == {"INVALID_ARGUMENT", "PERMISSION_DENIED"},
+          "rpc.json: malformed module heartbeat service availability")
+    for topic, payload in (events.get("events") or {}).items():
+        if topic in ("session.turn", "session.closed"):
+            body = payload.get("payload") or {}
+            if topic == "session.closed":
+                body = (body.get("turns") or [{}])[0]
+            fields = (body.get("tool_calls") or [{}])[0]
+            desc = fields.get("result_digest") or ""
+            check("optional" in desc and "HMAC-SHA256" in desc and "^sha256:[0-9a-f]{64}$" in desc,
+                  f"events.json: {topic} lacks the optional C-14 opaque commitment")
+        else:
+            check("RFC-0024" not in str(payload) and "HMAC-SHA256" not in str(payload), f"events.json: result evidence leaked into {topic}")
+    close = ui.get("session/close") or {}
+    check(close.get("params") == {"session_id": "string"} and
+          close.get("result") == {"ok": True, "state": "closed"} and
+          set(close.get("errors") or ()) == {"INVALID_ARGUMENT", "NOT_FOUND",
+              "PERMISSION_DENIED", "READ_ONLY_SESSION", "ORIGIN_MISMATCH"} <= codes,
+          "rpc.json: session/close must preserve authenticated, idle-only lifecycle")
+    check("session/close" in SessionRPC(None).handlers() and "session/close" in WRITE_METHODS
+          and all("session/close" not in methods for key, methods in directions.items()
+                  if key != "ui_to_core"),
+          "session/close must be a registered UI-only write")
+    for schema, number, version, methods in (
+        (rpc, "RFC-0019", "1.10.0", []),
+        (rpc, "RFC-0020", "1.11.0", []),
+        (rpc, "RFC-0021", "1.12.0", ["session/close"]),
+        (events, "RFC-0021", "2.1.0", []),
+        (rpc, "RFC-0022", "1.13.0", []),
+        (events, "RFC-0022", "2.2.0", []),
+        (rpc, "RFC-0023", "1.14.0", ["module/pair.complete"]),
+        (rpc, "RFC-0030", "1.15.0", []),
+        (rpc, "RFC-0032", "1.16.0", []),
+        (events, "RFC-0024", "2.3.0", []),
+        (events, "RFC-0030", "2.4.0", []),
+    ):
+        blocks = [b for b in schema.get("x-vade", {}).get("appends", ())
+                  if number in b.get("doc", "")]
+        check(len(blocks) == 1 and blocks[0].get("contract") == schema["id"]
+              and blocks[0].get("version") == version and blocks[0].get("adds") == methods
+              and blocks[0].get("rewrites") == "none" and (ROOT / blocks[0]["doc"]).is_file(),
+              f"{schema['id']}: invalid {number} append")
+
+
 def main() -> int:
     manifest = load("manifest.schema.json")
     errors = load("errors.json")
     rpc = load("rpc.json")
     config = load("config.schema.json")
+    memory_admin = load("memory-admin.json")
 
     check(manifest.get("x-vade", {}).get("contract") == "C-03", "manifest.schema.json: contract id != C-03")
     check(errors.get("id") == "C-04", "errors.json: id != C-04")
     check(rpc.get("id") == "C-05", "rpc.json: id != C-05")
     check(config.get("x-vade", {}).get("contract") == "C-18", "config.schema.json: contract id != C-18")
+    check_memory_admin(memory_admin)
+    check_module_config(rpc, manifest, config)
+    check_contract_rfc_pointers()
 
     expected = declared_codes()
     actual = set(errors.get("codes", {}))
@@ -1711,11 +2201,13 @@ def main() -> int:
     check_usage(config)
     check_llm_append(config)
     check_blob_routes()
+    check_ui_api_routes()
     check_manifest_models(manifest)
     check_tasks(config)
     check_ui(config, manifest, rpc)
     check_submit_parts(rpc)
     check_http_endpoints(rpc)
+    check_snapshot_contract(rpc)
 
     methods = {
         "module/register", "module/capabilities.update", "module/heartbeat",
@@ -1734,11 +2226,17 @@ def main() -> int:
     for direction in rpc.get("directions", {}).values():
         declared |= set(direction)
     check(methods <= declared, f"rpc.json missing methods: {sorted(methods - declared)}")
+    message = rpc.get("directions", {}).get("ui_to_core", {}).get("subagent/message", {})
+    check("csrf" in message.get("params", {}), "subagent/message missing browser CSRF proof")
+    check({"ORIGIN_MISMATCH", "PERMISSION_DENIED", "BUDGET_EXCEEDED"} <= set(message.get("errors", [])),
+          "subagent/message missing browser, live device or budget errors")
     check_model_methods(rpc)
+    check_model_discover(rpc)
     check(errors.get("codes", {}).get("MANIFEST_INVALID", {}).get("http") == 400, "MANIFEST_INVALID http must be 400")
 
     # ---------------------------------------------------------------- C-06 events
     events = load("events.json")
+    check_session_lifecycle(rpc, events, actual)
     check(events.get("id") == "C-06", "events.json: id != C-06")
     check(events.get("status") == "frozen", "events.json: status must be frozen")
     declared_events = dict(events.get("events") or {})
@@ -1795,8 +2293,8 @@ def main() -> int:
     # validator on the old side would silently drop the new state's events, so
     # the version is the one place that can warn it. A future RFC that only
     # appends fields must not quietly reuse 2.0.0 — this pins today's value.
-    check(events.get("version") == "2.0.0",
-          f"events.json: version must be 2.0.0 after the RFC-0008 enum widening (got {events.get('version')!r})")
+    check(events.get("version") == EVENTS_HEAD,
+          f"events.json: expected {EVENTS_HEAD} after the RFC-0008 major bump (got {events.get('version')!r})")
     appends = (events.get("x-vade") or {}).get("appends") or []
     rfc0008 = next((block for block in appends if isinstance(block, dict)
                     and "RFC-0008" in str(block.get("doc") or "")), None)
@@ -1825,6 +2323,7 @@ def main() -> int:
     print("contracts: OK (C-03/C-04/C-05/C-06/C-18 frozen, 34 error codes, config metadata complete, "
           "RFC-0005 append green, RFC-0007 task family green, RFC-0010 session metadata green, "
           "RFC-0012 subagent family green, RFC-0014 session search green, RFC-0016 blob token green, "
+          "0.0.3 model discovery green, "
           "RFC-0003 layers green, event gate green)")
     return 0
 

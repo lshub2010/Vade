@@ -4,7 +4,7 @@
 |---|---|
 | 产品名 | **Vade Agent Runtime**（中文「偕行」），简称 **Vade**；包名 / URI scheme / 协议版本用 `vade` |
 | 版本 | v1.19（v1.18 + AMEND-21/22：客户端功能全集 52 条；19 条 UI/协议裁定——4 目的地、桌面双栏+可折叠右面板、C-09 扩到 11 组件、附件走 `POST /ui/blob`、只存压缩图、端上转写、Web **数据面**可写（D100 废止 D76，管理面 cookie 仍只读）、会话级模型优先、`waiting_input`、模块 UI 页面 C-19 待冻结） |
-| 对齐需求 | `requirements.md` v1.0 + AMEND-01～23 |
+| 对齐需求 | `requirements.md` v1.0 + AMEND-01～25 |
 | 状态 | **已确认**，可进入阶段 3 拆任务 |
 | 变更触发 | AMEND-02（多实例/多端）、AMEND-03（队列/中断）、AMEND-04（皮肤/底栏、T1）、AMEND-08（扩展点/知识库）、AMEND-09（记忆/自进化）、AMEND-12（三面分离/配对码）、AMEND-13（管理面鉴权/rekey）、AMEND-14（setup token）、AMEND-15（token 轮换）、AMEND-16（记忆/技能管理）、AMEND-17（WebView 反转/设备绑定/去 SSH）、AMEND-18（审查修正：setup 门禁/绑定签名/票顺序）、AMEND-19（自进化节流/记忆硬顶/配置面全量化）、AMEND-20（文档一致性修订）、AMEND-21（客户端功能全集 52 条）、AMEND-22（19 条 UI/协议裁定；D76 废止）、AMEND-23（七份 RFC 批准；C-04 `BUDGET_EXCEEDED` / C-05 `ui/tool.call` / C-06 2.0.0 待实施） |
 
@@ -979,6 +979,8 @@ edge = { from: "core", to: node.id, state, since, reason? }
 | **L2.5 邀请位** | 画布投放占位节点 → 出二维码与配对码 → 模块接入后原地转实心 | 等待态 | 必须 |
 | **L3 编排** | 在画布上新建模块并由 core 拉起进程 | — | **不做** |
 
+> **D112 / AMEND-25 的唯一例外**：此前各节的「不拉起模块进程」仍适用于所有手工、外部或未受信模块。运维另行审核并固定摘要的本机离线包，在设备签名管理员确认后，可由 Core 安装为独立进程并自动接入，见 [RFC-0031](rfc/RFC-0031-local-module-install.md)。不提供集群或任意命令编排。
+
 **L3 不做的理由**：core 不知道模块在哪台机器、用什么方式启动、依赖什么环境；一旦 core 承担拉起职责，它就从「消息中枢」变成「集群调度器」，用户必须把 SSH 凭据或 K8s token 交给它——这与「私钥只在 core」的安全模型方向相反，且把故障域从「一个模块挂了」扩大到「编排器挂了全挂」。跨机部署继续交给 compose / k8s，配置页只负责**把已经连上来的东西管好**。
 
 L2 的破坏性操作（停用、吊销）确认弹窗必须算出**影响面**，不是问「确定吗」：
@@ -1194,6 +1196,8 @@ v1.16 及更早只有零散提及（“监听、TLS、policy 超时、audit 保�
 2. 每个键必须有三个属性：**默认值 / 生效方式 / 所有者**。生效方式只有两种：`hot`（下一轮或下一次触发起用新值）与 `restart`（改文件 + 重启）。
 3. 优先级：`CLI > env > data/config.overrides.json > core.toml > 默认值`。页面写入只落 `overrides.json`，**永不回写 `core.toml`**——否则升级覆盖、diff 冲突、审计都说不清。
 4. 密钥类只接受**环境变量名**，`core.toml` 出现字面量 `api_key = "sk-…"` 直接拒绝启动（`21-C2:89`）。
+
+**为什么 `[evolve]` 里没有上游连接配置**（RFC-0017）：C-18 只描述 core 自己的配置，而 core 不下发配置给模块（`core_to_module` 没有配置通道）。模块的连接信息属于模块私有运行时配置，走模块自己的环境变量——与 `MEMORY_EMBEDDING_BASE_URL` 完全同构。想让它在管理面可见，走 C-16 `memory/admin_stats` 的只读 `evolve` 块；想让它可以热改，必须先有 `module/config` 通道（RFC-0017 §8），不能靠往 C-18 加键——那会得到一个「页面能改、进程读不到」的死键。
 
 **`[core]` / `[tls]` / `[policy]` / `[audit]`**
 

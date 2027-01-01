@@ -8,6 +8,7 @@ readable "no capability" turn instead of crashing (FR-1.4).
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from ..errors import VadeError
 from ..logging import get_logger
 
 from .manager import SessionLog
+from .models import CANCELLED_BEFORE_EXECUTION, Message, Session, TurnState
 from .queue import TurnQueue
 from .rpc import SessionRPC
 from .sqlite_store import SQLiteStore
@@ -199,7 +201,7 @@ def install(app: Any) -> Any:
     registry = getattr(app, "registry", None)
     # RFC-0005: the catalog/resolver are read-only views over the registry +
     # `[llm]`; the queue asks the resolver at dequeue (§5.3), never at submit.
-    resolver = _build_model_resolver(cfg, registry)
+    resolver = _build_model_resolver(cfg, registry, data_dir)
     log.set_model_resolver(resolver)
     log.set_usage_accounting(_build_usage(cfg, store, log, data_dir))
     approval = _LazyApproval(app)
@@ -246,6 +248,10 @@ def install(app: Any) -> Any:
         blob_store=BlobStore(data_dir / "blobs"),
         core_tools=core_tools,
         catalog=catalog_port,
+        result_observer=getattr(getattr(app, "event_bus", None), "evidence", None),
+    )
+    engine.context.apply_memory_limit(
+        cfg.get("memory.session_inject_char_limit", engine.context.memory_budget.char_limit)
     )
     log.set_executor(engine.run_turn)
     log.set_cancel_hook(lambda turn_id: router.cancel_turn(turn_id) if router is not None else None)
@@ -254,6 +260,10 @@ def install(app: Any) -> Any:
     )
     log.approval_port = approval
     log.input_port = getattr(app, "input_port", None)
+    # The audit sink for transport-level session facts (a sink overflow closing
+    # a socket). `audit` installs before `session` (alphabetical), so the
+    # adapter already exists; `None` on a bare App simply disables the row.
+    log.audit = getattr(app, "audit", None)
     # `app.on_session_end` is the slot every component appends to (C3d's
     # `session.closed` beat, C5a's grant cleanup). Without this line the list
     # was never traversed, so `SessionLog.close()` published nothing. It is
@@ -264,6 +274,8 @@ def install(app: Any) -> Any:
         hooks = []
         app.on_session_end = hooks
     log.set_session_end_hooks(hooks)
+    log.set_lifecycle_hooks(on_terminal=getattr(app, "on_turn_terminal", ()),
+                            on_delete=getattr(app, "on_session_delete", ()))
 
     rpc = SessionRPC(log, approval=lambda: getattr(app, "approval_port", None),
                      input_port=lambda: getattr(app, "input_port", None))
@@ -297,10 +309,10 @@ def install(app: Any) -> Any:
     return app
 
 
-def _build_model_resolver(cfg: Any, registry: Any) -> Any:
+def _build_model_resolver(cfg: Any, registry: Any, data_dir: Path) -> Any:
     from ..llm.catalog import ModelResolver
 
-    return ModelResolver(cfg, registry)
+    return ModelResolver(cfg, registry, data_dir=data_dir)
 
 
 def _build_usage(cfg: Any, store: Any, log: Any, data_dir: Path) -> Any:
@@ -321,16 +333,100 @@ def _build_usage(cfg: Any, store: Any, log: Any, data_dir: Path) -> Any:
     return UsageAccounting(config=cfg, store=store, audit_reader=reader, emit=log.emit)
 
 
+def _prompt_history(session: Session) -> list[Message]:
+    """Reconstruct execution order for the provider, not the durable UI log.
+
+    A submit persists its user row immediately; the prior answer can land
+    *after* several such rows. Turns are stored in FIFO order (rowid, even
+    when timestamps tie), so group each visible turn's rows stably and stop
+    at the head. No prompt may include the user text of a future turn.
+    """
+    from ..loop.context import filter_superseded
+
+    known = {turn.id for turn in session.turns}
+    # Pre-versioning rows without a known turn stay with the preceding
+    # visible block, or at the front if they precede all known turns.
+    buckets: dict[str | None, list[Message]] = {None: []}
+    # A regeneration references its original user row. Only an attempt in
+    # the executed FIFO prefix may claim it, never a queued/cancelled retry.
+    executed_inputs: dict[str, str] = {}
+    for turn in session.turns:
+        if turn.state == TurnState.QUEUED:
+            continue
+        # Both cases precede executor entry. A real interruption, even
+        # without a first delta, must retain the user's input. Explicit
+        # regeneration reuses the superseded turn's user row (RFC-0006 §6.2).
+        never_executed = (
+            (turn.state == TurnState.CANCELLED and turn.started_at is None)
+            or (turn.state in (TurnState.INTERRUPTED, TurnState.FAILED)
+                and turn.stopped_reason == CANCELLED_BEFORE_EXECUTION)
+        )
+        if never_executed:
+            continue
+        buckets[turn.id] = []
+        if turn.parent_turn_id and turn.user_message_id:
+            executed_inputs.setdefault(turn.user_message_id, turn.id)
+        if turn.state in (TurnState.RUNNING, TurnState.WAITING_INPUT, TurnState.WAITING_APPROVAL):
+            break
+
+    block = buckets[None]
+    for message in filter_superseded(session.messages, session.turns):
+        if message.turn_id in known:
+            owner = message.turn_id
+            if owner not in buckets:
+                if message.role != "user" or message.id not in executed_inputs:
+                    continue
+                owner = executed_inputs[message.id]
+            block = buckets[owner]
+        block.append(message)
+    return _paired_tool_history([message for group in buckets.values() for message in group])
+
+
+def _paired_tool_history(rows: list[Message]) -> list[Message]:
+    """Keep complete tool batches in the prompt after FIFO/version filtering.
+
+    Older files have results without call metadata. An interrupt can also
+    leave a partial batch. Preserve ordinary assistant text, but never invent
+    arguments, replay a tool, or modify the UI transcript to repair a prompt.
+    """
+    kept: list[Message] = []
+    index = 0
+    while index < len(rows):
+        head = rows[index]
+        index += 1
+        if head.role == "tool":
+            continue  # no preceding assistant in this view
+        if head.role != "assistant":
+            kept.append(head)
+            continue
+
+        start = index
+        while index < len(rows) and rows[index].role == "tool":
+            index += 1
+        if not head.tool_calls and start == index:
+            kept.append(head)
+            continue
+        results = rows[start:index]
+        ids = {call.get("id") for call in head.tool_calls}
+        if (len(ids) == len(head.tool_calls) == len(results) and all(ids)
+                and all(m.turn_id == head.turn_id for m in results)
+                and ids == {m.tool_call_id for m in results}):
+            kept.append(head)
+            kept.extend(results)
+        elif head.content or head.parts:
+            kept.append(replace(head, tool_calls=()))
+    return kept
+
+
 def _history_of(log: Any, *, layered: bool = False) -> Any:
     from ..loop.catalog import is_catalog_message
-    from ..loop.context import filter_superseded
 
     def history(session_id: str) -> tuple[Any, ...]:
         session = log.get_session(session_id)
         if session is None:
             return ()
         # RFC-0006 §6.6: drop replaced versions before anything fits the window.
-        kept = filter_superseded(session.messages, session.turns)
+        kept = _prompt_history(session)
         if layered:
             # RFC-0003: the catalog message is part of the model's context.
             return tuple(kept)
@@ -356,8 +452,6 @@ def _build_llm(cfg: Any, *, router: Any = None, registry: Any = None) -> Any:
     if provider == "module":
         from ..llm.module import ModuleLLMProvider
 
-        # `fallback_to_builtin` is read with a default because C-18 does not
-        # declare it yet (see RESULT: config schema gap, not a C3 decision).
         fallback = builtin if cfg.get("llm.fallback_to_builtin", True) else None
         return ModuleLLMProvider(
             router,
@@ -377,5 +471,5 @@ def _build_builtin(cfg: Any) -> Any:
     return OpenAICompatProvider(
         base_url=str(base_url),
         model=str(cfg.get("llm.model", "gpt-4o-mini")),
-        api_key_env=str(cfg.get("llm.api_key_env", "VADE_LLM_API_KEY")),
+        api_key_env=str(cfg.get("llm.api_key_env", "")),
     )

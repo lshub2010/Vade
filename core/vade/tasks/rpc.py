@@ -13,8 +13,11 @@ and `task/log_tail` on an explicitly read-only session and refuses
 from __future__ import annotations
 
 from typing import Any, Awaitable, Callable, Mapping
+from uuid import uuid4
 
 from ..errors import VadeError
+from ..session.workspaces import live_owner, require_proof
+from .models import Task, TaskState
 
 __all__ = ["TaskRPC"]
 
@@ -29,8 +32,9 @@ def _read_only(connection: Any) -> bool:
 
 
 class TaskRPC:
-    def __init__(self, registry: Any) -> None:
+    def __init__(self, registry: Any, *, session_log: Any = None) -> None:
         self.registry = registry
+        self._sessions = session_log
 
     def handlers(self) -> dict[str, Callable[[Any, Mapping[str, Any]], Awaitable[Any]]]:
         return {
@@ -121,7 +125,47 @@ class TaskRPC:
                 "INVALID_ARGUMENT", f"text must be 1..{_TEXT_MAX} characters",
                 data={"field": "text"},
             )
-        return await self.registry.message(task_id, text)
+        if self._sessions is None or not self.registry.limits.subagent_message:
+            return await self.registry.message(task_id, text)
+
+        # Capture the caller on this request only. A registry-wide closure would
+        # let a second connection replace the first writer while it was waiting.
+        owner = live_owner(connection)
+        require_proof(connection, params)
+
+        async def enqueue(task: Task, body: str) -> str:
+            parent, target = task.session_id, task.child_session_id
+
+            # Retain only the task binding after commit. A late worker status
+            # can overwrite CANCELLING while the cancel token is still set.
+            def can_start() -> bool:
+                current = self.registry.get(task_id)
+                return (current is not None and current.session_id == parent
+                        and current.child_session_id == target and not current.is_terminal
+                        and current.state is not TaskState.CANCELLING
+                        and self.registry.cancel_token(task_id) is None)
+
+            def check() -> None:
+                if _read_only(connection) or live_owner(connection) != owner:
+                    raise VadeError("READ_ONLY_SESSION", "the requesting device is no longer writable")
+                require_proof(connection, params)
+                if not target or target == parent or not can_start():
+                    raise VadeError("INVALID_ARGUMENT", "the subagent is no longer active")
+                for sid in (parent, target):
+                    session = self._sessions.session_metadata(sid)
+                    if session is None or session.state != "open":
+                        raise VadeError("NOT_FOUND", "the conversation is unavailable")
+
+            check()
+            # SessionLog owns validation, budget checks, queue limits and events.
+            # No redirect by a caller-supplied child id and no in-turn steering.
+            turn, _ = await self._sessions.submit(
+                target, [{"type": "text", "text": body}], uuid4().hex,
+                device_id=owner, before_commit=check, can_start=can_start,
+            )
+            return turn.id
+
+        return await self.registry.message(task_id, text, enqueue=enqueue)
 
     # --------------------------------------------------------------- helpers
     @staticmethod

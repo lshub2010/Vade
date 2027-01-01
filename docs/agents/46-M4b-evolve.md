@@ -205,6 +205,8 @@ modules/memory/src/memory_module/evolve/
 3. `negative_feedback == false`；
 4. `self_corrected == false`（AMEND-19）——轨迹里出现过“推翻前序结论”的，是纠错案例，不是最佳实践。
 
+**连接配置在哪（RFC-0017）**：`MEMORY_EVOLVE_LLM_BASE_URL` / `_API_KEY_ENV` / `_MODEL` / `_TIMEOUT_S` 是**模块私有环境变量**，不在 C-18 的 `[evolve]` 段（core 没有配置下发通道）。管理面通过 `memory/admin_stats` 里只读的 `evolve` 块展示连接状态；该块绝不返回密钥，只返回环境变量名与 `key_present`。
+
 **失败 / 自纠轨迹的去处**：不产 skill，但可以产 `lesson`（`[evolve] failure_learning=true` 时）。条件是 `evidence` 可定位——哪个工具、返回什么、哪条断言被推翻。这样“失败学不到”被补上，同时不把错误流程写成 skill。
 
 生成流程：
@@ -253,6 +255,15 @@ model = "cheap"              # 走 M4a 的 LLM 配置，不复用 core 的 llm-a
 ```
 
 > 这些键的**权威定义**在 `design.md §7.9.1` / 契约 C-18，这里只是 M4b 读到的子集。加键先改 C-18，不要在 `config.py` 里自己加——否则 core 的 schema 校验会以「未知键」拒绝启动。
+
+**但 `[evolve]` 里不会、也不能有模型连接配置**（RFC-0017）：
+
+- core **不下发配置给模块**——`core_to_module` 只有 7 个方法（`tools/call`、`tools/cancel`、`prompts/get`、`events/deliver`、`module/drain`、`state/get`、`page/get`），`module_to_core` 6 个方法里也没有「取配置」。注册是单向的：模块发 `module/register`，core 只回一个 result。
+- `[evolve].*` 在本 core 里除 `allow_transcript` 与 `allowlist` 两处事件闸外**没有消费者**（`core/vade/admin/app.py:1850-1852` 有逐字注释）。往 C-18 加 `base_url` 只会得到一个「页面能填、保存成功、模块读不到」的死键。
+- 正确的家是**模块自己的环境变量**，与 embedder 的 `MEMORY_EMBEDDING_BASE_URL`（`settings.py:150`）完全同构：`MEMORY_EVOLVE_LLM_BASE_URL` / `_API_KEY_ENV` / `_MODEL` / `_TIMEOUT_S`。
+- 想让它在管理面**可见**：走 C-16 `memory/admin_stats` 的只读 `evolve` 块（RFC-0017）。想让它可以**热改**：必须先有 `module/config` 通道（RFC-0017 §8，需 C-05 升版，横跨 9 个仓）。**不要**把「可见」和「可改」绑成一件事交付。
+
+> 另注：`model = "cheap"` 是**成本档位标签**，不是 provider 模型 id——全仓只有 `skillgen.py:402` 把它写进 `derived_from.model` 做溯源。真实请求的 model id 来自 `MEMORY_EVOLVE_LLM_MODEL`，未配则回落到该标签（并打启动警告）。
 
 - `enabled=false` → 不订阅、不消费、不产生任何写入；日志打一行 `evolve disabled`。
 - `nudge_interval` 热改：新值从**下一个计数周期**起算，已累计计数不重置——否则改小后可能立刻连触两次。

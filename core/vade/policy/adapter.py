@@ -9,10 +9,11 @@ every approval dialog open on a stopped turn.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from ..loop.ports import ApprovalDecision, ApprovalRequest
 from .approval import ApprovalManager, PendingApproval
+from .engine import PolicyEngine
 
 __all__ = ["PolicyAdapter"]
 
@@ -20,6 +21,11 @@ __all__ = ["PolicyAdapter"]
 class PolicyAdapter:
     def __init__(self, manager: ApprovalManager) -> None:
         self.manager = manager
+
+    @property
+    def engine(self) -> PolicyEngine:
+        """Expose the same judgement to C-19 before it mints a page call."""
+        return self.manager.engine
 
     @property
     def timeout_s(self) -> float:
@@ -65,5 +71,7 @@ class PolicyAdapter:
 
     #: C3's `approval/decide` handler calls this after authenticating the actor.
     async def decide(self, request_id: str, decision: str, scope: str = "once",
-                     by: str | None = None, *, actor_kind: str = "") -> Any:
-        return await self.manager.decide(request_id, decision, scope, by, actor_kind=actor_kind)
+                     by: str | None = None, *, actor_kind: str = "",
+                     native_guard: Callable[[PendingApproval], bool] | None = None) -> Any:
+        return await self.manager.decide(request_id, decision, scope, by,
+                                         actor_kind=actor_kind, native_guard=native_guard)

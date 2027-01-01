@@ -21,7 +21,9 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from ..errors import VadeError
-from .models import Message, QueueItem, Turn, TurnState, message_ref, new_id, now_ms
+from .models import (
+    CANCELLED_BEFORE_EXECUTION, Message, QueueItem, Turn, TurnState, message_ref, new_id, now_ms,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -52,6 +54,7 @@ class TurnQueue:
         max_pending: int = 100,
         clock: Callable[[], int] = now_ms,
         resolve_model: Callable[[Turn], tuple[str | None, str | None]] | None = None,
+        resolve_effort: Callable[[str, str | None], str | None] | None = None,
         pre_terminal_hook: Callable[[str, TurnState, "str | None"], Awaitable[Any]] | None = None,
         partial_provider: Callable[[str], str] | None = None,
     ) -> None:
@@ -69,6 +72,7 @@ class TurnQueue:
         #: running turn keeps the model it started with. `None` = no resolver
         #: installed (unit tests and an unwired core keep the old behaviour).
         self._resolve_model = resolve_model
+        self._resolve_effort = resolve_effort
         #: RFC-0006 §4.2: reads the text already streamed for a turn so an
         #: interrupt can persist it. A callable, not a back-reference to the
         #: engine, keeps the queue free of loop-level state.
@@ -81,6 +85,12 @@ class TurnQueue:
         self._claim_seq = 0
         self._running: QueueItem | None = None
         self._worker: asyncio.Task[None] | None = None
+        #: True from the first line of a `_run_loop` body to its `finally`.
+        #: `_worker` alone cannot carry "one worker" (`shutdown()` clears the
+        #: reference while the body can still be unwinding) and a second body
+        #: would dequeue from the same `_pending`, running two turns of one
+        #: session at once — the single guarantee this class exists to make.
+        self._worker_live = False
         #: Kept for `shutdown()`/introspection only: decisions are turn-scoped
         #: (`_turn_tasks`), never made off this mutable attribute.
         self._turn_task: asyncio.Task[Any] | None = None
@@ -156,7 +166,7 @@ class TurnQueue:
             self._finalized.popitem(last=False)
 
     def enqueue(self, turn: Turn, content: Sequence[Mapping[str, Any]], *,
-                claim: int | None = None) -> int:
+                claim: int | None = None, can_start: Callable[[], bool] | None = None) -> int:
         """Insert `turn`; `claim` is the slot `claim()` already reserved for it.
 
         With a claim the capacity decision was already made (and taken), so this
@@ -172,7 +182,8 @@ class TurnQueue:
                 )
         elif len(self._pending) + len(self._claims) >= self._max_pending:
             raise VadeError("OVERLOADED", f"queue is full ({self._max_pending} pending turns)")
-        item = QueueItem(turn=turn, content=tuple(dict(b) for b in content), enqueued_at=self._clock())
+        item = QueueItem(turn=turn, content=tuple(dict(b) for b in content),
+                         enqueued_at=self._clock(), can_start=can_start)
         self._pending.append(item)
         return len(self._pending)
 
@@ -236,21 +247,92 @@ class TurnQueue:
         # created a new one that ran turns into a closed store.
         if self._stopped:
             return
+        if self._worker_live:
+            # A loop body is already serving this queue, whatever `_worker`
+            # says. Creating another one here is the only way two workers can
+            # ever exist for one session, and it would run two turns at once.
+            return
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._run_loop(), name=f"queue-{self.session_id[:8]}")
 
     async def _run_loop(self) -> None:
+        if self._worker_live:  # pragma: no cover - guarded by `ensure_worker`
+            _log.error("session %s: refused a second queue worker", self.session_id)
+            return
+        self._worker_live = True
         try:
             # `_stopped` in the condition: `shutdown()` empties `_pending` and
             # finalizes each turn, but a worker resumed in between must never
             # dequeue one and announce `turn.started` after its terminal event.
             while self._pending and not self._stopped:
                 item = self._pending.popleft()
-                await self._run_one(item)
+                try:
+                    await self._run_one(item)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # A turn must never take the worker with it. The exception
+                    # used to escape `_run_loop`: the worker task died with
+                    # nobody holding it ("Task exception was never retrieved"),
+                    # `_running` stayed set (so the session reported a live turn
+                    # forever and `session/delete` refused with `turn_active`),
+                    # and the `finally` below started a second worker for the
+                    # same session. The terminal state is still owed, so write
+                    # the fallback here and keep serving the queue.
+                    _log.exception(
+                        "session %s: turn %s crashed while finishing",
+                        self.session_id, item.turn_id,
+                    )
+                    await self._fail_crashed_turn(item)
         finally:
+            self._worker_live = False
             self._worker = None
             if self._pending and not self._stopped:  # a submit raced the loop exit
                 self.ensure_worker()
+
+    async def _fail_crashed_turn(self, item: QueueItem) -> None:
+        """Last-ditch `turn.failed{INTERNAL}` for a turn whose finalize raised.
+
+        A retry, not a second write: `_finalize` is the only terminal writer and
+        it refuses a turn that already finalized, so a turn whose terminal row
+        and event did land is left untouched. What is left here is a turn that
+        has no durable terminal state — it must get one, or the row stays
+        `running` for the life of the process (a client sees a turn that never
+        ends and `session/delete` answers `turn_active` forever).
+
+        If even this write fails the queue stops pretending: `_running` and the
+        in-flight markers are cleared so the session is not permanently active,
+        and the row is left for `reconcile_unfinished_turns` on the next start.
+        Nothing is raised — this runs inside the worker, and a raise here would
+        recreate the dead-worker bug it exists to prevent.
+        """
+        running = self._running
+        turn = (running.turn
+                if running is not None and running.turn_id == item.turn_id
+                else item.turn)
+        message = "internal error while executing the turn"
+        try:
+            await self._finalize(
+                turn,
+                TurnState.FAILED,
+                {"turn_id": turn.id, "code": "INTERNAL", "message": message,
+                 "state": TurnState.FAILED.value},
+                error_code="INTERNAL",
+                error_message=message,
+                usage=_unmeasured_usage(turn.model_id),
+                data={"reason": "internal"},
+            )
+        except Exception:
+            _log.exception(
+                "session %s: could not persist the terminal state of turn %s",
+                self.session_id, turn.id,
+            )
+            self._finalizing.discard(turn.id)
+            if self._running is not None and self._running.turn_id == turn.id:
+                self._running = None
+            if self._finish is not None and not self._finish.is_set():
+                self._finish.set()
+            self._release_cancel(turn.id, self._turn_tasks.get(turn.id))
 
     async def _run_one(self, item: QueueItem) -> None:
         """Run one turn to completion.
@@ -263,7 +345,28 @@ class TurnQueue:
         `_finalize` owns the release (it is the only writer), and it keeps the
         id in the bounded `_finalized` FIFO so late finishers stay refused.
         """
+        if item.can_start is not None and not item.can_start():
+            await self._finalize(
+                item.turn, TurnState.CANCELLED,
+                {"turn_id": item.turn_id, "by": "system", "state": TurnState.CANCELLED.value},
+            )
+            self._forget_turn(item.turn_id)  # no executor will consume the cancel flag
+            return
         await self._execute_one(item)
+
+    async def _guarded_execute(self, item: QueueItem) -> Any:
+        # Both start events and create_task can yield before the executor runs.
+        # A started turn must end as interrupted, via the task.cancelled() path.
+        running = self._running
+        if (running is None or running.turn_id != item.turn_id or self.is_finalized(item.turn_id)
+                or (item.can_start is not None and not item.can_start())):
+            raise asyncio.CancelledError
+        # Consume the guard only at actual executor entry, without yielding.
+        # An interruption before this point must not feed a later prompt.
+        entered = replace(item.turn, guard_pending=False)
+        self._save_turn(self.session_id, entered)
+        self._running = replace(running, turn=entered, can_start=None)
+        return await self._executor(entered, item.content)
 
     async def _execute_one(self, item: QueueItem) -> None:
         turn = item.turn.with_state(TurnState.RUNNING, started_at=self._clock())
@@ -271,6 +374,7 @@ class TurnQueue:
         if self._resolve_model is not None:
             try:
                 model_id, model_source = self._resolve_model(turn)
+                effort = self._resolve_effort(turn.session_id, model_id) if self._resolve_effort else None
             except VadeError as exc:
                 # A dangling explicit selection must fail loudly, never quietly
                 # fall back to another model (§5.2 row 1 / A11).
@@ -288,7 +392,7 @@ class TurnQueue:
                     data={"reason": reason} if reason else None,
                 )
                 return
-            turn = turn.with_state(TurnState.RUNNING, model_id=model_id)
+            turn = turn.with_state(TurnState.RUNNING, model_id=model_id, reasoning_effort=effort)
         item = item.with_turn(turn)
         self._running = item
         self._save_turn(self.session_id, turn)
@@ -301,7 +405,9 @@ class TurnQueue:
 
         finish = asyncio.Event()
         self._finish = finish
-        task = asyncio.create_task(self._executor(turn, item.content), name=f"turn-{turn.id[:8]}")
+        work = (self._guarded_execute(item) if item.can_start is not None
+                else self._executor(turn, item.content))
+        task = asyncio.create_task(work, name=f"turn-{turn.id[:8]}")
         self._turn_task = task
         self._turn_tasks[turn.id] = task
         task.add_done_callback(lambda _t: finish.set())
@@ -385,6 +491,16 @@ class TurnQueue:
         # this write is suspended. Ownership of the released marker lives here,
         # not in `_run_one`: this method is the only writer of a terminal state.
         self._finalizing.add(turn.id)
+        #: `persisted` is the honest answer to "did the terminal state land?".
+        #: It gates the `_finalized` tombstone AND the local completion marks:
+        #: `store.append` commits the row, the messages and the event in ONE
+        #: transaction, so a write that raised wrote nothing and the turn is
+        #: still unfinished. The old `finally` recorded the tombstone
+        #: unconditionally, which turned a failed write into "already done" —
+        #: the worker woke up, saw the marker and returned, `_running` stayed
+        #: set (a session that is `turn_active` forever) and the client watched
+        #: a turn run until the next process start.
+        persisted = False
         try:
             # RFC-0008 S5: a pending `turn.input_resolved` must be written BEFORE the
             # turn's terminal event, or the dialog is left open forever (C-06 forbids
@@ -402,6 +518,14 @@ class TurnQueue:
                                  exc_info=True)
             if state is not TurnState.COMPLETED or turn.state is not TurnState.COMPLETED:
                 turn = turn.with_state(state, ended_at=turn.ended_at or self._clock())
+            if turn.guard_pending:
+                # The worker may still hold the immutable pre-entry copy. Only
+                # a live guard indicates an execution that never started.
+                running = self._running
+                if (state is TurnState.FAILED and running is not None
+                        and running.turn_id == turn.id and running.can_start is not None):
+                    turn = replace(turn, stopped_reason=CANCELLED_BEFORE_EXECUTION)
+                turn = replace(turn, guard_pending=False)
             if error_code is not None or error_message is not None:
                 # RFC-0005 §6.1/C-04: the failure has to survive on the ROW, not
                 # only in the `turn.failed` payload. `turns.error_code` /
@@ -437,15 +561,33 @@ class TurnQueue:
             # `update_turn` followed by the event's own upsert.
             await self._emit(self.session_id, event_type, payload, messages=messages,
                              turns=(turn,))
+            # Durable. Only now may the turn be remembered as finalized — see
+            # the `persisted` note above — and only now is it safe to forget it.
+            persisted = True
             if self._running is not None and self._running.turn_id == turn.id:
                 self._running = None
-            await self._emit(self.session_id, "queue.updated", self.state_payload())
+            try:
+                await self._emit(self.session_id, "queue.updated", self.state_payload())
+            except Exception:
+                # The terminal row and event are already committed; this is a
+                # derived snapshot the next event supersedes. Its failure must
+                # not roll the turn back, re-finalize it, or tell the caller the
+                # turn did not end.
+                _log.warning("session %s: queue.updated after terminal write failed",
+                             self.session_id, exc_info=True)
         finally:
+            # Rollback: whatever happened, no terminal write is in flight any
+            # more, so a retry must be allowed. `_running` is only cleared on the
+            # success path above — on failure the turn is still live (the worker
+            # or `_fail_crashed_turn` writes the fallback terminal state), and a
+            # failure that cleared it would report the turn as finished while
+            # the row still says `running`.
             self._finalizing.discard(turn.id)
-            self._remember_finalized(turn.id)
-        if self._finish is not None and not self._finish.is_set():
-            self._finish.set()
-        self._release_cancel(turn.id, task)
+            if persisted:
+                self._remember_finalized(turn.id)
+                if self._finish is not None and not self._finish.is_set():
+                    self._finish.set()
+                self._release_cancel(turn.id, task)
 
     def _partial_message(self, turn_id: str) -> tuple[str, Message | None]:
         """The already-streamed text for `turn_id` and its `partial=true` row.
@@ -486,6 +628,12 @@ class TurnQueue:
             # `reconcile_unfinished_turns` already writes `restart` this way, so
             # a shutdown writes `shutdown` and a client can tell the two apart.
             payload["data"] = {"reason": reason}
+        # The event retains the cause (e.g. shutdown). The row also needs
+        # to distinguish an unused guard from an executor interrupted mid-run.
+        running = self._running
+        if running is not None and running.turn_id == turn.id and running.can_start is not None:
+            turn = replace(turn, stopped_reason=CANCELLED_BEFORE_EXECUTION)
+        elif reason is not None:
             turn = replace(turn, stopped_reason=reason)
         if message is not None:
             turn = turn.with_state(TurnState.INTERRUPTED, partial_message_id=pointer)
@@ -694,7 +842,9 @@ class TurnQueue:
         for item in queued:
             if self.is_finalized(item.turn_id):
                 continue
-            turn = replace(item.turn, stopped_reason="shutdown")
+            # Shutdown can drain a follow-up before it reaches the dequeue check.
+            stopped = CANCELLED_BEFORE_EXECUTION if item.can_start is not None else "shutdown"
+            turn = replace(item.turn, stopped_reason=stopped)
             await self._finalize(
                 turn, TurnState.INTERRUPTED,
                 {"turn_id": item.turn_id, "by": "system",

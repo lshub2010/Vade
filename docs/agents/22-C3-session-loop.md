@@ -59,6 +59,7 @@ class SessionStore(Protocol):
 - 调用方（loop / router / queue）**只依赖接口**，不出现 SQL 字面量。
 - `append` 是「一批写」而不是「一条一写」——换 PG 时这里是事务边界。
 - `next_seq` 必须在存储侧原子分配（SQLite 用 `UPDATE ... RETURNING`），不能「读 + 1 + 写」。
+- SQLite 实现另有 `append_sequenced()`：把这一批的 seq 分配放进 `append` 的同一个事务（一次提交而不是两次）。写路径优先用它（有则用、无则退回 `next_seq` + `append`），`append` 的语义不变。
 - 换 PG 时只需新增 `pg_store.py`，**不改 loop**。v1 不实现 PG，但接口签名冻结。
 
 表结构（SQLite，`data/sessions.db`）：
@@ -75,8 +76,11 @@ CREATE TABLE events(session_id TEXT, seq INTEGER, type TEXT, payload TEXT, ts IN
 - `seq` **只由 core 分配**，在一个 session 内严格 `+1`，不允许跳号、不允许客户端指定。
 - 每个对外事件（`turn.*` / `queue.updated` / `module.status`）都先落 `events` 再广播；**先落盘后推送**，否则重连补发会缺条。
 - replay buffer 内存里保留最近 1000 条或 24h（先到为准）；`attach(last_seq)`：
-  - 覆盖 → 从 `last_seq+1` 补发，再切实时；
+  - 覆盖（**两端**：`oldest <= last_seq+1` 且 `last_seq <= store.last_seq`）→ 从 `last_seq+1` 补发，再切实时；
   - 不覆盖 → 返回 `snapshot`（消息树 + 队列 + 待审批），`from_seq` = 快照点。
+  - 空 buffer **一律**走快照：重启后的 buffer 从空开始，replay-only 的 attach 拿不到「只落库不落事件」的状态（`session/model.set` 是实证），而全新会话走快照的代价近似为零。
+  - 快照必须装进一帧（65519 字节）：C-05 1.7.0 冻结，**不升版、不删声明字段**，但正文**只传一份**——text-only 行的 `parts`（`content` 的投影）与每个 turn 的 `user_text`（`messages[]` 的投影）不上 wire，由快照级 `x-vade.dedup = {version, elided[], fallback{}}` 显式声明并给回退链：`parts` 缺省 → 由 `content` 合成单个 `text` part；`user_text` → `user_message_id` 指向的消息，旧 turn 该列为 NULL 时用 `messages[].turn_id` 兜底。带 image/file part 的行仍带 `parts`（顺序即数据）。超预算时**先丢可恢复的 `tasks` 并重新测量**（`tasks` 有 `task/list` 恢复通道，对话没有），再丢最旧的 `messages`/`turns` 并带 `truncated/omitted/truncated_before_seq`，单条超预算则截断（`content_truncated`；`pending_approvals[].args` 按最长字符串叶子截断并标 `args_truncated`，裁剪深度与复制深度同为 64，裁不动则整行保留并计入 `pending_copy_failed`）；只有仍超才丢 `pending_approvals`/`pending_inputs`，且必须带 `pending_truncated` + `omitted_approvals`/`omitted_inputs` + `truncated=true`；没有 tasks 组件时不得注入空 `tasks`。**绝不**回 `PAYLOAD_TOO_LARGE`；每次截断写 `session.snapshot_truncated` 审计。
+  - 快照带 `running_partial{turn_id,text,chars}`：进行中回合已经流出的正文只在 `turn.delta` 里，快照不带它就等于新 attach 的客户端永久少一段。
 - 客户端可能收到重叠片段，**客户端按 seq 去重**（写进 `schema/events.json` 的说明）。
 
 ### T2 · 队列与中断（1 天）
@@ -331,6 +335,9 @@ pytest core/tests/e2e/test_turn_lifecycle.py -q -s
 | interrupt | 500ms 内 `interrupted`，下一个 turn 立刻开始；模块不响应 cancel 也不阻塞 |
 | replay 覆盖 | `attach(last_seq=N)` 补发 N+1 起，无重复无缺失 |
 | replay 不覆盖 | 返回 snapshot，消息树与队列与当前一致 |
+| `last_seq` 超前 / 空 buffer | 回 snapshot（不是 `snapshot:null`+零事件）；重启后 `last_seq=0` 能看到 `session/model.set` 的模型 |
+| 长会话 attach | 一帧内返回，`truncated`/`omitted`/`truncated_before_seq` 与实际丢弃一致，有审计行；单条 32 000 字不失败 |
+| 进行中快照 | `running_partial.text` == 已经流出的 delta 拼接；空闲时为 `null` |
 | 熔断 | 连续 5 次超时 → 后续快速失败 `UNAVAILABLE`；30s 后 half-open |
 | 工具名冲突 | `fs__read_file` 与 `fs2__read_file` 各自路由正确 |
 | 未知工具 | 不崩，模型收到可读错误并继续 |

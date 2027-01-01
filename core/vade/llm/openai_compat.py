@@ -82,6 +82,35 @@ class OpenAICompatProvider:
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
+    async def list_models(self) -> list[str]:
+        """Return the upstream `/models` ids, in server order.
+
+        This is discovery, not routing: the catalog still owns which ids are
+        selectable. Only `data[].id` strings are returned — capability fields
+        are never inferred from a model name. A non-2xx response is an error
+        (the caller decides whether to keep its last good list); it is never
+        reported as an empty catalog.
+        """
+        import httpx  # local import: the core must start without httpx
+
+        async with httpx.AsyncClient(timeout=self.timeout_s, transport=self._transport) as client:
+            response = await client.get(f"{self.base_url}/models", headers=self._headers())
+            if response.status_code >= 400:
+                # Never echo the request URL: `base_url` may carry userinfo or a
+                # query token, and this message reaches the browser/QQ UI.
+                raise RuntimeError(f"LLM /models returned HTTP {response.status_code}")
+            payload = response.json()
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            raise RuntimeError("LLM /models response is not a list")
+        ids: list[str] = []
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                model_id = row["id"].strip()
+                if model_id and model_id not in ids:
+                    ids.append(model_id)
+        return ids
+
     async def chat(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -90,6 +119,7 @@ class OpenAICompatProvider:
         stream: bool = True,
         model: str | None = None,
         attribution: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[Delta]:
         import httpx  # local import: the core must start without httpx
 
@@ -98,6 +128,8 @@ class OpenAICompatProvider:
         # builtin call has no module, which is exactly what `llm.call` records.
         requested = model.split("/", 1)[1] if model and model.startswith("builtin/") else model
         body: dict[str, Any] = {"model": requested or self.model, "messages": list(messages), "stream": stream}
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = reasoning_effort
         if stream:
             # RFC-0005 §6.1: OpenAI-compatible servers report no usage for a
             # streamed completion unless asked. Without this every turn lands

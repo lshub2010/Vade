@@ -1,3 +1,4 @@
+import { RefreshButton } from '../app/RefreshButton';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactElement } from 'react';
 import { ApiError, api } from '../app/api';
@@ -157,7 +158,10 @@ function SkillCard({
 }
 
 export function SkillsPage(): ReactElement {
-  const { readOnly } = useAuth();
+  const { mode } = useAuth();
+  // Approval and installation are not WebView operations (FR-9.47/8).
+  // Browser sessions are read-only as well.
+  const browser = mode === 'browser';
   const [items, setItems] = useState<SkillSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -212,63 +216,50 @@ export function SkillsPage(): ReactElement {
 
   return (
     <section className="page" aria-labelledby="skills-title">
-      <header className="page-head">
-        <div>
-          <h1 id="skills-title">技能</h1>
-          <p className="muted">
-            共 {rows.length} 个 · {pendingCount} 个待确认（提案 / 安装） · 生效变更从下一轮对话开始
-            {readOnly ? ' · 只读' : ''}
-          </p>
-        </div>
-        <button
-          type="button"
-          className="Button Button-ghost"
-          onClick={() => void load()}
-          disabled={loading}
-        >
-          {loading ? '刷新中…' : '刷新'}
-        </button>
+      <header className="page-summary">
+        <h1 id="skills-title">技能</h1>
+        <RefreshButton loading={loading} onClick={() => void load()} />
+        <p>共 {rows.length} 个技能 · {pendingCount} 个待确认 · 变更从下一轮对话生效</p>
       </header>
 
-      <div className="page-tabs" role="tablist" aria-label="技能">
-        <button
-          type="button"
-          role="tab"
-          id="skills-tab-review"
-          aria-selected={tab === 'review'}
-          aria-controls="skills-panel-review"
-          className={tab === 'review' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setTab('review')}
-        >
-          审核
-          {pendingCount > 0 ? <span className="tab-count">{pendingCount}</span> : null}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="skills-tab-install"
-          aria-selected={tab === 'install'}
-          aria-controls="skills-panel-install"
-          className={tab === 'install' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setTab('install')}
-        >
-          安装
-        </button>
-      </div>
+      {browser ? (
+        <div className="page-tabs" role="tablist" aria-label="技能">
+          <button
+            type="button"
+            role="tab"
+            id="skills-tab-review"
+            aria-selected={tab === 'review'}
+            aria-controls="skills-panel-review"
+            className={tab === 'review' ? 'tab-button tab-button-active' : 'tab-button'}
+            onClick={() => setTab('review')}
+          >
+            审核
+            {pendingCount > 0 ? <span className="tab-count">{pendingCount}</span> : null}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="skills-tab-install"
+            aria-selected={tab === 'install'}
+            aria-controls="skills-panel-install"
+            className={tab === 'install' ? 'tab-button tab-button-active' : 'tab-button'}
+            onClick={() => setTab('install')}
+          >
+            安装
+          </button>
+        </div>
+      ) : null}
 
       <div
-        role="tabpanel"
+        role={browser ? 'tabpanel' : 'region'}
         id="skills-panel-review"
-        aria-labelledby="skills-tab-review"
+        aria-labelledby={browser ? 'skills-tab-review' : 'skills-title'}
         className="tab-panel"
         hidden={tab !== 'review'}
       >
-        {readOnly ? (
-          <div className="notice notice-readonly" role="status">
-            浏览器会话只能查看：列表、diff、正文都能读，通过 / 驳回 / 回滚按钮不渲染。要审核请用 Vade App
-            打开管理面。
-          </div>
-        ) : null}
+        <div className="notice notice-readonly" role="status">
+          本页可查看技能列表、差异和正文。安装、审批和回滚需要在原生界面操作。
+        </div>
 
         {loadError ? (
           <div className="alert" role="alert">
@@ -307,35 +298,37 @@ export function SkillsPage(): ReactElement {
             <SkillCard
               key={row.name}
               row={row}
-              readOnly={readOnly}
+              readOnly
               onOpen={(name) => setOpenName(name)}
             />
           ))}
         </ul>
       </div>
 
-      <div
-        role="tabpanel"
-        id="skills-panel-install"
-        aria-labelledby="skills-tab-install"
-        className="tab-panel"
-        hidden={tab !== 'install'}
-      >
-        <SkillInstallPanel
-          readOnly={readOnly}
-          unsupported={unsupported}
-          onChanged={handleChanged}
-          onReview={(name) => {
-            setTab('review');
-            setOpenName(name);
-          }}
-        />
-      </div>
+      {browser ? (
+        <div
+          role="tabpanel"
+          id="skills-panel-install"
+          aria-labelledby="skills-tab-install"
+          className="tab-panel"
+          hidden={tab !== 'install'}
+        >
+          <SkillInstallPanel
+            readOnly
+            unsupported={unsupported}
+            onChanged={handleChanged}
+            onReview={(name) => {
+              setTab('review');
+              setOpenName(name);
+            }}
+          />
+        </div>
+      ) : null}
 
       {openName ? (
         <SkillDrawer
           name={openName}
-          readOnly={readOnly}
+          readOnly
           onClose={() => setOpenName(null)}
           onChanged={handleChanged}
         />

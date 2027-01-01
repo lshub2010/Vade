@@ -1,12 +1,15 @@
+import { Mark } from './Brand';
 import { Suspense, lazy } from 'react';
 import { useEffect } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { AuthProvider, useAuth } from './auth';
+import { documentMode, unsupportedDocument } from './host';
 import { isRoute, navigate, useRoute } from './router';
 import { Shell } from './Shell';
 import { LoginPage } from '../pages/LoginPage';
 import { NodesPage } from '../pages/NodesPage';
 import { SkillsPage } from '../pages/SkillsPage';
+import { MemoryPage } from '../pages/MemoryPage';
 import { AuditPage } from '../pages/AuditPage';
 import { SetupPage } from '../pages/SetupPage';
 import { SettingsPage } from '../pages/SettingsPage';
@@ -20,9 +23,7 @@ const TopologyPage = lazy(() => import('../canvas'));
 function BootScreen({ label = '正在检查登录状态…' }: { label?: string }): ReactElement {
   return (
     <div className="boot" role="status" aria-live="polite">
-      <span className="boot-mark" aria-hidden="true">
-        V
-      </span>
+      <Mark />
       <span className="muted">{label}</span>
     </div>
   );
@@ -48,6 +49,8 @@ function pageFor(path: string): ReactNode {
       );
     case '/skills':
       return <SkillsPage />;
+    case '/memory':
+      return <MemoryPage />;
     case '/audit':
       return <AuditPage />;
     case '/settings':
@@ -61,6 +64,7 @@ const TITLES: Record<string, string> = {
   '/nodes': '节点',
   '/topology': '拓扑',
   '/skills': '技能',
+  '/memory': '记忆',
   '/audit': '审计',
   '/settings': '设置',
   '/setup': '首次配置',
@@ -81,7 +85,9 @@ function Routes(): ReactElement {
   }
 
   // setup 页自己就是「未初始化」入口，不做鉴权守卫。
-  if (path === '/setup') return <SetupPage />;
+  if (path === '/setup') {
+    return documentMode === 'browser' ? <SetupPage /> : <Redirect to="/login" />;
+  }
 
   if (phase === 'checking') return <BootScreen />;
   if (phase !== 'authed') return <Redirect to="/login" />;
@@ -91,6 +97,9 @@ function Routes(): ReactElement {
 }
 
 export function App(): ReactElement {
+  if (unsupportedDocument) {
+    return <BootScreen label="当前页面来源不受支持。请使用系统浏览器访问 Core 的 HTTPS 管理地址（只读）。" />;
+  }
   return (
     <AuthProvider>
       <Routes />

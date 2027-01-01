@@ -1,0 +1,19 @@
+# Apply after docker-compose.yml. Requires the reviewed Linux x86-64 archive
+# with its CPython 3.12 wheel lock. Use a different image from the trial stack.
+services:
+  vade-core:
+    image: "vade-core-local:${VADE_ARCHIVE_SHA256:?supply the reviewed archive digest}"
+    pull_policy: never
+    build:
+      network: none
+      args:
+        VADE_WHEEL_POLICY: locked
+    command: ["--config", "/etc/vade/core.toml", "--production", "--no-pair-banner"]
+    # Only the built-in provider (including fallback) may need a Core key.
+    # Do not forward the host environment or any module's env file.
+    env_file:
+      - path: "${VADE_RUNTIME_DIR:?set an absolute runtime directory outside this repository}/core-model.env"
+        required: false
+        format: raw
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

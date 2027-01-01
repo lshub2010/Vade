@@ -243,6 +243,29 @@ def test_host_header_must_match(ctx, app):
 
 
 # ---------------------------------------------------------------------- nodes
+def test_node_view_uses_wall_epoch_not_process_uptime():
+    from vade.admin.views import to_public_view
+
+    monotonic, wall = 142.0, 1_800_000_000.125
+    registry = Registry(clock=lambda: monotonic, wall_clock=lambda: wall)
+    manifest = _manifest()
+    pair = (manifest.module_id, manifest.instance_id)
+    registry.register(manifest, fingerprint="a" * 16, connection_id="current")
+    assert to_public_view(registry.get(*pair))["last_seen"] == wall
+    # If NTP moves the clock back, elapsed time still increases. Frames from
+    # a replaced connection cannot advance either timestamp.
+    monotonic += 4.5
+    wall -= 30.0
+    registry.touch(*pair, connection_id="prior")
+    assert to_public_view(registry.get(*pair))["last_seen"] == wall + 30.0
+    registry.touch(*pair, connection_id="current")
+    record = registry.get(*pair)
+    assert record.last_frame_at == monotonic
+    assert to_public_view(record)["last_seen"] == wall
+    registry.mark_disconnected(*pair, connection_id="current")
+    assert to_public_view(registry.get(*pair))["last_seen"] == wall
+
+
 def test_node_list_is_whitelisted_and_endpoint_is_sanitised(ctx, app):
     async def scenario():
         registry = _registry(ctx)
@@ -440,39 +463,47 @@ def test_config_rejects_unknown_keys_and_dangerous_changes_need_confirm(ctx, app
         assert unknown.status_code == 400
         assert unknown.json()["code"] == "UNKNOWN_CONFIG_KEY"
 
+        # `evolve.enabled` defaults to False (schema), so switching it ON is not
+        # the dangerous direction, and re-saving the default is not a change at
+        # all — the confirm gate must not fire on either.
+        enabled = await client.put("/admin/api/config",
+                                   json={"key": "evolve.enabled", "value": True},
+                                   headers=bearer(token))
+        assert enabled.status_code == 200, enabled.text
+
         needs_confirm = await client.put("/admin/api/config",
                                          json={"key": "evolve.enabled", "value": False},
                                          headers=bearer(token))
         assert needs_confirm.status_code == 409
         assert needs_confirm.json()["code"] == "CONFIRM_REQUIRED"
 
-        applied = await client.put("/admin/api/config",
-                                   json={"key": "evolve.enabled", "value": False, "confirm": True},
-                                   headers=bearer(token))
-        assert applied.status_code == 200
-        assert applied.json()["applied"] is True
+        saved = await client.put("/admin/api/config",
+                                 json={"key": "evolve.enabled", "value": False, "confirm": True},
+                                 headers=bearer(token))
+        assert saved.status_code == 200, saved.text
+        # No evolve component exists in this core, so nothing picks the value up
+        # live: the honest answer is needs_restart, not a fake `applied: true`.
+        assert saved.json()["applied"] is False
+        assert saved.json()["needs_restart"] is True
 
         items = {i["key"]: i for i in (await client.get("/admin/api/config", headers=bearer(token))).json()["items"]}
         assert items["evolve.enabled"]["value"] is False
         assert items["evolve.enabled"]["source"] == "overrides"
+        assert items["evolve.enabled"]["mode"] == "hot"  # no consumer here: PUT reports restart
 
     asyncio.run(scenario())
 
 
-def test_unimplemented_feature_endpoints_answer_501_not_404(ctx, app):
-    """C5b's memory routes are in the schema but not built in this batch.
+def test_memory_routes_are_wired_and_degrade_without_a_port(ctx, app):
+    """A core without the memory component answers UNSUPPORTED, not an empty page.
 
-    Every shape the schema declares — including nested actions — must answer 501
-    `UNSUPPORTED`. A 404 reads as a broken build or a typo'd URL and leaves the
-    UI unable to say "not in this build"; a 501 can be labelled. Skills were in
-    this list until `admin/skills.py` landed; their coverage lives in
-    `test_skills.py`.
+    The blanket 501 placeholders were replaced by `admin/memory.py`; the real
+    handler coverage lives in `test_memory.py`. Two things stay here: a missing
+    component must still be a labelled 501 (never a fake empty list), and the
+    action routes are POST-only, so `GET`/`PATCH` are 405 — matching the C-08
+    declaration that there is no edit endpoint.
     """
-    paths = (
-        "/admin/api/memory", "/admin/api/memory/stats", "/admin/api/memory/m1",
-        "/admin/api/memory/m1/promote", "/admin/api/memory/m1/archive",
-        "/admin/api/memory/m1/restore",
-    )
+    paths = ("/admin/api/memory", "/admin/api/memory/stats", "/admin/api/memory/m1")
 
     async def scenario():
         client = client_for(app)
@@ -484,5 +515,11 @@ def test_unimplemented_feature_endpoints_answer_501_not_404(ctx, app):
             response = await client.get(path, headers=bearer(token))
             assert response.status_code == 501, (path, response.status_code, response.text)
             assert response.json()["code"] == "UNSUPPORTED", path
+        for path in ("/admin/api/memory/m1/promote", "/admin/api/memory/m1/archive",
+                     "/admin/api/memory/m1/restore"):
+            response = await client.get(path, headers=bearer(token))
+            assert response.status_code == 405, (path, response.status_code, response.text)
+        patch = await client.patch("/admin/api/memory/m1", json={}, headers=bearer(token))
+        assert patch.status_code == 405, patch.text
 
     asyncio.run(scenario())

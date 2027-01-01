@@ -13,22 +13,25 @@ several events atomically: an interrupt (turn row + partial message +
 message + `turn.superseded`/`message.edited` + `turn.queued`).
 
 Sinks are decoupled through a bounded per-connection queue. A slow or dead UI
-never blocks a turn — the queue fills, the connection is dropped, the turn goes
-on.
+never blocks a turn — the queue fills, the socket is closed with 1013 and an
+audit row is written, and the turn goes on.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
+from weakref import WeakValueDictionary
 
 from ..errors import VadeError
 from ..logging import get_logger
+from ..transport.connection import CLOSE_TRY_AGAIN, MAX_REPLY_BYTES
 from .limits import check_content_limits, content_text
 from .search import LIMIT_DEFAULT, validate_query
 from .models import (
@@ -46,6 +49,7 @@ from .parts import (
     resolve_attachments,
 )
 from .queue import TurnQueue
+from .quote import QUOTE, verify_quote
 from .replay import ReplayBuffer
 from .seq import SeqAllocator
 from .store import UNSET, SessionStore
@@ -74,11 +78,63 @@ TERMINAL_EVENT_TYPES = frozenset(
 #: one id per turn for the life of the process.
 _TOMBSTONE_LIMIT = 1024
 #: Room a replay must leave behind in the bounded per-connection sink queue:
-#: `session.attached` plus one live event. A backlog that does not fit is
+#: `session.attached`, the `turn.completed` + `queue.updated` pair a finalizing
+#: turn emits back to back, and slack for whatever live traffic arrives while
+#: the writer task has not been scheduled yet. A backlog that does not fit is
 #: answered with a snapshot instead of a replay the sink worker would silently
 #: drop (`SinkWorker.drop()` also unregisters itself, so the client would end up
 #: attached to nothing).
-ATTACH_REPLAY_RESERVE = 2
+#:
+#: It was 2 — exactly one short of that pair — so a backlog of `cap - 2` was
+#: accepted and then overflowed on the frames the attach itself provoked.
+ATTACH_REPLAY_RESERVE = 8
+
+#: Bytes of a `ui/attach` reply reserved for the JSON-RPC envelope and the
+#: `{session_id, from_seq, snapshot}` wrapper. `snapshot` is bounded against
+#: `MAX_REPLY_BYTES - this`, because `Connection._send_result` judges the
+#: ENCODED envelope: a snapshot that only fits on its own does not fit at all,
+#: and the whole reply is replaced by PAYLOAD_TOO_LARGE when it does not.
+SNAPSHOT_ENVELOPE_RESERVE = 2048
+
+#: f15: the snapshot's text travels ONCE. `Message.to_snapshot` elides a
+#: text-only `parts` list (`content` is its exact projection) and
+#: `Turn.to_snapshot` elides `user_text` (it is the `content` of the turn's
+#: user row). C-05 1.7.0 still DECLARES both fields — no RFC-less version bump
+#: and no append block — but a reader must be told the row arrived in the
+#: elided form, so every snapshot carries this marker verbatim. Additive and
+#: always present, like the bounding counters: the shape never changes only
+#: because a session happens to be small.
+SNAPSHOT_DEDUP_PATHS: tuple[str, ...] = ("messages[].parts:text-only", "turns[].user_text")
+
+
+def _dedup_marker() -> dict[str, Any]:
+    """The `x-vade.dedup` block: what was elided and how to rebuild it."""
+    return {
+        "dedup": {
+            "version": 1,
+            "elided": list(SNAPSHOT_DEDUP_PATHS),
+            # Machine-readable fallback chain; the same text is in the
+            # `ui/attach` notes (C-05) and `docs/agents/22-C3-session-loop.md`.
+            "fallback": {
+                "messages[].parts": "content",
+                "turns[].user_text": "user_message_id -> messages[].id; "
+                                     "messages[].turn_id == turn.id when NULL",
+            },
+        },
+    }
+
+
+class _ArgsTooComplex(Exception):
+    """A pending approval's `args` exceeded the bounded-copy limits.
+
+    Not an error for the caller of `snapshot()`: the row is kept whole and
+    counted (`pending_copy_failed`), it is simply never clipped in place.
+    """
+
+
+def _wire_size(obj: Any) -> int:
+    """UTF-8 byte count of the exact encoding the transport seals."""
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 #: RFC-0006 §6.4 reasons carried on `turn.queued` / `turn.superseded`.
 REASON_SUBMIT = "submit"
@@ -171,15 +227,30 @@ def _validate_sort_order(value: Any) -> int:
 
 
 class SinkWorker:
-    """Bounded outbound queue + writer task for one attached connection."""
+    """Bounded outbound queue + writer task for one attached connection.
 
-    def __init__(self, sink: EventSink, *, maxsize: int = 256, on_drop: Callable[[str], None] | None = None) -> None:
+    Overflow is a first-class outcome, not a silent detach. `offer` used to
+    return `False`, `_broadcast` threw the value away, and `drop()` quietly
+    unregistered the worker: the client stayed "attached" to a session it
+    would never hear from again, with no error and no close. Now an overflow
+    calls `on_overflow`, which the log uses to write an audit row and close the
+    socket with 1013 — a client that cannot keep up loses the connection (and
+    reconnects to a snapshot), never the truth.
+    """
+
+    def __init__(self, sink: EventSink, *, maxsize: int = 256,
+                 on_drop: Callable[[str], None] | None = None,
+                 on_overflow: Callable[["SinkWorker"], None] | None = None) -> None:
         self.sink = sink
         self.sink_id = new_id()
         self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=maxsize)
         self._task: asyncio.Task[None] | None = None
         self._on_drop = on_drop
+        self._on_overflow = on_overflow
         self.dropped = False
+        #: Frames that never made it into the queue. Counted, not swallowed:
+        #: the audit row and the close code both come from this event.
+        self.overflowed = 0
 
     def start(self) -> None:
         if self._task is None:
@@ -192,8 +263,20 @@ class SinkWorker:
             self._queue.put_nowait(event)
             return True
         except asyncio.QueueFull:
-            self.drop()
+            self._overflow()
             return False
+
+    def _overflow(self) -> None:
+        """Full queue: stop accepting, then tell the owner (close + audit)."""
+        if self.dropped:
+            return
+        self.overflowed += 1
+        self.drop()
+        if self._on_overflow is not None:
+            try:
+                self._on_overflow(self)
+            except Exception:  # pragma: no cover - never let a hook break the turn
+                pass
 
     def drop(self) -> None:
         if self.dropped:
@@ -206,6 +289,7 @@ class SinkWorker:
                 self._on_drop(self.sink_id)
             except Exception:  # pragma: no cover - never let a hook break the turn
                 pass
+
 
     async def _writer(self) -> None:
         while True:
@@ -250,11 +334,19 @@ class SessionLog:
     ) -> None:
         self.store = store
         self.replay = replay or ReplayBuffer()
+        #: Optional store hook run after every committed batch. SQLite uses it
+        #: for the WAL checkpoint probe (`SQLiteStore.schedule_checkpoint`: one
+        #: stat, the page copy runs on a worker thread). Resolved once, so a
+        #: non-SQLite store or a test double simply has no hook.
+        self._after_commit = getattr(store, "schedule_checkpoint", None)
         self._clock = clock
         self._seq = SeqAllocator(store)
         self._queues: dict[str, TurnQueue] = {}
         self._sinks: dict[str, dict[str, SinkWorker]] = {}
         self._emit_locks: dict[str, asyncio.Lock] = {}
+        # Serialize retries of exactly (session, client_msg_id) across any UI
+        # connection. No permanent state per message; active tasks own the lock.
+        self._submitting: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
         self._executor: Callable[[Turn, tuple[dict[str, Any], ...]], Awaitable[Any]] | None = None
         self._cancel_hook: Callable[[str], None] | None = None
         self._cancel_clear_hook: Callable[[str], None] | None = None
@@ -287,7 +379,16 @@ class SessionLog:
         #: its unfinished child runs before the terminal event). `None` means
         #: the subagents component is absent and turns end exactly as before.
         self.subagents: Any = None
+        #: Audit sink (duck-typed `record(event)`), wired by `install()` from
+        #: `app.audit`. Today only the slow-consumer close writes a row here: a
+        #: client dropped for backpressure must leave a trace, otherwise the
+        #: only evidence is a socket that vanished.
+        self.audit: Any = None
         self._closed = False
+        self._quiescing = False
+        self._end_locks: dict[str, asyncio.Lock] = {}
+        self._terminal_hooks: Sequence[Any] = ()
+        self._delete_hooks: Sequence[Any] = ()
         #: `app.on_session_end` hooks (C3d's `session.closed` beat, C5a's grant
         #: cleanup). Stored by REFERENCE: components append after this install.
         self._session_end_hooks: list[Any] = []
@@ -334,6 +435,22 @@ class SessionLog:
         """
         self._session_end_hooks = hooks  # type: ignore[assignment]
 
+    def set_lifecycle_hooks(self, *, on_terminal: Sequence[Any], on_delete: Sequence[Any]) -> None:
+        """Post-commit notifications. Hooks may enqueue work but never do IO here."""
+        self._terminal_hooks = on_terminal
+        self._delete_hooks = on_delete
+
+    @staticmethod
+    def _notify(hooks: Sequence[Any], session_id: str) -> None:
+        for callback in tuple(hooks):
+            try:
+                callback(session_id)
+            except Exception as exc:
+                # A subscriber failure cannot undo a committed turn or delete.
+                log.warning("session notification failed", extra={
+                    "code": "INTERNAL", "session_id": session_id, "msg": type(exc).__name__,
+                })
+
     # ------------------------------------------------------------------ sessions
     def create_session(self, *, session_id: str | None = None, title: str | None = None) -> Session:
         sid = session_id or new_id()
@@ -372,7 +489,7 @@ class SessionLog:
         """
         query = validate_query(raw_query)
         if session_id is not None:
-            self._require_session(session_id)
+            self._require_session(session_id, metadata_only=True)
         hits, total = self.store.search_sessions(
             query, limit=limit, offset=offset, session_id=session_id,
         )
@@ -421,23 +538,61 @@ class SessionLog:
         await self._emit_meta_updated(session_id, by)
         return self._require_session(session_id)
 
+    async def _finish_idle(self, session_id: str) -> None:
+        """End an idle session before persisting its close or hard deletion.
+
+        An as-yet unconsumed enqueue claim is a live turn. Mark the end before
+        any hook can yield, so a concurrent writer cannot re-open this queue.
+        """
+        session = self._require_session(session_id)
+        queue = self._queues.get(session_id)
+        if queue is not None and not queue.is_idle():
+            raise VadeError(
+                "INVALID_ARGUMENT", "stop all queued or running turns before ending the session",
+                data={"reason": "turn_active", "turn_id": queue.state().get("running")},
+            )
+        if queue is not None:
+            # For an idle queue this sets _stopped without yielding.
+            await queue.shutdown()
+        if session.state == "open":
+            await self._end_session(session_id)
+
+    async def close_session(self, session_id: str, *, by: str = "user") -> Session:
+        """RFC-0021: explicitly and permanently close; retain searchable history."""
+        self._require_session(session_id)
+        async with self._end_locks.setdefault(session_id, asyncio.Lock()):
+            session = self._require_session(session_id)
+            if session.state == "closed":
+                return session
+            await self._finish_idle(session_id)
+            self.store.close_session(session_id)
+            await self._emit_meta_updated(session_id, by)
+            return self._require_session(session_id)
+
     async def delete_session(self, session_id: str, *, by: str = "user") -> None:
         """`session/delete`: hard-delete (§8.2), refuse while turns are live.
 
         The confirmation dialog is client-side (FR-8.26); core's only guard is
         the active-turn one — a deleted session with a running turn would
         leave the queue executor writing into rows that no longer exist.
+
+        The guard asks the QUEUE (`is_idle()`), not `state()`. `state()` only
+        reports turns that already have a `QueueItem`, so a `submit` that had
+        taken a pending slot (`claim`) but had not enqueued yet was invisible:
+        delete removed the session under it and the submit then allocated a seq
+        against rows that were gone (`next_seq` → `NOT_FOUND`) — an announced
+        turn with no session, or (worse) a turn row written into a
+        half-deleted session. `is_idle()` counts claims, so that window now
+        answers `turn_active` instead.
         """
         self._require_session(session_id)
-        queue = self._queues.get(session_id)
-        state = queue.state() if queue is not None else None
-        if state and (state.get("running") or state.get("pending")):
-            raise VadeError(
-                "INVALID_ARGUMENT",
-                "session has queued or running turns; stop them before deleting",
-                data={"reason": "turn_active", "turn_id": state.get("running")},
-            )
-        self.store.delete_session(session_id)
+        async with self._end_locks.setdefault(session_id, asyncio.Lock()):
+            # C3 close hooks need the final turns before the foreign-key cascade.
+            # Invalidate replay immediately after commit, before yielding.
+            await self._finish_idle(session_id)
+            self.store.delete_session(session_id)
+            self._notify(self._delete_hooks, session_id)
+        self._end_locks.pop(session_id, None)
         # Truth first, then the announcement: persist-then-broadcast (§6.2).
         await self._fanout_session_list_changed(session_id, "removed", by=by)
         await self.detach(session_id)
@@ -472,7 +627,7 @@ class SessionLog:
 
     async def _emit_meta_updated(self, session_id: str, by: str) -> None:
         """§6.1: one `session.updated` on the changed session's OWN stream."""
-        session = self.store.load(session_id)
+        session = self.session_metadata(session_id)
         if session is None:  # deleted between the write and the emit
             return
         payload = session.to_wire()
@@ -544,18 +699,37 @@ class SessionLog:
 
     def resolve_model(self, session_id: str) -> Any:
         """Selection for one session (§5.2), or `None` when unwired."""
-        session = self._require_session(session_id)
+        session = self._require_session(session_id, metadata_only=True)
         if self.models is None:
             return None
         return self.models.resolve(session.model_id)
 
     def set_session_model(self, session_id: str, model_id: str | None) -> Any:
         """Persist/clear the session override. Takes effect next turn (§5.3)."""
-        session = self._require_session(session_id)
+        session = self._require_session(session_id, metadata_only=True)
         if session.state != "open":
             raise VadeError("READ_ONLY_SESSION", "session is closed; its model cannot be changed")
         self.store.set_session_model(session_id, model_id)
         return self.resolve_model(session_id)
+
+    def reasoning_state(self, session_id: str) -> dict[str, Any]:
+        from ..llm.reasoning import options
+
+        selection = self.resolve_model(session_id)
+        if selection is None:
+            raise VadeError("UNAVAILABLE", "the model catalog is not wired")
+        model = selection.effective.id if selection.resolved and selection.effective else None
+        choices = options(self.models.config, model)
+        effort = self.store.get_reasoning(session_id, model) if choices else None
+        return {"session_id": session_id, "model_id": model, "options": list(choices),
+                "effort": effort if effort in choices else None, "effective_at": "next_turn"}
+
+    def _dequeue_effort(self, session_id: str, model_id: str | None) -> str | None:
+        from ..llm.reasoning import options
+
+        choices = options(self.models.config, model_id)
+        effort = self.store.get_reasoning(session_id, model_id) if choices else None
+        return effort if effort in choices else None
 
     def _resolve_turn_model(self, turn: Turn) -> tuple[str | None, str | None]:
         """Turn-dequeue resolution hook (§5.3).
@@ -568,7 +742,7 @@ class SessionLog:
         """
         if self.models is None:
             return None, None
-        session = self.store.load(turn.session_id)
+        session = self.session_metadata(turn.session_id)
         explicit = session.model_id if session is not None else None
         selection = self.models.resolve(explicit)
         if not selection.resolved:
@@ -581,8 +755,12 @@ class SessionLog:
             return None, selection.source
         return selection.model_id, selection.source
 
-    def _require_session(self, session_id: str) -> Session:
-        session = self.store.load(session_id)
+    def session_metadata(self, session_id: str) -> Session | None:
+        # Older external stores can continue to implement only load().
+        return getattr(self.store, "load_metadata", self.store.load)(session_id)
+
+    def _require_session(self, session_id: str, *, metadata_only: bool = False) -> Session:
+        session = self.session_metadata(session_id) if metadata_only else self.store.load(session_id)
         if session is None:
             raise VadeError("NOT_FOUND", f"session {session_id!r} does not exist")
         return session
@@ -605,6 +783,7 @@ class SessionLog:
         turns: Sequence[Turn] = (),
         message_updates: Sequence[tuple[str, str | None]] = (),
         coalesce: bool = False,
+        _before_append: Callable[[], None] | None = None,
     ) -> Event | None:
         """Allocate seq, persist (turns + messages + event), replay, broadcast.
 
@@ -615,7 +794,7 @@ class SessionLog:
         """
         events = await self.emit_batch(
             session_id, [(event_type, payload)], messages=messages, turns=turns,
-            message_updates=message_updates, coalesce=coalesce,
+            message_updates=message_updates, coalesce=coalesce, _before_append=_before_append,
         )
         return events[0] if events else None
 
@@ -628,6 +807,7 @@ class SessionLog:
         turns: Sequence[Turn] = (),
         message_updates: Sequence[tuple[str, str | None]] = (),
         coalesce: bool = False,
+        _before_append: Callable[[], None] | None = None,
     ) -> list[Event]:
         """Persist several events (strict seq order) in the SAME transaction.
 
@@ -642,6 +822,11 @@ class SessionLog:
         kept: list[tuple[str, dict[str, Any]]] = []
         for event_type, payload in events:
             body = dict(payload or {})
+            if event_type == "turn.queued":
+                # RFC-0022: a body is a per-sink projection, never a field
+                # an internal emitter may carry into durable or replay rows.
+                body.pop("user_message", None)
+                body.pop("user_message_truncated", None)
             if event_type in TOMBSTONED_EVENTS and body.get("turn_id") in self._terminal:
                 continue  # tombstone: the turn is closed, drop the late write
             kept.append((event_type, body))
@@ -654,24 +839,68 @@ class SessionLog:
             return []
 
         async with self._emit_lock(session_id):
-            stamped: list[Event] = []
-            for event_type, body in kept:
-                stamped.append(Event(
-                    session_id=session_id, seq=self._seq.next(session_id),
-                    type=event_type, payload=body, ts=int(self._clock()),
-                    coalesce=bool(coalesce),
+            # No suspension between current authority and durable store append.
+            if _before_append is not None:
+                _before_append()
+            sequenced = getattr(self.store, "append_sequenced", None)
+            if sequenced is not None:
+                # One transaction per batch: the store allocates the seqs of
+                # this batch inside the same BEGIN IMMEDIATE as the rows (see
+                # `SQLiteStore.append_sequenced`). The drafts carry no seq; the
+                # events it returns are the persisted ones, and those are what
+                # gets broadcast.
+                drafts = [
+                    Event(session_id=session_id, seq=0, type=event_type, payload=body,
+                          ts=int(self._clock()), coalesce=bool(coalesce))
+                    for event_type, body in kept
+                ]
+                stamped = list(sequenced(
+                    session_id, list(messages), drafts, turns=tuple(turns),
+                    message_updates=tuple(message_updates),
                 ))
-            anchor = stamped[0].seq if stamped else 0
-            stamped_messages = [replace(m, seq=anchor) for m in messages]
-            self.store.append(
-                session_id, stamped_messages, stamped, turns=tuple(turns),
-                message_updates=tuple(message_updates),
-            )
+            else:
+                stamped = [
+                    Event(session_id=session_id, seq=self._seq.next(session_id),
+                          type=event_type, payload=body, ts=int(self._clock()),
+                          coalesce=bool(coalesce))
+                    for event_type, body in kept
+                ]
+                anchor = stamped[0].seq if stamped else 0
+                stamped_messages = [replace(m, seq=anchor) for m in messages]
+                self.store.append(
+                    session_id, stamped_messages, stamped, turns=tuple(turns),
+                    message_updates=tuple(message_updates),
+                )
+            # WAL maintenance is *scheduled* here, never run here: the hook is
+            # one stat() and returns (the page copy happens on a worker thread
+            # via `asyncio.to_thread` inside `SQLiteStore`). Called after the
+            # commit — so the write that crossed the threshold pays nothing —
+            # and without awaiting, so it can never hold this session's emit
+            # lock or delay the broadcast below.
+            if self._after_commit is not None:
+                self._after_commit()
             for event in stamped:
                 self.replay.add(event)
             self._track(stamped)
+            if any(event.type in TERMINAL_EVENT_TYPES for event in stamped):
+                self._notify(self._terminal_hooks, session_id)
             for event in stamped:
-                await self._broadcast(session_id, event)
+                message = None
+                if (event.type == "turn.queued" and
+                        event.payload.get("reason") in (REASON_SUBMIT, REASON_EDIT)):
+                    # Take the exact input from this committed transaction.
+                    # No history scan or second attach is needed. As in
+                    # append_sequenced, the batch's FIRST seq anchors the row.
+                    for candidate in messages:
+                        if (candidate.session_id == session_id and candidate.role == "user"
+                                and candidate.id == event.payload.get("user_message_id")
+                                and candidate.turn_id == event.payload.get("turn_id")
+                                and not candidate.tool_calls and not candidate.partial
+                                and any(t.session_id == session_id and t.id == candidate.turn_id
+                                        and t.user_message_id == candidate.id for t in turns)):
+                            message = replace(candidate, seq=stamped[0].seq)
+                            break
+                await self._broadcast(session_id, event, message=message)
             return stamped
 
     def _track(self, events: Sequence[Event]) -> None:
@@ -698,9 +927,113 @@ class SessionLog:
     def is_terminal(self, turn_id: str) -> bool:
         return turn_id in self._terminal
 
-    async def _broadcast(self, session_id: str, event: Event) -> None:
+    @staticmethod
+    def _queued_user_wire(wire: dict[str, Any], message: Message, *,
+                          quote_v1: bool) -> dict[str, Any]:
+        """RFC-0022: a bounded per-format copy, not an additional durable event."""
+        def size(params: dict[str, Any]) -> int:
+            return _wire_size({"jsonrpc": "2.0", "method": "event", "params": params})
+
+        payload = dict(wire["payload"])
+        out = {**wire, "payload": payload}
+        if size(out) > MAX_REPLY_BYTES:
+            # A legacy caller may use virtually the entire frame for the
+            # optional client id. Never crop it into another idempotency key.
+            payload.pop("client_msg_id", None)
+        row = message.to_snapshot(quote_v1=quote_v1)
+        payload["user_message"] = row
+        if size(out) <= MAX_REPLY_BYTES:
+            return out
+        # No partial file descriptors, quote references or split code points.
+        # A projection is display-only; a fresh snapshot is authoritative.
+        row.pop("parts", None)
+        payload["user_message_truncated"] = True
+        text = row["content"]
+        if size(out) <= MAX_REPLY_BYTES:
+            return out
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            row["content"] = text[:mid]
+            if size(out) <= MAX_REPLY_BYTES:
+                low = mid
+            else:
+                high = mid - 1
+        if low:
+            row["content"] = text[:low]
+        else:
+            payload.pop("user_message")
+            payload.pop("user_message_truncated")
+        return out
+
+    async def _broadcast(self, session_id: str, event: Event, *,
+                         message: Message | None = None) -> None:
+        """Fan one committed event out to every sink of THIS session.
+
+        `SinkWorker.offer` returning `False` is an outcome, not noise: the
+        worker refused the frame (queue full or already dropped). Ignoring it
+        is how a "successful" broadcast ended up delivered to nobody, so the
+        value is consumed here — the sink has already unregistered itself and
+        `_sink_overflowed` has closed its socket with 1013.
+        """
+        wire = event.to_wire()
+        projections: dict[bool, dict[str, Any]] = {}
         for worker in list(self._sinks.get(session_id, {}).values()):
-            worker.offer(event.to_wire())
+            outgoing = wire
+            if message is not None and getattr(worker.sink, "queued_user_v1", False) is True:
+                structured = getattr(worker.sink, "quote_v1", False) is True
+                if structured not in projections:
+                    projections[structured] = self._queued_user_wire(
+                        wire, message, quote_v1=structured,
+                    )
+                outgoing = projections[structured]
+            if not worker.offer(outgoing):
+                log.warning("sink refused a frame", extra={
+                    "code": None, "msg": f"session={session_id} sink={worker.sink_id[:8]} "
+                                          f"overflowed={worker.overflowed}"})
+
+    def _sink_overflowed(self, session_id: str, worker: SinkWorker) -> None:
+        """A UI that cannot keep up loses the socket, not the events.
+
+        Two obligations, both synchronous so they survive any caller: leave a
+        row in the audit trail, and close the connection with 1013 (the WS
+        code for "try again later") so the client reconnects and resumes from
+        a snapshot instead of believing it is still attached. `drop()` has
+        already unregistered the worker, so no further frame can be offered to
+        it; the socket close is what makes the failure visible to the peer.
+        """
+        self._audit_sink_overflow(session_id, worker)
+        connection = getattr(getattr(worker, "sink", None), "connection", None)
+        request_close = getattr(connection, "request_close", None)
+        if not callable(request_close):
+            return
+        try:
+            request_close(CLOSE_TRY_AGAIN, "slow consumer: event sink overflow")
+        except Exception:  # pragma: no cover - a dead loop must not break the turn
+            pass
+
+    def _audit_sink_overflow(self, session_id: str, worker: SinkWorker) -> None:
+        audit = self.audit
+        if audit is None:
+            return
+        try:
+            audit.record({
+                "kind": "session.sink_overflow",
+                "status": "closed",
+                "session_id": session_id,
+                "method": "event/broadcast",
+                "extra": {
+                    "sink_id": worker.sink_id,
+                    "queue_max": self._sink_queue,
+                    "overflowed": worker.overflowed,
+                    "close_code": CLOSE_TRY_AGAIN,
+                    "reason": "slow_consumer",
+                },
+            })
+        except Exception as exc:  # pragma: no cover - audit must never break a turn
+            log.error("audit write failed (kind=session.sink_overflow): %s", exc,
+                      extra={"code": None, "msg": "audit_unavailable"})
+
 
     # ------------------------------------------------------------------ attach
     async def attach(self, session_id: str | None, last_seq: int | None, sink: EventSink) -> AttachResult:
@@ -714,7 +1047,13 @@ class SessionLog:
         else:
             session = self._require_session(session_id)
 
-        if last_seq is not None and last_seq >= 0 and self.replay.covers(session_id, last_seq):
+        # `durable_last_seq` is what makes the upper bound honest: the replay
+        # window only holds coalescible-free events, so a client whose cursor
+        # sits on a `task.progress` (RFC-0007 §9.4) is still covered by the
+        # store even though the buffer's own newest is older.
+        if (last_seq is not None and last_seq >= 0
+                and self.replay.covers(session_id, last_seq,
+                                       durable_last_seq=self.store.last_seq(session_id))):
             # Coalesced rows are droppable by contract (RFC-0007 §5.5 R5):
             # they must not force a snapshot, and they must not consume sink
             # queue slots. `result.replay` still reports the full row set so
@@ -728,7 +1067,14 @@ class SessionLog:
             # client believed it had caught up and the history was gone for
             # good. A backlog that cannot fit behind live traffic is answered
             # with a snapshot instead — slower, but never lossy.
-            if replay_frames <= self._sink_queue - ATTACH_REPLAY_RESERVE:
+            # The journal deliberately stores pointers only. A peer that
+            # missed a new user input needs an authoritative bounded snapshot,
+            # not a successful cursor replay with a silent hole in history.
+            missed_input = getattr(sink, "queued_user_v1", False) is True and any(
+                event.type == "turn.queued" and event.payload.get("reason") != REASON_REGENERATE
+                for event in replay_events
+            )
+            if not missed_input and replay_frames <= self._sink_queue - ATTACH_REPLAY_RESERVE:
                 worker = self._register_sink(session_id, sink)
                 # Replay first, on the same per-connection queue as live events,
                 # so the sink can never observe `session.attached` before the
@@ -736,24 +1082,42 @@ class SessionLog:
                 for replayed in replay_events:
                     if replayed.coalesce:
                         continue  # droppable state; never occupies a queue slot
-                    worker.offer(replayed.to_wire())
-                event = await self.emit(
-                    session_id,
-                    "session.attached",
-                    {
-                        "session_id": session_id,
-                        "from_seq": last_seq + 1,
-                        "state": "open",
-                        "snapshot": False,
-                        "replay_count": len(replay_events),
-                    },
-                )
-                assert event is not None
-                return AttachResult(session_id, event.seq, None, replay_events, worker.sink_id)
+                    if not worker.offer(replayed.to_wire()):
+                        break  # the sink died mid-replay: snapshot below
+                else:
+                    # The reservation is only room if the replay has actually
+                    # MOVED OUT of the queue. Without this yield the queue is
+                    # still full at `cap - reserve` when `session.attached` is
+                    # offered a tick later, and the announcement itself is the
+                    # frame that overflows — that is how a "successful" attach
+                    # returned zero frames.
+                    await asyncio.sleep(0)
+                if not worker.dropped:
+                    event = await self.emit(
+                        session_id,
+                        "session.attached",
+                        {
+                            "session_id": session_id,
+                            "from_seq": last_seq + 1,
+                            "state": self._require_session(session_id).state,
+                            "snapshot": False,
+                            "replay_count": len(replay_events),
+                        },
+                    )
+                    if event is not None and not worker.dropped:
+                        return AttachResult(session_id, event.seq, None, replay_events,
+                                            worker.sink_id)
+                # Losing the sink between the replay and its announcement is the
+                # silent-detach bug: `drop()` unregisters the worker, so
+                # returning here would tell the client it is attached while
+                # nothing is registered and no error is coming. Retire the
+                # corpse and answer with a snapshot instead — slower, but the
+                # client ends up attached to something that exists.
+                await self.detach(session_id, worker.sink_id)
 
         # Not covered (or a fresh client, or a backlog too large for the sink
         # queue): snapshot is the only honest answer.
-        snapshot = self.snapshot(session_id)
+        snapshot = self.snapshot(session_id, quote_v1=getattr(sink, "quote_v1", False) is True)
         worker = self._register_sink(session_id, sink)
         event = await self.emit(
             session_id,
@@ -774,6 +1138,10 @@ class SessionLog:
             sink,
             maxsize=self._sink_queue,
             on_drop=lambda sink_id: self._sinks.get(session_id, {}).pop(sink_id, None),
+            # Overflow has its own hook: `on_drop` is also the "the writer
+            # died" path and must stay quiet, while a full queue is the one
+            # case the client has to be told about (close 1013 + audit).
+            on_overflow=lambda worker: self._sink_overflowed(session_id, worker),
         )
         worker.start()
         self._sinks.setdefault(session_id, {})[worker.sink_id] = worker
@@ -799,26 +1167,92 @@ class SessionLog:
         return tuple(session_id for session_id, workers in self._sinks.items() if workers)
 
     # ------------------------------------------------------------------ snapshot
-    def snapshot(self, session_id: str) -> dict[str, Any]:
+    def snapshot(self, session_id: str, *, quote_v1: bool = False) -> dict[str, Any]:
+        """The wire truth for one session, bounded to fit ONE RPC frame.
+
+        `ui/attach` is the only channel that returns history (C-05 has no
+        paged-history method), so a snapshot that cannot fit the 65 519-byte
+        frame cap makes the session permanently unopenable — not slow, not
+        truncated, unopenable. Four things keep it honest:
+
+        * the text travels once: `Message.to_snapshot` elides a text-only
+          `parts` list (its exact projection is `content`) and
+          `Turn.to_snapshot` elides `user_text` (it is the `content` of the
+          turn's user row). Both elisions are DECLARED on the wire in
+          `x-vade.dedup` with the rebuild fallback, so nothing is silently
+          absent — C-05 1.7.0 still declares both fields, and this is an
+          encoding of the snapshot, not a field removal or a version bump;
+        * when that is still too much, the OLDEST rows are dropped and the
+          caller is told (`truncated`/`omitted`/`truncated_before_seq`);
+        * a single row bigger than the whole budget is clipped, never refused
+          (`content_truncated` + per-row `truncated`), and every truncated
+          attach leaves an audit row;
+        * dropping a BLOCKING dialog is never silent: the recoverable `tasks`
+          block goes first, BEFORE any message/turn row or approval argument is
+          touched, and the frame is re-measured; if approvals/inputs still
+          cannot fit they carry `pending_truncated` + `omitted_approvals`/
+          `omitted_inputs` and force `truncated=true`.
+        """
         session = self._require_session(session_id)
         queue = self._queues.get(session_id)
         pending: list[Any] = []
+        #: Rows whose `args` could not be detached from the port. `_clip_one_text`
+        #: must never mutate those: the approval's digest decides what runs, and
+        #: the port owns the live value. They stay in the snapshot WHOLE and are
+        #: counted (`pending_copy_failed`) — keeping a dialog is always better
+        #: than silently losing every dialog because one row was too complex.
+        protected_args: set[int] = set()
+        copy_failed = 0
         if self.approval_port is not None and hasattr(self.approval_port, "pending"):
             try:
-                pending = list(self.approval_port.pending(session_id))
+                rows = self.approval_port.pending(session_id)
             except Exception:  # pragma: no cover - approval port is C5a's
-                pending = []
+                rows = []
+                log.warning("pending approvals unavailable while snapshotting",
+                            extra={"code": None, "msg": f"session={session_id}"})
+            # Per-row, not one list comprehension: a single pathological row
+            # must not take the whole blocking-state block down with it (that
+            # was the P0: one RecursionError -> `except` -> pending=[]).
+            for row in rows:
+                try:
+                    copied, args_copied = self._copy_pending_row(row)
+                except Exception:  # pragma: no cover - _copy_pending_row is total
+                    copied, args_copied = row, False
+                if not args_copied and isinstance(copied, Mapping):
+                    protected_args.add(id(copied))
+                if not args_copied:
+                    copy_failed += 1
+                pending.append(copied)
         # RFC-0008 §8.2: a reconnecting client that fell outside the replay
         # window only gets this snapshot, so a pending question MUST be here —
         # otherwise the dialog exists on the phone and not on the desktop.
         pending_inputs: list[dict[str, Any]] = []
         if self.input_port is not None and hasattr(self.input_port, "pending"):
             try:
-                pending_inputs = list(self.input_port.pending(session_id))
+                pending_inputs = [dict(row) for row in self.input_port.pending(session_id)]
             except Exception:  # pragma: no cover - input port is RFC-0008's
                 pending_inputs = []
+        queue_state = queue.state() if queue is not None else {"running": None, "pending": []}
+        # RFC-0006 §4.2: the assistant text already streamed for the running
+        # turn lives ONLY in `turn.delta` events and in the process-local
+        # accumulator — never in a message row until the turn finalises. A
+        # client that attaches mid-turn used to get the user message and
+        # `queue.running`, then only the SECOND half of the deltas, so that
+        # answer stayed half-rendered forever (no event ever says "re-snapshot
+        # now"). `pending_inputs` solved the same "state only in events" hole.
+        running_turn_id = queue_state.get("running")
+        running_text = self.partial_text(running_turn_id) if isinstance(running_turn_id, str) else ""
+        running_partial = (
+            {"turn_id": running_turn_id, "text": running_text, "chars": len(running_text)}
+            if isinstance(running_turn_id, str) else None
+        )
         snapshot: dict[str, Any] = {
             "from_seq": self.store.last_seq(session_id),
+            # f15: `messages[].parts` (text-only rows) and `turns[].user_text`
+            # are elided by `to_snapshot()` — the text travels once. The
+            # marker is additive, always present and machine-readable so no
+            # client has to infer the elided shape from a missing key.
+            "x-vade": _dedup_marker(),
             "session": {
                 "id": session.id,
                 "created_at": session.created_at,
@@ -829,13 +1263,31 @@ class SessionLog:
                 # must not have to call session/model.get first.
                 "model": self._model_block(session),
             },
-            "messages": session.message_tree(),
+            "messages": [message.to_snapshot(quote_v1=quote_v1) for message in session.messages],
             # RFC-0006 §6.1: the version chain is stored, not a client-side
             # "greyed out" set — a refresh has to show the same thing.
-            "turns": [turn.to_dict() for turn in session.turns],
-            "queue": queue.state() if queue is not None else {"running": None, "pending": []},
+            "turns": [turn.to_snapshot() for turn in session.turns],
+            "queue": queue_state,
             "pending_approvals": pending,
             "pending_inputs": pending_inputs,
+            # Additive, always present so the shape does not change only when
+            # a session happens to be large (C-05 `ui/attach`). The `pending_*`
+            # pair is NOT optional padding: an approval blocks its turn until
+            # it is answered, so dropping one has to be visible even when no
+            # message row was lost (`truncated` covers the aggregate).
+            # `pending_truncated` also covers a row kept WHOLE because its args
+            # could not be copied: the dialog survived, but the snapshot could
+            # not be bounded inside it — say so instead of pretending.
+            "pending_truncated": bool(copy_failed),
+            "omitted_approvals": 0,
+            "omitted_inputs": 0,
+            "pending_copy_failed": copy_failed,
+            "running_partial": running_partial,
+            "truncated": False,
+            "omitted": 0,
+            "omitted_turns": 0,
+            "truncated_before_seq": None,
+            "content_truncated": False,
         }
         if self.tasks is not None:
             # RFC-0007 §5.6: `attach()` sends a snapshot *instead of* the events
@@ -845,7 +1297,415 @@ class SessionLog:
             tasks, truncated = self.tasks.snapshot(session_id)
             snapshot["tasks"] = tasks
             snapshot["tasks_truncated"] = bool(truncated)
+            snapshot["omitted_tasks"] = 0
+        return self._bound_snapshot(session_id, snapshot, protected_args=protected_args)
+
+    def _reply_bytes(self, session_id: str, snapshot: dict[str, Any]) -> int:
+        """Bytes the `ui/attach` reply occupies with this snapshot inside it.
+
+        Measured on the same wrapper `SessionRPC.ui_attach` returns, not on the
+        snapshot alone: the frame carries the envelope and `session_id`, and
+        `_send_result` refuses the whole reply when the total is over the cap.
+        """
+        return _wire_size({
+            "session_id": session_id,
+            "from_seq": snapshot.get("from_seq"),
+            "snapshot": snapshot,
+        })
+
+    def _bound_snapshot(
+        self, session_id: str, snapshot: dict[str, Any], *,
+        protected_args: frozenset[int] | set[int] = frozenset(),
+    ) -> dict[str, Any]:
+        """Trim `snapshot` until it fits one frame; never return a refusal.
+
+        Order matters: the recoverable, non-conversation block (`tasks`) goes
+        FIRST; only then are the oldest conversation rows dropped, the largest
+        text fields clipped, and — last — the blocking dialogs dropped counted.
+        A running turn's partial is the newest text and survives longest; a
+        single message may still be larger than the entire budget (RFC-0006 §8
+        allows 32 000 code points ≈ 96 KB of CJK), which is the one case where
+        clipping is the only answer.
+        """
+        budget = MAX_REPLY_BYTES - SNAPSHOT_ENVELOPE_RESERVE
+        size = self._reply_bytes(session_id, snapshot)
+        if size <= budget and not snapshot.get("pending_copy_failed"):
+            return snapshot
+
+        # ⓪ Optional blocks go BEFORE any conversation row. `tasks` has its own
+        # recovery channel (`task/list`); messages/turns are the conversation
+        # and `pending_approvals[].args` is what the approver must see. Dropping
+        # the task list only after ①②③ let it eat messages and shrink approval
+        # args down to the last 64 characters (f15 review P1-1).
+        if size > budget:
+            self._drop_tasks(snapshot)
+            size = self._reply_bytes(session_id, snapshot)
+
+        # ① Messages, oldest first. Subtractive sizes keep this O(n) for a
+        # 1 000-row session instead of re-encoding the snapshot per row. The
+        # NEWEST message is never dropped here: a single row may be larger than
+        # the whole budget (next step clips it), and losing the most recent
+        # context is the worst of the available outcomes.
+        messages = snapshot["messages"]
+        while len(messages) > 1 and size > budget:
+            size -= _wire_size(messages.pop(0)) + 1
+            snapshot["omitted"] += 1
+        # ② Turns, oldest first. The queue's own tail (queued/running) is at
+        # the end of the list, so it is the last thing to go.
+        turns = snapshot["turns"]
+        while turns and size > budget:
+            size -= _wire_size(turns.pop(0)) + 1
+            snapshot["omitted_turns"] += 1
+        # ③ Clip the largest remaining text fields until the exact size fits.
+        # Halving each time bounds this to O(log n) rounds, and `_clip_one_text`
+        # refuses once every field is already short, so it cannot spin.
+        while True:
+            before = self._reply_bytes(session_id, snapshot)
+            if before <= budget or not self._clip_one_text(snapshot, protected_args):
+                break
+            if self._reply_bytes(session_id, snapshot) >= before:
+                break  # no progress: never spin on a floor-sized field
+        # ④ Last resort: blocking dialogs go before the session does. When they
+        # still do not fit they go — counted, flagged and audited
+        # (`pending_truncated` + `omitted_approvals`/`omitted_inputs`, and
+        # `truncated=true`), never silently.
+        if self._reply_bytes(session_id, snapshot) > budget:
+            self._drop_pending(snapshot)
+            while True:
+                before = self._reply_bytes(session_id, snapshot)
+                if before <= budget or not self._clip_one_text(snapshot, protected_args):
+                    break
+                if self._reply_bytes(session_id, snapshot) >= before:
+                    break  # no progress: never spin on a floor-sized field
+        # ⑤ Absolute floor: no reply the transport will refuse. Reached only by
+        # a pathological session (thousands of one-word rows), but "attach is
+        # impossible" must not be reachable at all.
+        while snapshot["messages"] and self._reply_bytes(session_id, snapshot) > budget:
+            snapshot["messages"].pop(0)
+            snapshot["omitted"] += 1
+        while len(snapshot["turns"]) > 1 and self._reply_bytes(session_id, snapshot) > budget:
+            snapshot["turns"].pop(0)
+            snapshot["omitted_turns"] += 1
+        # ⑥ The floor under ⑤: metadata alone can be over the budget (a turn
+        # carrying a 32 000-character tool-call argument). Clearing the optional
+        # blocks keeps attach reachable; the counters still describe the loss.
+        if self._reply_bytes(session_id, snapshot) > budget:  # pragma: no cover
+            snapshot["omitted"] += len(snapshot["messages"])
+            snapshot["messages"] = []
+            snapshot["omitted_turns"] += len(snapshot["turns"])
+            snapshot["turns"] = []
+            self._drop_tasks(snapshot)
+            self._drop_pending(snapshot)
+
+        if snapshot["omitted"]:
+            kept = snapshot["messages"]
+            first = kept[0].get("seq") if kept else None
+            if isinstance(first, int) and first > 0:
+                snapshot["truncated_before_seq"] = first
+            else:
+                snapshot["truncated_before_seq"] = int(snapshot["from_seq"]) + (0 if kept else 1)
+        if (snapshot["omitted"] or snapshot["omitted_turns"] or snapshot["content_truncated"]
+                or snapshot["pending_truncated"] or snapshot.get("omitted_tasks")
+                or snapshot.get("pending_copy_failed")):
+            snapshot["truncated"] = True
+            self._audit_snapshot_truncated(session_id, snapshot)
         return snapshot
+
+    #: Bounds for detaching a pending approval's `args` from the port. The
+    #: clipper walks to the SAME depth (see `_longest_arg_text`), so every row
+    #: that was copied successfully is reachable by `_clip_one_text`: a legal
+    #: request at depth 9–64 used to be copied (hence not `protected`) and then
+    #: unreachable to the clipper, and step ④ dropped the whole dialog
+    #: (f15 review P1-3). The node/char budgets stop a legal-looking but
+    #: enormous Mapping. A value past a bound is NOT dropped by the copy: the
+    #: row is kept whole and counted, and `protected_args` keeps the clipper
+    #: from mutating the live request.
+    _ARGS_COPY_MAX_DEPTH = 64
+    _ARGS_COPY_MAX_NODES = 50_000
+    _ARGS_COPY_MAX_CHARS = 4_000_000
+
+    @classmethod
+    def _bounded_copy(
+        cls, value: Any, depth: int = 0, state: list[int] | None = None,
+    ) -> Any:
+        """Copy a JSON-ish approval argument without `deepcopy`'s recursion limit.
+
+        `copy.deepcopy` blows up at ~900 nested objects — a legal 6 KB `args`
+        the approval port itself minted — and the old caller turned that
+        RecursionError into `pending=[]`: every dialog vanished unflagged
+        (f15 review P0-1). This walker is explicit about its bounds and raises
+        `_ArgsTooComplex` instead of recursing forever.
+        """
+        if state is None:
+            state = [0, 0]
+        state[0] += 1
+        if depth > cls._ARGS_COPY_MAX_DEPTH or state[0] > cls._ARGS_COPY_MAX_NODES:
+            raise _ArgsTooComplex("approval args exceed the copy bound")
+        if isinstance(value, str):
+            state[1] += len(value)
+            if state[1] > cls._ARGS_COPY_MAX_CHARS:
+                raise _ArgsTooComplex("approval args exceed the copy bound")
+            return value
+        if isinstance(value, (bytes, bytearray)):
+            state[1] += len(value)
+            if state[1] > cls._ARGS_COPY_MAX_CHARS:
+                raise _ArgsTooComplex("approval args exceed the copy bound")
+            return value
+        if isinstance(value, Mapping):
+            return {key: cls._bounded_copy(child, depth + 1, state)
+                    for key, child in value.items()}
+        if isinstance(value, (list, tuple)):
+            copied = [cls._bounded_copy(child, depth + 1, state) for child in value]
+            return tuple(copied) if isinstance(value, tuple) else copied
+        return value
+
+    @classmethod
+    def _copy_pending_row(cls, row: Any) -> tuple[Any, bool]:
+        """Detach a pending approval from the port before clipping it.
+
+        `args` is a nested Mapping and the port keeps using it (its digest
+        decides the approval), so clipping the shared value would rewrite the
+        live request. Returns `(row, args_detached)`: when the copy bound is
+        hit the BARE row is returned with `args_detached=False`, and the caller
+        keeps the dialog (never drops it) while protecting `args` from clipping.
+        """
+        if not isinstance(row, Mapping):
+            return row, True
+        copied = dict(row)
+        args = copied.get("args")
+        if isinstance(args, (Mapping, list, tuple)):
+            try:
+                copied["args"] = cls._bounded_copy(args)
+            except Exception:
+                return copied, False
+        return copied, True
+
+    @staticmethod
+    def _drop_tasks(snapshot: dict[str, Any]) -> int:
+        """Drop `tasks` only when the key exists AND holds rows.
+
+        A core without the task component must never grow a `tasks`/
+        `tasks_truncated` pair during bounding — MISSING `tasks` is the
+        documented "this core predates RFC-0007" signal — and an already-empty
+        list has nothing to lose: `tasks_truncated=true` for it would advertise
+        history that never existed.
+
+        Bounding runs this FIRST (before messages/turns/clipping): the task
+        list is recoverable through `task/list`, while a dropped message or a
+        clipped approval argument is not. A bounding drop also sets
+        `tasks_truncated=true` — the same flag `Tasks.snapshot()` uses for
+        "older history exists" — and `omitted_tasks` says how many rows are
+        gone from THIS snapshot.
+        """
+        tasks = snapshot.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            return 0
+        dropped = len(tasks)
+        snapshot["tasks"] = []
+        snapshot["tasks_truncated"] = True
+        snapshot["omitted_tasks"] = int(snapshot.get("omitted_tasks") or 0) + dropped
+        return dropped
+
+    @staticmethod
+    def _drop_pending(snapshot: dict[str, Any]) -> tuple[int, int]:
+        """Drop the blocking dialogs, counted and flagged — never silently.
+
+        Returns `(approvals, inputs)` dropped. `pending_truncated` is the
+        signal a client keys "a dialog may be missing; re-query" off: without
+        it a snapshot that lost an approval is byte-for-byte an idle session,
+        and the turn behind it only ends by timeout.
+        """
+        approvals = snapshot.get("pending_approvals") or []
+        inputs = snapshot.get("pending_inputs") or []
+        dropped_approvals = len(approvals) if isinstance(approvals, list) else 0
+        dropped_inputs = len(inputs) if isinstance(inputs, list) else 0
+        if not dropped_approvals and not dropped_inputs:
+            return 0, 0
+        snapshot["pending_approvals"] = []
+        snapshot["pending_inputs"] = []
+        snapshot["pending_truncated"] = True
+        snapshot["omitted_approvals"] = (
+            int(snapshot.get("omitted_approvals") or 0) + dropped_approvals)
+        snapshot["omitted_inputs"] = (
+            int(snapshot.get("omitted_inputs") or 0) + dropped_inputs)
+        return dropped_approvals, dropped_inputs
+
+    @staticmethod
+    def _set_at(container: Any, path: Sequence[Any], value: str) -> None:
+        node = container
+        for step in path[:-1]:
+            node = node[step]
+        node[path[-1]] = value
+
+    @classmethod
+    def _longest_arg_text(
+        cls, value: Any, path: tuple[Any, ...] = (), depth: int = 0,
+    ) -> tuple[tuple[Any, ...], str] | None:
+        """The largest string leaf inside a JSON-ish `args` object.
+
+        `pending_approvals[].args` is an arbitrary tool-argument Mapping, not a
+        flat string field: one legal 32 000-character `fs__write_file.content`
+        used to be invisible to the clipper, blow the frame, and take the whole
+        approval with it in step ④.
+
+        The walk uses the SAME depth bound as `_bounded_copy`. Alignment is the
+        contract: a row whose `args` was detached successfully is by
+        construction within `_ARGS_COPY_MAX_DEPTH`, so every clippable row is
+        reachable. A fixed depth of 8 was NOT aligned — a depth-9 `args` was
+        copied (so not `protected_args`) and still unreachable, and ④ dropped
+        the dialog (f15 review P1-3). Rows the copy could not detach are
+        `protected_args` and skipped by the caller anyway.
+        """
+        if depth > cls._ARGS_COPY_MAX_DEPTH:
+            return None
+        if isinstance(value, str):
+            return path, value
+        if isinstance(value, Mapping):
+            items: Any = value.items()
+        elif isinstance(value, (list, tuple)):
+            items = enumerate(value)
+        else:
+            return None
+        best: tuple[tuple[Any, ...], str] | None = None
+        for key, child in items:
+            found = cls._longest_arg_text(child, path + (key,), depth + 1)
+            if found is not None and (best is None or len(found[1]) > len(best[1])):
+                best = found
+        return best
+
+    def _clip_one_text(
+        self, snapshot: dict[str, Any], protected_args: frozenset[int] | set[int] = frozenset(),
+    ) -> bool:
+        """Shorten the largest text field; False when nothing is left to cut.
+
+        A completed message keeps its HEAD (it is read top-down); a running
+        partial keeps its TAIL, so the deltas that arrive after this snapshot
+        still land on the end of that bubble instead of leaving a hole in the
+        middle. A pending approval's `args` is a nested Mapping — its largest
+        string leaf is clipped too, because one 32 000-character write argument
+        is a legal request that would otherwise cost the whole dialog. Every
+        clipped row is marked (`truncated` / `args_truncated` + omitted counts)
+        so it is never mistakable for a short one. Rows in `protected_args`
+        share their `args` with the approval port (the copy bound was hit), so
+        their args are never touched.
+        """
+        # (container, path-within-container, original text, row to mark)
+        candidates: list[tuple[Any, tuple[Any, ...], str, dict[str, Any]]] = []
+        for message in snapshot.get("messages", ()):
+            if not isinstance(message, dict):
+                continue
+            parts = message.get("parts")
+            text_parts = [
+                (index, part) for index, part in enumerate(parts)
+                if isinstance(part, dict) and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ] if isinstance(parts, list) else []
+            long_parts = [(index, part) for index, part in text_parts
+                          if len(part["text"]) > 64]
+            if long_parts:
+                # Clip the parts, never the derived `content`: halving
+                # `content` and rebuilding it from untouched parts is a no-op
+                # that used to spin forever.
+                for index, part in long_parts:
+                    candidates.append(
+                        (message, ("parts", index, "text"), part["text"], message))
+            elif not text_parts and isinstance(message.get("content"), str) \
+                    and len(message["content"]) > 64:
+                candidates.append((message, ("content",), message["content"], message))
+        running = snapshot.get("running_partial")
+        if isinstance(running, dict) and len(str(running.get("text") or "")) > 64:
+            candidates.append((running, ("text",), str(running["text"]), running))
+        for block in ("pending_inputs", "pending_approvals"):
+            for row in snapshot.get(block) or ():
+                if not isinstance(row, dict):
+                    continue
+                for key in ("prompt", "detail", "title", "question", "summary"):
+                    if isinstance(row.get(key), str) and len(row[key]) > 256:
+                        candidates.append((row, (key,), row[key], row))
+                if block == "pending_approvals" and id(row) in protected_args:
+                    # `args` still belongs to the approval port (copy failed):
+                    # a clip here would rewrite the live request the digest
+                    # decides on. The row itself is kept, counted by
+                    # `pending_copy_failed`.
+                    continue
+                args = row.get("args")
+                if isinstance(args, Mapping):
+                    found = self._longest_arg_text(args)
+                    if found is not None and len(found[1]) > 64:
+                        candidates.append((row, ("args",) + found[0], found[1], row))
+        if not candidates:
+            return False
+        container, path, text, mark = max(candidates, key=lambda item: len(item[2]))
+        keep = max(64, len(text) // 2)
+        if mark is running:
+            # A running partial keeps its tail: the deltas that follow this
+            # snapshot append to the end of the bubble, so dropping the tail
+            # would leave a hole right where the stream continues.
+            container["text"] = text[-keep:]
+            container["chars"] = len(container["text"])
+            mark["omitted_chars"] = (
+                int(mark.get("omitted_chars") or 0) + max(0, len(text) - keep))
+        else:
+            before_content = len(str(mark.get("content") or ""))
+            self._set_at(container, path, text[:keep])
+            if path[0] == "args":
+                # Keep the dialog able to say WHICH argument was cut; the
+                # execution copy is untouched (pending rows are copies).
+                mark["args_truncated"] = True
+                mark["args_omitted_chars"] = (
+                    int(mark.get("args_omitted_chars") or 0) + len(text) - keep)
+            elif path[0] == "parts":
+                mark["content"] = parts_text(mark["parts"]) or mark.get("content") or ""
+                mark["omitted_chars"] = (
+                    int(mark.get("omitted_chars") or 0)
+                    + max(0, before_content - len(str(mark["content"]))))
+            else:
+                mark["omitted_chars"] = (
+                    int(mark.get("omitted_chars") or 0) + max(0, len(text) - keep))
+        mark["truncated"] = True
+        snapshot["content_truncated"] = True
+        return True
+
+    def _audit_snapshot_truncated(self, session_id: str, snapshot: dict[str, Any]) -> None:
+        """A truncated attach is an outcome, not noise: leave a row."""
+        approvals = [row for row in (snapshot.get("pending_approvals") or ())
+                     if isinstance(row, Mapping)]
+        detail = {
+            "omitted": snapshot["omitted"],
+            "omitted_turns": snapshot["omitted_turns"],
+            "truncated_before_seq": snapshot["truncated_before_seq"],
+            "content_truncated": snapshot["content_truncated"],
+            # A dropped approval blocks its turn: it belongs in the audit row
+            # even when no message/turn row was lost.
+            "pending_truncated": snapshot["pending_truncated"],
+            "omitted_approvals": snapshot["omitted_approvals"],
+            "omitted_inputs": snapshot["omitted_inputs"],
+            "pending_copy_failed": snapshot.get("pending_copy_failed", 0),
+            "omitted_tasks": snapshot.get("omitted_tasks", 0),
+            # Security audit: clipping an approval's args must be visible even
+            # when the row itself survived (`args_truncated` was row-local).
+            "args_truncated": any(row.get("args_truncated") for row in approvals),
+            "args_omitted_chars": sum(
+                int(row.get("args_omitted_chars") or 0) for row in approvals),
+            "bytes": self._reply_bytes(session_id, snapshot),
+            "budget": MAX_REPLY_BYTES - SNAPSHOT_ENVELOPE_RESERVE,
+        }
+        log.warning("attach snapshot truncated", extra={
+            "code": None, "msg": f"session={session_id} {detail}"})
+        audit = self.audit
+        if audit is None:
+            return
+        try:
+            audit.record({
+                "kind": "session.snapshot_truncated",
+                "status": "ok",
+                "session_id": session_id,
+                "method": "ui/attach",
+                "extra": detail,
+            })
+        except Exception as exc:  # pragma: no cover - audit must never break attach
+            log.error("audit write failed (kind=session.snapshot_truncated): %s", exc,
+                      extra={"code": None, "msg": "audit_unavailable"})
 
     def _model_block(self, session: Session) -> dict[str, Any]:
         if self.models is None:
@@ -869,6 +1729,7 @@ class SessionLog:
                 cancel_clear_hook=self._cancel_clear_hook,
                 max_pending=self._max_pending,
                 resolve_model=self._resolve_turn_model if self.models is not None else None,
+                resolve_effort=self._dequeue_effort if self.models is not None else None,
                 pre_terminal_hook=self._turn_ending(session_id),
                 partial_provider=self.partial_text,
             )
@@ -913,11 +1774,63 @@ class SessionLog:
         hand the claim back with `queue.release(claim)`, or that slot is lost
         for the life of the queue.
         """
+        # Last check before the durable claim. Submit can yield while
+        # checking usage; a close/delete may have finished in the meantime.
+        if self._quiescing or session_id in self._ended or self._require_session(session_id, metadata_only=True).state != "open":
+            raise VadeError("READ_ONLY_SESSION", "this session has ended",
+                            data={"reason": "session_closed"})
         queue = self._queue(session_id)
         claim = queue.claim()
         if claim is None:
             raise self._overloaded(queue)
         return queue, claim
+
+    async def _enqueue_and_refresh(
+        self,
+        queue: TurnQueue,
+        turn: Turn,
+        content: Sequence[Mapping[str, Any]],
+        *,
+        claim: int,
+        pinned: Sequence[str] = (),
+        can_start: Callable[[], bool] | None = None,
+    ) -> int:
+        """Insert the turn, then publish the new queue state — one step.
+
+        The two writes have different failure contracts, and the old shape
+        (both at the call site, `enqueue` outside the `try` that guarded the
+        announcement) got them wrong in both directions:
+
+          * `enqueue` CONSUMES the claim, so an insert that never happened must
+            hand the slot back (`max_pending` would otherwise shrink for the
+            life of the queue) and un-pin its blobs (§4.7: pinned files are
+            exempt from TTL GC, so an orphan is storage nobody can free);
+          * a failed `queue.updated` happens AFTER `turn.queued` is durable and
+            broadcast. The turn IS in the queue, so the worker must still start
+            — otherwise an announced turn sits in `queued` forever, which is
+            exactly the state this claim-before-write shape exists to prevent.
+
+        `BaseException` is caught for the release so a cancelled caller cannot
+        take the slot with it; the refresh swallows only `Exception` (a
+        cancellation must still propagate).
+        """
+        try:
+            pos = queue.enqueue(turn, content, claim=claim, can_start=can_start)
+        except BaseException:
+            queue.release(claim)
+            self._unpin(pinned)
+            raise
+        try:
+            await self.emit(turn.session_id, "queue.updated", queue.state_payload())
+        except Exception as exc:
+            queue.ensure_worker()
+            log.warning("queue.updated after enqueue failed", extra={
+                "code": None, "session_id": turn.session_id,
+                "msg": f"turn={turn.id} error={exc}",
+            })
+            return pos
+        queue.ensure_worker()
+        return pos
 
     async def reconcile_restarts(self) -> int:
         """Startup: non-terminal turns from a dead process are `interrupted`.
@@ -949,6 +1862,9 @@ class SessionLog:
         client_msg_id: str,
         *,
         device_id: str | None = None,
+        quote_v1: bool = False,
+        before_commit: Callable[[], None] | None = None,
+        can_start: Callable[[], bool] | None = None,
     ) -> tuple[Turn, int]:
         """Store a user message and queue its turn (RFC-0004 §6.4, in order).
 
@@ -958,7 +1874,7 @@ class SessionLog:
         place for "while we are here" fixes.
         """
         # 0. The session must exist before anything else can be answered.
-        self._require_session(session_id)
+        self._require_session(session_id, metadata_only=True)
 
         # 1. Shape: a non-empty array of at most 20 parts, and a client id.
         if not isinstance(client_msg_id, str) or not client_msg_id.strip():
@@ -966,7 +1882,22 @@ class SessionLog:
                 "INVALID_ARGUMENT", "client_msg_id is required", data={"field": "client_msg_id"}
             )
         blocks = require_shape(content)
+        key = (session_id, client_msg_id)
+        lock = self._submitting.get(key)
+        if lock is None:
+            self._submitting[key] = lock = asyncio.Lock()
+        async with lock:
+            if before_commit is not None:
+                before_commit()  # also guard idempotent replies after waiting
+            return await self._submit(
+                session_id, blocks, client_msg_id, device_id, quote_v1, before_commit, can_start,
+            )
 
+    async def _submit(
+        self, session_id: str, blocks: Sequence[Mapping[str, Any]], client_msg_id: str,
+        device_id: str | None, quote_v1: bool, before_commit: Callable[[], None] | None,
+        can_start: Callable[[], bool] | None,
+    ) -> tuple[Turn, int]:
         # 2. Idempotency BEFORE validation. A retry of the same submit must
         #    return the original turn even if a TTL expired or the effective
         #    model changed in between — otherwise the retry "fixes" itself into
@@ -983,6 +1914,8 @@ class SessionLog:
             # and the ledger is trustworthy. Already-queued turns are never
             # retracted (the refusal is for NEW submissions only).
             decision = await self.usage.gate(self._require_session(session_id))
+            if before_commit is not None:
+                before_commit()
             if not decision.get("allowed", True):
                 raise VadeError(
                     decision.get("code") or "BUDGET_EXCEEDED",
@@ -998,7 +1931,9 @@ class SessionLog:
         check_content_limits(blocks)
 
         # 3. Part types, required fields, per-turn text budget and part count.
-        parts = normalize(blocks, self.limits)
+        parts = normalize(blocks, self.limits, quote_v1=quote_v1)
+        if parts[0]["type"] == QUOTE:
+            parts = (verify_quote(parts[0], self._require_session(session_id)), *parts[1:])
 
         # 4. Every file_id: shape, exists, visible, owned, unexpired, scanned.
         records = resolve_attachments(self._blob_service(), parts, device_id=device_id)
@@ -1032,7 +1967,7 @@ class SessionLog:
         message_id = new_id()
         turn = Turn(
             id=turn_id, session_id=session_id, state=TurnState.QUEUED,
-            client_msg_id=client_msg_id, user_text=user_text,
+            client_msg_id=client_msg_id, user_text=user_text, guard_pending=can_start is not None,
             root_turn_id=turn_id, parent_turn_id=None, version=1,
             user_message_id=message_id, user_parts=_parts_of(blocks),
         )
@@ -1040,8 +1975,15 @@ class SessionLog:
             id=message_id, session_id=session_id, turn_id=turn.id, role="user",
             content=user_text, parts=parts,
         )
-        pinned = self._pin(records, device_id)
+        # `_pin` runs INSIDE the try: a pin that raises must give the claim
+        # back exactly like a failed emit does. Claiming before the write is
+        # what makes `OVERLOADED` authoritative, but a claim dropped on a raise
+        # here is never consumed by `enqueue` — it would shrink `max_pending`
+        # and keep `is_idle()` False for the life of the queue, which answers
+        # `turn_active` to every `session/delete` forever.
+        pinned: list[str] = []
         try:
+            pinned = self._pin(records, device_id)
             await self.emit(
                 session_id, "turn.queued",
                 {
@@ -1055,6 +1997,7 @@ class SessionLog:
                 # Turn row + user message + event in one transaction: a crash
                 # after `turn.queued` must never lose the message it announced.
                 turns=[turn],
+                **({"_before_append": before_commit} if before_commit is not None else {}),
             )
         except BaseException:
             # The turn never reached the queue, so its claim goes back: a lost
@@ -1065,9 +2008,9 @@ class SessionLog:
             queue.release(claim)
             self._unpin(pinned)
             raise
-        pos = queue.enqueue(turn, parts, claim=claim)
-        await self.emit(session_id, "queue.updated", queue.state_payload())
-        queue.ensure_worker()
+        pos = await self._enqueue_and_refresh(
+            queue, turn, parts, claim=claim, pinned=pinned, can_start=can_start,
+        )
         return turn, pos
 
     # ------------------------------------------------------------------ blobs
@@ -1196,13 +2139,10 @@ class SessionLog:
             # claimed for a version that was never announced.
             queue.release(claim)
             raise
-        pos = queue.enqueue(
-            new_turn,
-            [{"type": "text", "text": user_message.content}],
+        pos = await self._enqueue_and_refresh(
+            queue, new_turn, user_message.wire_parts(),
             claim=claim,
         )
-        await self.emit(session_id, "queue.updated", queue.state_payload())
-        queue.ensure_worker()
         return {
             "turn_id": new_turn_id, "root_turn_id": old.root_id,
             "version": new_turn.version, "supersedes_turn_id": old.id,
@@ -1222,6 +2162,8 @@ class SessionLog:
         if not isinstance(content, (list, tuple)):
             raise VadeError("INVALID_ARGUMENT", "content must be an array of blocks")
         blocks = tuple(dict(block) for block in content)
+        if any(block.get("type") == QUOTE for block in blocks):
+            raise VadeError("INVALID_ARGUMENT", "editing cannot replace a quote", data={"field": "content"})
         check_content_limits(blocks)
         new_text = _text_of(blocks)
         if not new_text.strip():
@@ -1275,6 +2217,16 @@ class SessionLog:
             raise VadeError("INVALID_ARGUMENT", "turn has already been superseded",
                             data={"reason": "not_head", "head_turn_id": old_turn.superseded_by})
 
+        # A text edit preserves the original quoted snapshot; it cannot
+        # swap its id/body or silently discard attachments. The event remains
+        # text-only: a fresh attach is authoritative for structured parts.
+        edition_parts: tuple[dict[str, Any], ...] = ()
+        if message.parts and message.parts[0].get("type") == QUOTE:
+            if old_turn.user_parts or any(b.get("type") != "text" for b in blocks):
+                raise VadeError("UNSUPPORTED", "only text replies to quotes can be edited")
+            edition_parts = normalize((message.parts[0], *blocks), self.limits, quote_v1=True)
+            blocks = edition_parts
+
         # Capacity is CLAIMED before `message.edited`/`turn.superseded` are
         # persisted: a queue that is ALREADY full is refused here, so the old
         # message and turn are never tombstoned for a version that was not even
@@ -1285,11 +2237,11 @@ class SessionLog:
         new_turn_id = new_id()
         edition = Message(
             id=new_message_id, session_id=session_id, turn_id=new_turn_id,
-            role="user", content=new_text,
+            role="user", content=new_text, parts=edition_parts,
         )
         new_turn = Turn(
             id=new_turn_id, session_id=session_id, state=TurnState.QUEUED,
-            client_msg_id=client_msg_id, user_text=new_text,
+            client_msg_id=client_msg_id, user_text=edition.content,
             root_turn_id=old_turn.root_id, parent_turn_id=old_turn.id,
             version=(old_turn.version or 1) + 1, user_message_id=new_message_id,
             user_parts=_parts_of(blocks),
@@ -1322,9 +2274,7 @@ class SessionLog:
             # back instead of shrinking `max_pending` for the queue's life.
             queue.release(claim)
             raise
-        pos = queue.enqueue(new_turn, blocks, claim=claim)
-        await self.emit(session_id, "queue.updated", queue.state_payload())
-        queue.ensure_worker()
+        pos = await self._enqueue_and_refresh(queue, new_turn, blocks, claim=claim)
         return {
             "turn_id": new_turn_id, "message_id": new_message_id,
             "supersedes_turn_id": old_turn.id, "root_turn_id": old_turn.root_id,
@@ -1560,6 +2510,25 @@ class SessionLog:
         if q is not None:
             await asyncio.wait_for(q.drain(), timeout)
 
+    async def quiesce(self) -> None:
+        """Finish active queues and emit closing beats while transports live.
+
+        A process stop ends the runtime, not the user's persistent history.
+        Only an explicit session/close permanently changes the stored state.
+        """
+        if self._quiescing:
+            return
+        self._quiescing = True
+        session_ids = list(dict.fromkeys([*self._queues, *self._sinks]))
+        for q in list(self._queues.values()):
+            await q.shutdown()
+        for session_id in session_ids:
+            if session_id in self._ended:
+                continue
+            session = self.get_session(session_id)
+            if session is not None and session.state == "open":
+                await self._end_session(session_id)
+
     async def close(self) -> None:
         """End every turn and session this process owns, then stop the machinery.
 
@@ -1588,16 +2557,24 @@ class SessionLog:
         if self._closed:
             return
         self._closed = True
-        session_ids = list(dict.fromkeys([*self._queues, *self._sinks]))
-        for q in list(self._queues.values()):
-            await q.shutdown()
-        for session_id in session_ids:
-            await self._end_session(session_id)
+        await self.quiesce()
         for session_id in list(self._sinks):
             await self.detach(session_id)
-        close = getattr(self.store, "close", None)
-        if callable(close):
-            close()
+        # The store goes last, it is what everything above wrote through. Its
+        # `aclose()` runs the closing WAL checkpoint on a worker thread: a
+        # `TRUNCATE` is a page copy proportional to the WAL, and this coroutine
+        # is still the shutdown path (the transport, the audit writer and the
+        # process exit all wait on it). A store without `aclose` is closed on a
+        # thread too — same reason.
+        aclose = getattr(self.store, "aclose", None)
+        if callable(aclose):
+            result = aclose()
+            if inspect.isawaitable(result):
+                await result
+        else:
+            close = getattr(self.store, "close", None)
+            if callable(close):
+                await asyncio.to_thread(close)
 
     async def _end_session(self, session_id: str) -> None:
         """Fire the end beat + close the dialogs of one session, exactly once.
@@ -1649,6 +2626,8 @@ def _parts_of(blocks: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     seen: list[str] = []
     for block in blocks:
         kind = str(block.get("type", "text"))
-        if kind != "text" and kind not in seen:
+        # A quote is reconstructible from the immutable message itself.
+        # This list only tracks parts that block regeneration (attachments).
+        if kind not in ("text", QUOTE) and kind not in seen:
             seen.append(kind)
     return tuple(seen)

@@ -12,15 +12,20 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .parts import parts_text
+from .quote import QUOTE, quote_text
 
 __all__ = [
     "Message", "Role", "TurnState", "Turn", "Session", "SessionGroup", "QueueItem", "Event",
     "TERMINAL_STATES", "new_id", "now_ms", "message_ref",
     "SubagentState", "SUBAGENT_TERMINAL_STATES", "SubagentRun", "new_run_id",
 ]
+
+
+# A guarded turn interrupted before executor entry, even if already announced as started.
+CANCELLED_BEFORE_EXECUTION = "cancelled_before_execution"
 
 
 Role = str  # "system" | "user" | "assistant" | "tool"
@@ -175,7 +180,7 @@ class Message:
             payload["tool_call_id"] = self.tool_call_id
         if self.tool_calls:
             payload["tool_calls"] = [dict(c) for c in self.tool_calls]
-        if not self.parts or all(p.get("type") == "text" for p in self.parts):
+        if not self.parts or all(p.get("type") in ("text", QUOTE) for p in self.parts):
             return payload
 
         blocks: list[dict[str, Any]] = []
@@ -183,6 +188,8 @@ class Message:
             kind = part.get("type")
             if kind == "text":
                 blocks.append({"type": "text", "text": str(part.get("text") or "")})
+            elif kind == QUOTE:
+                blocks.append({"type": "text", "text": quote_text(part)})
             elif kind == "image":
                 url = (images or {}).get(str(part.get("file_id") or ""))
                 if url:
@@ -213,6 +220,34 @@ class Message:
             "superseded_by": self.superseded_by,
             "parts": self.wire_parts(),
         }
+
+    def to_snapshot(self, *, quote_v1: bool = False) -> dict[str, Any]:
+        """`ui/attach` shape: the C-05 row with the derived text sent ONCE.
+
+        `to_dict()` writes both `content` and the text part it projects — the
+        same characters twice — and one frame is capped at 65 519 bytes, so a
+        session with ~7 100 CJK characters of user text could never be
+        attached again (the row was dropped, taking the user bubble with it).
+
+        A text-only `parts` list is exactly `content` (`__post_init__` derives
+        `content` from `parts`, and `wire_parts()` re-synthesises the single
+        text part of a legacy row), so it is elided here. Nothing becomes
+        unreachable: the snapshot declares the elision in `x-vade.dedup`
+        (`manager.snapshot`) and the fallback is "rebuild `[{type:'text',
+        text:content}]` when `parts` is absent" — which is what the shipped
+        client already does. A message with an image/file part keeps `parts`
+        (and its `content` projection) so part ORDER survives.
+        """
+        data = self.to_dict()
+        parts = data["parts"]
+        if not quote_v1 and parts and parts[0].get("type") == QUOTE:
+            # Kotlin skips unknown part types and uses content only when no
+            # known part remains. Project the first part *before* bounding
+            # and elision so mixed image/file replies keep a readable quote.
+            parts[0] = {"type": "text", "text": quote_text(parts[0])}
+        if not parts or all(part.get("type") == "text" for part in parts):
+            data.pop("parts", None)
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +283,11 @@ class Turn:
     #: so `regenerate` cannot rebuild the rest yet and must refuse instead of
     #: silently dropping an attachment. Empty for a text-only turn.
     user_parts: tuple[str, ...] = ()
+    # Immutable runtime snapshot for this turn; session preference is persisted.
+    reasoning_effort: str | None = None
+    # Private recovery marker. Persist with turn.queued, clear at guarded
+    # executor entry. A dead process cannot reconstruct a live task callback.
+    guard_pending: bool = False
 
     def with_state(self, state: TurnState, **changes: Any) -> "Turn":
         return replace(self, state=state, **changes)
@@ -281,6 +321,22 @@ class Turn:
             "partial_message_id": self.partial_message_id,
             "user_parts": list(self.user_parts),
         }
+
+    def to_snapshot(self) -> dict[str, Any]:
+        """`ui/attach` shape: `user_text` is elided — it is a projection.
+
+        `user_text` is the text of the turn's user message (`user_message_id`),
+        and `snapshot.messages[]` already carries that row — the third copy of
+        the same bytes. C-05 1.7.0 keeps the FIELD declared; the snapshot
+        elides it and says so in `x-vade.dedup`, with the documented fallback:
+        `user_message_id` -> `messages[].id`, and for legacy turns whose
+        `user_message_id` is NULL (the column postdates RFC-0006)
+        `messages[].turn_id == turn.id`. The value stays on `to_dict()` for
+        in-process callers.
+        """
+        data = self.to_dict()
+        data.pop("user_text", None)
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,6 +425,8 @@ class QueueItem:
     content: tuple[dict[str, Any], ...] = ()
     enqueued_at: int = field(default_factory=now_ms)
     interrupt_requested: bool = False
+    # Cleared on the running item at executor entry.
+    can_start: Callable[[], bool] | None = None
 
     @property
     def turn_id(self) -> str:
@@ -405,9 +463,20 @@ class Event:
                 "payload": dict(self.payload), "ts": self.ts, "coalesce": self.coalesce}
 
     def to_wire(self) -> dict[str, Any]:
-        """Event frame shape: `{type, seq, payload}` (session known per conn)."""
+        """Event frame shape: `{type, seq, payload, session_id}`.
+
+        `session_id` is a C-06 envelope append, not payload: ONE socket may be
+        attached to several sessions (`ui/attach` can run twice on a
+        connection), and a client that only saw `{type, seq}` had no way to
+        tell which session's seq space a frame belonged to — two sessions with
+        overlapping seqs rendered into one timeline, i.e. events crossing
+        sessions. Reading it from the envelope means every event carries it,
+        including the ones whose payload legitimately has no `session_id`
+        (`task.progress`, `queue.updated`, …).
+        """
         frame: dict[str, Any] = {
             "type": self.type, "seq": self.seq, "payload": dict(self.payload),
+            "session_id": self.session_id,
         }
         if self.coalesce:
             frame["x-vade"] = {"coalesce": True}

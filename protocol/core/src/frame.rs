@@ -50,7 +50,7 @@ pub const DEFAULT_MAX_PAYLOAD: u32 = 1 << 20;
 
 /// Frame types. `0x06 rekey` is the control frame that starts a new generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(feature = "uniffi-runtime", derive(uniffi::Enum))]
 pub enum FrameType {
     /// `0x01` — carries a raw Noise handshake message, plaintext, counter = 0.
     Handshake,

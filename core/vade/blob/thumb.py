@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from typing import BinaryIO
 
 from ..errors import VadeError
 
@@ -20,7 +21,7 @@ THUMB_FORMAT = "WEBP"
 THUMB_QUALITY = 80
 
 
-def derive_thumb(source: Path | str, max_edge: int) -> bytes:
+def derive_thumb(source: Path | str | BinaryIO, max_edge: int) -> bytes:
     try:
         from PIL import Image  # type: ignore
     except ImportError:
@@ -30,9 +31,8 @@ def derive_thumb(source: Path | str, max_edge: int) -> bytes:
             data={"field": "thumb", "reason": "no_codec"},
         ) from None
 
-    path = Path(source)
     try:
-        with Image.open(path) as image:
+        with Image.open(source) as image:
             # `draft` lets the decoder skip pixels we would throw away, which is
             # the cheap half of the decode-bomb guard (the header/canvas checks
             # in validate.py are the other half: this only ever runs on a blob

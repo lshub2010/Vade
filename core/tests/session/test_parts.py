@@ -846,13 +846,24 @@ def test_legacy_to_llm_payload_is_byte_identical(tmp_path):
     store.close()
 
 
-def test_legacy_row_appears_in_the_snapshot_with_a_synthesised_part(tmp_path):
+def test_legacy_row_is_readable_from_content_in_the_snapshot(tmp_path):
+    """A pre-parts row reaches clients through `content`; the text travels once.
+
+    C-05 1.7.0 keeps `parts` declared, but the snapshot sends the text once:
+    a text-only row (including the synthetic part of a legacy row) carries
+    `content` only, and `x-vade.dedup` names the fallback
+    (`[{type:'text',text:content}]`). Nothing is rewritten on disk —
+    `wire_parts()` still synthesises the part in-process.
+    """
     path = tmp_path / "sessions.db"
     _legacy_db(path)
     log = SessionLog(SQLiteStore(path), replay=ReplayBuffer())
     snapshot = log.snapshot(SESSION)
-    assert snapshot["messages"][0]["parts"] == [{"type": "text", "text": "旧消息 hello"}]
     assert snapshot["messages"][0]["content"] == "旧消息 hello"
+    assert "parts" not in snapshot["messages"][0]
+    assert snapshot["x-vade"]["dedup"]["fallback"]["messages[].parts"] == "content"
+    assert log.store.load(SESSION).messages[0].wire_parts() == [
+        {"type": "text", "text": "旧消息 hello"}]
     log.store.close()
 
 
@@ -990,6 +1001,7 @@ def test_failed_emit_unpins_the_blob(tmp_path):
             raise RuntimeError("disk full")
 
         log.store.append = boom  # type: ignore[method-assign]
+        log.store.append_sequenced = boom  # type: ignore[method-assign]
         with pytest.raises(RuntimeError):
             await log.submit(SESSION, [_image(image)], "c-1", device_id="dev-1")
         assert service.store.get_blob(image.file_id).pinned is False

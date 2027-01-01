@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -46,6 +46,7 @@ __all__ = [
 SCHEMA_PATH = Path(__file__).resolve().parents[3] / "schema" / "manifest.schema.json"
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+MAX_CONFIG_KEYS = 32
 MAX_TOOLS_PER_MODULE = 64
 MAX_TOOLS_GLOBAL = 128
 MAX_DESCRIPTION_LEN = 512
@@ -153,6 +154,11 @@ class Manifest:
     #: it" shape RFC-0009 §9.2 named. Trailing default keeps every existing
     #: construction valid.
     display_name: str | None = None
+    #: RFC-0018 append: config keys this module accepts via the `module/config`
+    #: notification, each with its value shape (`capabilities.config`).
+    #: `{}` = the module accepts no pushed configuration, which is what every
+    #: module written before RFC-0018 declares; core then sends nothing.
+    config_schema: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def protocol_major(self) -> int:
@@ -168,6 +174,47 @@ class Manifest:
             if spec.name == name:
                 return spec
         return None
+
+
+def _parse_config_schema(raw: Any) -> Mapping[str, Any]:
+    """`capabilities.config.properties` -> `{key: value-shape}` (RFC-0018).
+
+    Only the five keywords the contract allows are kept; anything else is a
+    manifest error, because core validates pushed values against this shape and
+    must never have to interpret an arbitrary JSON Schema.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ManifestError("/capabilities/config", f"must be an object, got {type(raw).__name__}")
+    props = raw.get("properties")
+    if not isinstance(props, Mapping):
+        raise ManifestError("/capabilities/config/properties", "must be an object")
+    if len(props) > MAX_CONFIG_KEYS:
+        raise ManifestError(
+            "/capabilities/config/properties",
+            f"{len(props)} keys declared; the limit is {MAX_CONFIG_KEYS}",
+        )
+    allowed = {"type", "enum", "minimum", "maximum", "maxLength", "description"}
+    out: dict[str, Any] = {}
+    for key, spec in props.items():
+        if not isinstance(key, str) or not key:
+            raise ManifestError("/capabilities/config/properties", "keys must be non-empty strings")
+        if not isinstance(spec, Mapping):
+            raise ManifestError(f"/capabilities/config/properties/{key}", "must be an object")
+        unknown = set(spec) - allowed
+        if unknown:
+            raise ManifestError(
+                f"/capabilities/config/properties/{key}",
+                f"unsupported keywords {sorted(unknown)}; allowed: {sorted(allowed)}",
+            )
+        if spec.get("type") not in ("string", "integer", "number", "boolean"):
+            raise ManifestError(
+                f"/capabilities/config/properties/{key}/type",
+                f"must be string/integer/number/boolean, got {spec.get('type')!r}",
+            )
+        out[key] = {k: v for k, v in spec.items()}
+    return out
 
 
 def validate_manifest(raw: Any, *, schema: Mapping[str, Any] | None = None) -> Manifest:
@@ -344,6 +391,11 @@ def validate_manifest(raw: Any, *, schema: Mapping[str, Any] | None = None) -> M
             )
     models = parse_models(models_raw)
 
+    # RFC-0018 append (C-03): `capabilities.config`. A malformed block is a
+    # manifest error rather than a silent drop: core decides what to push from
+    # this declaration, so a half-parsed one would send the wrong keys.
+    config_schema = _parse_config_schema(raw["capabilities"].get("config"))
+
     # C-19 append (RFC-0009 §7.1): pages are validated per page. A bad page is
     # dropped with a warning instead of failing the registration — one UI typo
     # must not take the module's tools down with it. `validate_ui` never raises:
@@ -380,6 +432,7 @@ def validate_manifest(raw: Any, *, schema: Mapping[str, Any] | None = None) -> M
         digest=digest,
         subscriptions=tuple(subscriptions),
         models=models,
+        config_schema=config_schema,
         ui_pages=ui_pages,
         ui_warnings=ui_warnings,
         display_name=str(display_name_raw) if display_name_raw is not None else None,

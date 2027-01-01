@@ -29,6 +29,9 @@ export interface NodeView {
 
 export interface NodeListResponse {
   items: NodeView[];
+  /** RFC-0025. Absent on earlier servers; never infer it from transport health. */
+  disabled_ids?: string[];
+  governance_v2?: true;
 }
 
 export interface DeviceSummary {
@@ -51,6 +54,10 @@ export interface TokenPair {
   refresh_token: string;
   expires_in: number;
   mode: 'device';
+  /** Session-bound double-submit token: every non-GET must send it. */
+  csrf_token?: string;
+  /** What the refresh signature covers; native layer keeps it with the token. */
+  refresh_jti?: string;
 }
 
 export interface BrowserSession {
@@ -89,6 +96,7 @@ export interface HealthResponse {
   ok: true;
   version?: string;
   e2e_enabled?: boolean;
+  audit?: unknown;
   /** 契约目前没有这个字段；core 若下发了身份指纹就顺手用。 */
   fp8?: string;
 }
@@ -166,6 +174,9 @@ export interface ConfigItem {
   min?: number;
   max?: number;
   values?: string[];
+  /** Optional per-key capabilities. Missing metadata never authorizes a model edit. */
+  writable?: boolean;
+  etag?: string;
 }
 
 export interface ConfigListResponse {
@@ -176,6 +187,7 @@ export interface ConfigListResponse {
 export interface ConfigPutResponse {
   applied?: boolean;
   needs_restart?: boolean;
+  delivery?: 'sent_unconfirmed' | 'not_sent';
   audit_id?: string | null;
   error?: string;
 }
@@ -186,15 +198,6 @@ export interface ConfigUsage {
   tokens_budget: number;
   reviews_today: number;
   proposals_today: number;
-}
-
-/** `POST /admin/api/password`：成功后会发一套新 token，当前设备不掉线。 */
-export interface PasswordChangeResponse {
-  ok: boolean;
-  mode?: string;
-  expires_in?: number;
-  access_token?: string;
-  refresh_token?: string;
 }
 
 /**
@@ -295,4 +298,71 @@ export interface SkillDetail extends SkillSummary {
   /** 有提案时是提案的 revision（approve/reject 的 CAS token）。 */
   pending_revision: number | null;
   history: SkillHistoryEntry[];
+}
+
+// ---------------------------------------------------------------- memory
+
+export type MemoryLayer = 'session' | 'global';
+
+/** `staging` 待确认、`active` 参与召回、`archived` 手动归档、`superseded` 被新版本替换。 */
+export type MemoryStatus = 'staging' | 'active' | 'archived' | 'superseded';
+
+/**
+ * `GET /admin/api/memory` 的一行（schema#MemoryItem）。
+ *
+ * 契约只开放条目正文与指针，**不含** `user_text` / `assistant_text`：
+ * 记忆是从对话里抽出来的摘要，页面不请求原始对话，也不猜。
+ * `text` 是模型生成的文本，按纯文本渲染，不解析成 HTML/Markdown。
+ */
+export interface MemoryItem {
+  id: string;
+  text?: string;
+  layer: MemoryLayer | string;
+  namespace: string;
+  status: MemoryStatus | string;
+  session_id?: string | null;
+  turn_id?: string | null;
+  /** epoch 秒（不是毫秒）。 */
+  created_at: number;
+  /** epoch 秒；`null` = 不过期（全局层通常为 null）。 */
+  expires_at?: number | null;
+  hit_count?: number;
+  /** 本条替换掉的旧条目 id；`GET /{id}` 才保证有链。 */
+  supersedes?: string[];
+  /** 双向版本引用；不含正文。不按日期猜测哪条取代了当前条目。 */
+  chain?: Array<{ id: string; status: MemoryStatus; created_at: number }>;
+}
+
+export interface MemoryListResponse {
+  items: MemoryItem[];
+  /** 没有更多页时为 null；页面用它决定是否渲染「加载更多」。 */
+  next_cursor: string | null;
+}
+
+/** `GET /admin/api/memory/stats`：配额与计数，不含任何正文。 */
+/** RFC-0017：模块自报的 evolve 模型连接状态，只读。 */
+export interface MemoryEvolve {
+  enabled: boolean;
+  read_only: true;
+  /** base_url 已配且客户端已建；false 表示四个触发器跑纯规则。 */
+  configured: boolean;
+  /** C-18 `[evolve].model`，是成本标签，不是模型 id。 */
+  label: string | null;
+  /** 真正发上游的 id。 */
+  model_id: string | null;
+  base_url: string | null;
+  /** 环境变量名，绝不是密钥本身。 */
+  api_key_env: string;
+  key_present: boolean;
+}
+
+export interface MemoryStats {
+  global_count: number;
+  global_limit: number;
+  staging_count: number;
+  archived_count: number;
+  /** epoch 秒；空库时为 null。 */
+  oldest_at: number | null;
+  /** 缺省 = 模块版本不支持（RFC-0017 之前）；null = 自进化关闭。 */
+  evolve?: MemoryEvolve | null;
 }

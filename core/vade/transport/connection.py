@@ -35,11 +35,21 @@ the peer performs a *new handshake*, because rekey does not refresh forward
 secrecy. Every seal runs under `_seal_lock` — `seal()` (which advances the
 send counter) and the queue put must not be split, or the peer sees a counter
 gap and drops the connection.
+
+Credentials: `auth_mode` / `device_key` / `read_only` are set by whoever
+verified the credential (the WS upgrade for a cookie, the handshake hook for a
+static key) and are never taken from the peer. `auth_mode=None` means "nothing
+verified yet" and authority checks must fail closed on it. `read_only` is the
+session row's flag, so `READ_ONLY_SESSION` and the socket agree by
+construction, and the CSRF verdict for a cookie socket is cached in `csrf_ok`
+because the transport is the only layer that sees the row's digest.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import time
 from collections import deque
@@ -48,6 +58,7 @@ from typing import Any, Awaitable, Callable
 
 from ..errors import ERROR_CODES, VadeError
 from ..logging import get_logger
+from .rpc_audit import RpcTrace
 from .framing import MAX_FRAME_PLAINTEXT, decode_handshake, encode_handshake, FrameType
 
 __all__ = [
@@ -154,8 +165,13 @@ class Connection:
         handshake_timeout_s: float = 5.0,
         on_rpc: Callable[["Connection", dict[str, Any]], Awaitable[Any]] | None = None,
         on_close: Callable[["Connection"], None] | None = None,
+        audit: Any | None = None,
         browser_session: bool = False,
         device_id: str | None = None,
+        auth_mode: str | None = None,
+        device_key: str | None = None,
+        read_only: bool = False,
+        csrf_hash: str | None = None,
         on_established: Callable[["Connection"], None] | None = None,
         rekey_interval_s: float = REKEY_INTERVAL_DEFAULT,
         rekey_bytes: int = REKEY_BYTES_DEFAULT,
@@ -171,14 +187,49 @@ class Connection:
         #: cannot be attributed, so it is refused. It is set by the transport
         #: from a credential it verified itself — never from a client claim.
         self.device_id = device_id
+        #: WHICH credential this socket proved: `browser_session` (the
+        #: `__Host-ac_ui` cookie), `device_key` (a Noise static key) or
+        #: `module_key` (a Noise key that registered as a module). `None` means
+        #: "no credential has been verified yet" and every authority question
+        #: must fail closed against it — it must never read as a permissive
+        #: default. `approval/decide` is the caller that depends on this: it
+        #: used to `getattr(connection, "auth_mode", "browser_session")`, and
+        #: because the attribute was never set, every legitimate approver was
+        #: answered `APPROVER_INVALID` (the dead end this field closes).
+        self.auth_mode = auth_mode
+        #: The verified static-key fingerprint behind a native handshake. Not a
+        #: client claim either: `CryptoSession` computes it from the key that
+        #: completed the IK exchange, and `None` for cookie sessions.
+        self.device_key = device_key
+        # Installed only by the successful IK hook, never from any wire field.
+        self.native_ui_live: Callable[[], bool] | None = None
+        # Revalidate the exact paired cookie row for delayed text, not a URL or device name.
+        self.browser_ui_live: Callable[[], bool] | None = None
+        self.native_ui_tls = False
+        #: Explicit read-only session (AMEND-22 #14): the transport copies
+        #: `ui_sessions['read_only']` here at upgrade, so `READ_ONLY_SESSION`
+        #: is decided by the same row that authenticated the socket.
+        self.read_only = bool(read_only)
+        #: `sha256(__Host-ac_csrf)` of the session row, never the token. The
+        #: write gate compares against it and caches success in `csrf_ok`.
+        self.csrf_hash = csrf_hash or None
+        #: Cached CSRF verdict for this socket ("验 CSRF，缓存到 Connection"):
+        #: a browser connection pays the check once, not per frame.
+        self.csrf_ok = False
+
         self._on_established = on_established
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=max_queue)
         self._heartbeat_interval = heartbeat_interval_s
         self._handshake_timeout = handshake_timeout_s
         self._on_rpc = on_rpc
         self._on_close = on_close
+        self._session_cleanup: dict[str, Callable[[], None]] = {}
+        self.audit = audit
+        self.registered_node: tuple[str, str] | None = None
         self._writer_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._drain_task: asyncio.Task[None] | None = None
+        self._drain_requested = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending_close: tuple[int, str] | None = None
         self._last_rx = time.monotonic()
@@ -197,6 +248,39 @@ class Connection:
         self._sealed_frames = 0
         self._rekeys = 0
         self._established_at: float | None = None
+
+    # ------------------------------------------------------------------ credentials
+    @property
+    def csrf_required(self) -> bool:
+        """Only cookie credentials carry ambient authority, so only they need CSRF.
+
+        A native peer proved possession of a static key on this socket; there is
+        no browser that could be tricked into attaching it, so a token would be
+        ceremony, not a defence. That asymmetry is the same one `blob/auth.py`
+        draws between Bearer and cookie principals.
+        """
+        return self.browser_session and not getattr(self, "_csrf_exempt", False) and self.csrf_hash is not None
+
+    def accepts_csrf(self, token: Any) -> bool:
+        """Check a double-submit CSRF token and cache the verdict on this socket.
+
+        `csrf_hash` is `sha256(__Host-ac_csrf)` copied from the session row at
+        upgrade; the raw token is never stored. A success is sticky
+        (`csrf_ok`): the socket has already proved it belongs to a page that
+        can read the paired cookie, and re-proving that per frame would only
+        add a hash to every write. A failure is NOT cached — a client that
+        fixes its token may retry.
+        """
+        if self.csrf_ok:
+            return True
+        hash_ = self.csrf_hash
+        if not hash_ or not isinstance(token, str) or not token:
+            return False
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if hmac.compare_digest(digest, hash_):
+            self.csrf_ok = True
+            return True
+        return False
 
     # ------------------------------------------------------------------ lifecycle
     async def run(self) -> None:
@@ -293,21 +377,26 @@ class Connection:
             return
         if self._on_rpc is None:
             return
-        result = await self._on_rpc(self, message)
-        reply_id = message.get("id")
-        if reply_id is None:
-            # A notification: no envelope exists for it, sentinel or not.
-            return
-        if result is NO_REPLY:
-            return
-        if isinstance(result, RpcError):
-            await self.send_json({"jsonrpc": "2.0", "id": reply_id, "error": result.to_dict()})
-            return
-        # `None` is a result too (`result: null`): a module acknowledging a
-        # command answers without a payload, and the caller is still waiting.
-        await self._send_result(reply_id, result)
+        with RpcTrace(self, message, inbound=True) as trace:
+            if self.native_ui_live is not None and not self.native_ui_live():
+                result = RpcError("PERMISSION_DENIED", "native UI identity is no longer active")
+            elif self._drain_requested and message.get("method") != "module/heartbeat":
+                result = RpcError("MODULE_DRAINING", "module is draining")
+            else:
+                result = await self._on_rpc(self, message)
+            trace.result = result
+            if isinstance(result, RpcError):
+                trace.code = result.code
+            reply_id = message.get("id")
+            if reply_id is None or result is NO_REPLY:
+                return
+            if isinstance(result, RpcError):
+                await self.send_json({"jsonrpc": "2.0", "id": reply_id, "error": result.to_dict()})
+                return
+            # A null result is distinct from a silent notification.
+            trace.code = await self._send_result(reply_id, result)
 
-    async def _send_result(self, reply_id: Any, result: Any) -> None:
+    async def _send_result(self, reply_id: Any, result: Any) -> str | None:
         """Reply with `result`, or with `PAYLOAD_TOO_LARGE` if it cannot fit.
 
         Measured on the *encoded envelope*, not on `result`: the frame carries
@@ -325,10 +414,11 @@ class Connection:
             )
             log.warning("reply over the frame cap", extra={
                 "code": "PAYLOAD_TOO_LARGE", "connection_id": self.connection_id,
-                "msg": f"id={reply_id!r} size={len(encoded)}"})
+                "msg": f"size={len(encoded)}"})
             await self.send_json({"jsonrpc": "2.0", "id": reply_id, "error": error.to_dict()})
-            return
+            return error.code
         await self._write(FrameType.RPC, encoded)
+        return None
 
     # ------------------------------------------------------------------ requests
     async def request(self, method: str, params: Any = None, *, timeout_s: float | None = None) -> Any:
@@ -339,6 +429,8 @@ class Connection:
         """
         if self._closed:
             raise VadeError("UNAVAILABLE", "connection is closed")
+        if self._drain_requested and method not in {"module/drain", "tools/cancel"}:
+            raise VadeError("MODULE_DRAINING", "module is draining")
         loop = asyncio.get_running_loop()
         self._request_seq += 1
         request_id = self._request_seq
@@ -350,19 +442,22 @@ class Connection:
         if params is not None:
             message["params"] = params
         try:
-            await self.send_json(message)
-            if timeout_s is None:
-                return await future
-            return await asyncio.wait_for(future, timeout=timeout_s)
+            with RpcTrace(self, message, inbound=False) as trace:
+                await self.send_json(message)
+                trace.result = await future if timeout_s is None else await asyncio.wait_for(future, timeout=timeout_s)
+                return trace.result
         finally:
             self._pending.pop(request_id, None)
 
     async def notify(self, method: str, params: Any = None) -> None:
         """Fire-and-forget notification (tools/cancel): no id, no reply."""
+        if self._drain_requested and method != "tools/cancel":
+            raise VadeError("MODULE_DRAINING", "module is draining")
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             message["params"] = params
-        await self.send_json(message)
+        with RpcTrace(self, message, inbound=False):
+            await self.send_json(message)
 
     def _resolve_response(self, message: dict[str, Any]) -> None:
         request_id = message.get("id")
@@ -424,7 +519,7 @@ class Connection:
         """
         if not self._rekey_due():
             return
-        if self.state is not ConnectionState.ESTABLISHED:
+        if self.state not in (ConnectionState.ESTABLISHED, ConnectionState.DRAINING):
             return
         assert self.crypto is not None
         try:
@@ -529,9 +624,53 @@ class Connection:
         asyncio.ensure_future(self.close(CLOSE_GOING_AWAY, "heartbeat loop failed"))
 
     # ------------------------------------------------------------------ close
-    async def drain(self) -> None:
-        if self.state is ConnectionState.ESTABLISHED:
-            self.state = ConnectionState.DRAINING
+    def request_drain(self, grace_ms: int = 30_000) -> None:
+        """Stop admission immediately, even when invoked from the admin thread."""
+        if self._closed or self._drain_requested:
+            return
+        self._drain_requested = True
+        loop = self._loop
+        if loop is None or self.browser_session:
+            self.request_close()
+            return
+        try:
+            loop.call_soon_threadsafe(self._spawn_drain, grace_ms)
+        except RuntimeError:
+            self.request_close()
+
+    def _spawn_drain(self, grace_ms: int) -> None:
+        if not self._closed and self._drain_task is None:
+            self._drain_task = asyncio.create_task(self.drain(grace_ms))
+
+    async def drain(self, grace_ms: int = 30_000) -> None:
+        """C-05: keep reading existing replies, with one bounded grace period.
+
+        The peer's acknowledgement is not proof that a pending call finished.
+        Conversely a legacy peer rejecting the drain RPC must not strand an
+        existing call. Revocation/expiry still closes the socket immediately.
+        """
+        if self._closed or self.state is ConnectionState.DRAINING:
+            return
+        self._drain_requested = True
+        if self.state is not ConnectionState.ESTABLISHED or self.browser_session:
+            await self.close(CLOSE_GOING_AWAY, "disabled by operator")
+            return
+        self.state = ConnectionState.DRAINING
+        inflight = tuple(self._pending.values())
+        grace_ms = max(0, min(int(grace_ms), 30_000))
+        deadline = time.monotonic() + grace_ms / 1000
+        try:
+            try:
+                await asyncio.wait_for(
+                    self.request("module/drain", {"grace_ms": grace_ms}),
+                    timeout=min(1.0, grace_ms / 1000),
+                )
+            except (VadeError, TimeoutError, OSError):
+                pass  # the original calls retain the rest of their grace
+            if inflight and not self._closed:
+                await asyncio.wait(inflight, timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            await self.close(CLOSE_GOING_AWAY, "disabled by operator")
 
     def request_close(self, code: int = CLOSE_GOING_AWAY, reason: str = "closed by core") -> None:
         """Sync, thread-safe close for governance hooks (`Registry` runs on the
@@ -558,6 +697,15 @@ class Connection:
     def _spawn_close(self, code: int, reason: str) -> None:
         asyncio.ensure_future(self.close(code, reason))
 
+    def bind_session_cleanup(self, session_id: str, retire: Callable[[], None] | None) -> None:
+        """One current sink per (socket, session). No device-wide listeners."""
+        if retire is None:
+            self._session_cleanup.pop(session_id, None)
+        elif self._closed:
+            retire()
+        else:
+            self._session_cleanup[session_id] = retire
+
     async def close(self, code: int = CLOSE_NORMAL, reason: str = "") -> None:
         if self._closed:
             return
@@ -568,7 +716,7 @@ class Connection:
         # lifetime): cancelling the task we are running in would cut the socket
         # shutdown at its next await, leaving `ws.close` and `_on_close` undone.
         current = asyncio.current_task()
-        for task in (self._heartbeat_task, self._writer_task):
+        for task in (self._heartbeat_task, self._writer_task, self._drain_task):
             if task is not None and task is not current:
                 task.cancel()
         try:
@@ -579,6 +727,16 @@ class Connection:
             await self.ws.close(code)
         except Exception:
             pass
+        finally:
+            # The writer is gone. Discard its subscriptions without flushing
+            # or ending a durable session that other sockets may still use.
+            callbacks, self._session_cleanup = self._session_cleanup, {}
+            for retire in callbacks.values():
+                try:
+                    retire()
+                except Exception:
+                    log.warning("session cleanup failed", extra={"code": "INTERNAL",
+                                                               "connection_id": self.connection_id})
         if self._on_close is not None:
             self._on_close(self)
 

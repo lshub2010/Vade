@@ -9,7 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Mapping, Protocol, Sequence, runtime_checkable
 
-__all__ = ["ToolCallDelta", "Delta", "LLMProvider", "Usage", "flatten_usage"]
+__all__ = ["ToolCallDelta", "Delta", "LLMProvider", "Usage", "MessageRetention", "flatten_usage"]
+
+
+@dataclass(frozen=True, slots=True)
+class MessageRetention:
+    """Local indices in one rendered request. Never sent to a provider."""
+    required: frozenset[int]
+    preferred: frozenset[int]
 
 
 @dataclass(frozen=True, slots=True)

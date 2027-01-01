@@ -33,6 +33,8 @@ class ApprovalRequest:
     task_id: str | None = None
     task_name: str | None = None
     depth: int = 0
+    # Server-local per-attach identity for page calls. Not serialized or logged.
+    page_binding: object | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +92,13 @@ class MemoryPort(Protocol):
     async def admin_promote(self, mem_id: str, by: str) -> bool: ...
     async def admin_archive(self, mem_id: str, reason: str, by: str) -> bool: ...
     async def admin_restore(self, mem_id: str, by: str) -> bool: ...
-    async def admin_stats(self) -> dict[str, Any]: ...
+    async def admin_stats(self) -> dict[str, Any]:
+        """C-16 counters plus the optional RFC-0017 `evolve` block.
+
+        `evolve` is absent for modules that predate RFC-0017 and `None` when
+        evolve is disabled; the admin page words those two states differently.
+        """
+        ...
 
 
 class EventSink(Protocol):

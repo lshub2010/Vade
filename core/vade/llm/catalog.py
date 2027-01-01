@@ -10,14 +10,36 @@ Two responsibilities, both read-only:
   manifest.priority** (§5.2) and reports which layer won (`source`), because a
   UI that has to re-derive that is a second source of truth.
 
+It also owns the optional upstream discovery cache (0.0.3 `model/discover`,
+persisted in 0.0.4): `discover()` asks the builtin's `/models` and `catalog()`
+appends what it found. The cache is replaced only on success, so a failed
+probe keeps the last good list instead of blanking the picker. A `200` whose
+`data` yields no usable id counts as a failed probe too: an empty answer
+cannot be told apart from a gateway that is still booting or a key scoped to
+no model, and blanking the picker is the exact misreading a 401/503 already
+refuses to produce. The last good list is written to
+`data_dir/models_discovered.json` (0600) and hydrated on startup; it is a
+derived, non-authoritative cache, not user data.
+
 `revision` is the registry's monotonic counter: the list is a pure function of
 the registry snapshot and the static `[llm]` config, so every mutation that can
-change it bumps the counter and no TTL cache is needed (§4.4).
+change it bumps the counter and no TTL cache is needed (§4.4). Discovery bumps
+it too (a successful refresh is a mutation), even when the upstream adds no new
+id — a revision that could fall back would strand `model/list?if_revision`.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 from .capabilities import ModelSpec, normalise_capabilities
@@ -34,6 +56,14 @@ MODEL_TOOL = "chat"
 _BUILTIN_MODES = {"", "builtin", "openai", "openai_compatible"}
 
 _SOURCES = ("session", "global", "priority", "none")
+
+logger = logging.getLogger(__name__)
+
+#: Persistent derived cache on disk: survives a core restart so a selected
+#: `builtin/<upstream-id>` remains selectable until the next refresh. The
+#: data dir is already 0700; the file itself is written 0600.
+_DISCOVERY_CACHE_VERSION = 2
+_DISCOVERY_CACHE_NAME = "models_discovered.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +158,11 @@ class ModelCatalog:
         return [entry.to_wire() for entry in self.entries]
 
 
+def _utc_now() -> str:
+    """Second-resolution ISO-8601 UTC, the `discovered_at` spelling (§2)."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def _mode_of(config: Any) -> str:
     raw = str(config.get("llm.provider", "") or "").strip().lower()
     if raw == "mock":
@@ -175,6 +210,10 @@ def _online(record: Any) -> bool:
 def _module_entries(record: Any, module_id: str) -> list[ModelEntry]:
     manifest = getattr(record, "manifest", None)
     if manifest is None or getattr(manifest, "tool", None) is None or manifest.tool(MODEL_TOOL) is None:
+        return []
+    if len(getattr(manifest, "tools", ()) or ()) != 1:
+        # Only `chat` makes a model module (M6). A module that also ships other
+        # tools is not a provider, whatever its priority says.
         return []
     priority = int(getattr(manifest, "priority", 0) or 0)
     available = _online(record)
@@ -304,15 +343,242 @@ def _merge_entries(a: ModelEntry, b: ModelEntry) -> ModelEntry:
     )
 
 
+def _endpoint_fingerprint(config: Any) -> str:
+    """Stable digest of the upstream identity; never persist the URL itself."""
+    provider = str(config.get("llm.provider", "") or "").strip().lower()
+    base_url = str(config.get("llm.base_url", "") or "").strip().rstrip("/")
+    return hashlib.sha256(f"{provider}\x00{base_url}".encode("utf-8")).hexdigest()
+
+
 class ModelResolver:
     """Selection order §5.2, with the layer that won kept explicit."""
 
-    def __init__(self, config: Any, registry: Any | None = None) -> None:
+    #: Explicit refresh calls closer than this reuse the last answer instead of
+    #: hitting the upstream again. A UI "refresh" button should not be a way to
+    #: turn one core into a request amplifier against the LLM gateway.
+    DISCOVERY_COOLDOWN_S = 2.0
+
+    def __init__(self, config: Any, registry: Any | None = None, data_dir: str | Path | None = None) -> None:
         self.config = config
         self.registry = registry
+        self._cache_path = Path(data_dir) / _DISCOVERY_CACHE_NAME if data_dir is not None else None
+        self._cache_endpoint = _endpoint_fingerprint(config)
+        self._discovered: tuple[ModelEntry, ...] = ()
+        self._discovered_revision = 0
+        self._default_revision = 0
+        self._last_discovery_at = 0.0
+        self._discovered_at: str | None = None
+        self._discovery_generation = 0
+        self._discovery_lock = asyncio.Lock()
+        self._last_discovery_error: str | None = None
+        self._load_discovered()
+
+    def _load_discovered(self) -> None:
+        """Hydrate the last successful discovery from the data dir.
+
+        Best-effort: a corrupt or unreadable cache must not stop the core from
+        starting. The configured model remains the default (priority 0); the
+        loaded rows keep priority -1 so a refresh never changes that default.
+        """
+        path = self._cache_path
+        if path is None or not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - startup must survive a bad cache
+            logger.warning("ignoring unreadable model discovery cache: %s", exc)
+            return
+        if not isinstance(payload, dict) or payload.get("version") != _DISCOVERY_CACHE_VERSION:
+            logger.info("ignoring model discovery cache with an unknown version")
+            return
+        if payload.get("endpoint_sha256") != self._cache_endpoint:
+            logger.info("ignoring model discovery cache for a different upstream endpoint")
+            return
+        raw_ids = payload.get("ids")
+        if not isinstance(raw_ids, list):
+            logger.info("ignoring model discovery cache with a non-list ids field")
+            return
+        ids: list[str] = []
+        for raw in raw_ids:
+            if isinstance(raw, str) and raw.strip() and raw.strip() not in ids:
+                ids.append(raw.strip())
+        self._discovered = self._entries_for(ids)
+        self._discovered_revision = 1
+        self._discovery_generation = 1
+        discovered_at = payload.get("discovered_at")
+        self._discovered_at = discovered_at if isinstance(discovered_at, str) else None
+
+    @staticmethod
+    def _entries_for(ids: list[str]) -> tuple[ModelEntry, ...]:
+        return tuple(
+            ModelEntry(
+                id=f"{BUILTIN}/{model_id}",
+                provider=BUILTIN,
+                model=model_id,
+                display_name=model_id,
+                # A refresh must never silently change the default: the
+                # configured `builtin/<llm.model>` entry stays ahead of every
+                # discovered one. With equal priority, selection falls back to
+                # lexical id and picks e.g. `claude-*` merely because it sorts
+                # before `gpt-*`.
+                priority=-1,
+                available=True,
+            )
+            for model_id in ids
+        )
+
+    def _persist_discovered(self) -> None:
+        """Atomically write the last good list; discovery is still a success if
+        the write fails, but the restart gap then remains (logged, not silent)."""
+        path = self._cache_path
+        if path is None:
+            return
+        payload = {
+            "version": _DISCOVERY_CACHE_VERSION,
+            "endpoint_sha256": self._cache_endpoint,
+            "discovered_at": self._discovered_at,
+            "ids": [entry.model for entry in self._discovered],
+        }
+        # A unique temp name, not just pid: two resolvers in one process (or
+        # containers sharing a data_dir) must not truncate each other's file.
+        tmp: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
+            tmp = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+            try:
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        except Exception as exc:  # noqa: BLE001 - cache persistence is best effort
+            logger.warning("could not persist model discovery cache: %s", exc)
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def default_changed(self) -> None:
+        """Invalidate model/list's default, without disturbing discovery or explicit choices."""
+        self._default_revision += 1
 
     def catalog(self) -> ModelCatalog:
-        return build_catalog(self.config, self.registry)
+        base = build_catalog(self.config, self.registry)
+        if self._default_revision:
+            base = replace(base, revision=base.revision + self._default_revision)
+        if not self._discovery_generation or not self.can_discover():
+            return base
+        configured = {entry.id for entry in base.entries}
+        extra = tuple(entry for entry in self._discovered if entry.id not in configured)
+        # The revision is bumped even when every discovered id is already
+        # configured (or the upstream returned none): `model/discover` promises
+        # "a successful refresh moves `revision`", and keying the merge on
+        # `extra` instead of on "did a discovery ever succeed" would make the
+        # counter fall back to `base.revision` — i.e. go BACKWARDS.
+        return ModelCatalog(
+            entries=base.entries + extra,
+            revision=base.revision + self._discovered_revision,
+            mode=base.mode,
+        )
+
+    # ------------------------------------------------------------------ discovery
+    def can_discover(self) -> bool:
+        """Only the builtin HTTP path has a `/models` endpoint we own."""
+        return (
+            str(self.config.get("llm.provider", "") or "").strip().lower() in _BUILTIN_MODES
+            and bool(str(self.config.get("llm.base_url", "") or "").strip())
+        )
+
+    async def discover(self) -> ModelCatalog:
+        """Ask the configured upstream for `/models` and merge the ids.
+
+        The cache is persisted to `data_dir/models_discovered.json` (0600) and
+        replaced only on success: a timed-out or 401 upstream keeps the last
+        good list visible instead of blanking the picker. A `200` with no usable
+        id is treated the same way — an empty answer is not evidence that the
+        upstream has no models, only that this probe told us nothing. Nothing is
+        inferred about capabilities — every discovered entry
+        keeps `None` for context window / modalities / tool support.
+        """
+        if not self.can_discover():
+            raise RuntimeError("model discovery needs a builtin provider with llm.base_url")
+        async with self._discovery_lock:
+            now = time.monotonic()
+            if self._in_cooldown(now):
+                return self.catalog()
+            from .openai_compat import OpenAICompatProvider
+
+            provider = OpenAICompatProvider(
+                base_url=str(self.config.get("llm.base_url", "")),
+                model=str(self.config.get("llm.model", "") or "gpt-4o-mini"),
+                api_key_env=str(self.config.get("llm.api_key_env", "")),
+                timeout_s=min(float(self.config.get("llm.timeout_s", 120) or 120), 10.0),
+            )
+            try:
+                ids = await provider.list_models()
+                if not ids:
+                    # A healthy 200 carrying `data: []` (or rows without a
+                    # usable id) says nothing about the real catalog. Treat it
+                    # as a failed probe: replacing the last good list here
+                    # would empty the picker and overwrite the persisted cache
+                    # with nothing. `list_models()` keeps returning `[]` for
+                    # that body; the refusal belongs where the last good list
+                    # lives. The message never echoes `base_url`/key.
+                    raise RuntimeError("LLM /models returned an empty model list")
+            except Exception as exc:  # noqa: BLE001 - keep the last good list, report the cause
+                # Arm the cooldown on failure too: the refresh button is most
+                # likely to be hammered exactly when the upstream is down.
+                self._last_discovery_at = now
+                self._last_discovery_error = f"{type(exc).__name__}: {exc}"[:300]
+                raise
+            self._last_discovery_error = None
+            self._discovered = self._entries_for(ids)
+            self._discovered_revision += 1
+            self._discovery_generation += 1
+            self._last_discovery_at = now
+            self._discovered_at = _utc_now()
+            self._persist_discovered()
+            return self.catalog()
+
+    def _in_cooldown(self, now: float | None = None) -> bool:
+        """True when a refresh would reuse the cache instead of the upstream.
+
+        The timestamp is armed by failures too, so a down gateway cannot be
+        hammered by repeated refresh clicks.
+        """
+        return self._last_discovery_at > 0 and (
+            (time.monotonic() if now is None else now) - self._last_discovery_at
+        ) < self.DISCOVERY_COOLDOWN_S
+
+    @property
+    def discovery_generation(self) -> int:
+        """How many times the cache was actually REPLACED (successes only).
+
+        `model/discover` compares it before/after the call to report `cached`:
+        a wait behind the lock that then finds the cache fresh is still a cache
+        hit, and only this counter can tell the two apart.
+        """
+        return self._discovery_generation
+
+    @property
+    def discovered_at(self) -> str | None:
+        """ISO-8601 UTC of the last SUCCESSFUL discovery, or None."""
+        return self._discovered_at
+
+    @property
+    def last_discovery_error(self) -> str | None:
+        return self._last_discovery_error
 
     # ------------------------------------------------------------------ resolve
     def resolve(self, session_model_id: str | None, catalog: ModelCatalog | None = None) -> Selection:

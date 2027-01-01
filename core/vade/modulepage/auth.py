@@ -54,7 +54,7 @@ IDENTITY_SEPARATOR = "#"
 
 @dataclass(frozen=True, slots=True)
 class Caller:
-    """A resolved caller: `module`, `browser` or `unknown`."""
+    """A resolved caller: `module`, `browser`, `native` or `unknown`."""
 
     kind: str
     device_id: str
@@ -83,7 +83,12 @@ def device_of(connection: Any) -> str:
 def caller_of(connection: Any) -> Caller:
     """Resolve the caller from the connection, without trusting any parameter."""
     device_id = device_of(connection)
-    if bool(getattr(connection, "browser_session", False)) or device_id.startswith(BROWSER_PREFIX):
+    if getattr(connection, "auth_mode", None) == "device_key":
+        live = getattr(connection, "native_ui_live", None)
+        return Caller(kind="native" if callable(live) and live() else "unknown", device_id=device_id)
+    if bool(getattr(connection, "browser_session", False)) or (
+        device_id.startswith(BROWSER_PREFIX) and IDENTITY_SEPARATOR not in device_id
+    ):
         return Caller(kind="browser", device_id=device_id)
     module_id, separator, instance_id = device_id.partition(IDENTITY_SEPARATOR)
     if separator and module_id and instance_id:

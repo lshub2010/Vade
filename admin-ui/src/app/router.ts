@@ -1,10 +1,20 @@
-/** 极小的 hash 路由：同一份 dist 在 `/admin/`、`app://admin/`、`file://…/index.html` 下都能跑。 */
+/** Hash 路由不负责校验来源。App 在挂载前阻止未支持的文档。 */
 
 import { useEffect, useState } from 'react';
 
-// 已注册：`/nodes`、`/topology`、`/skills`、`/audit`、`/settings`、`/setup`、`/login`；
-// `/memory` 归后续批次。`/topology` 的实现在 `src/canvas/`（C5b 所有），这里只登记路由。
-export const ROUTES = ['/nodes', '/topology', '/skills', '/audit', '/settings', '/setup', '/login'] as const;
+// 已注册：`/nodes`、`/topology`、`/skills`、`/memory`、`/audit`、`/settings`、`/setup`、`/login`；
+// `/memory` 的列表 / 详情 / 晋升 / 归档 / 恢复在 `src/pages/MemoryPage.tsx`（只读会话不渲染写按钮）；
+// `/topology` 的实现在 `src/canvas/`（C5b 所有），这里只登记路由。
+export const ROUTES = [
+  '/nodes',
+  '/topology',
+  '/skills',
+  '/memory',
+  '/audit',
+  '/settings',
+  '/setup',
+  '/login',
+] as const;
 
 export type RoutePath = (typeof ROUTES)[number];
 

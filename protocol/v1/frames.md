@@ -98,7 +98,7 @@ Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s   首次配对（2-RTT，PSK 在第 3 条�
 ```
 
 - 密码学全部由 `snow` 提供，**不自研任何原语或状态机**。
-- 版本统一：C0a 用 `snow 0.10.0`、C0b 用 `0.9.x`；**C-01 冻结为 `snow = "=0.10.0"`**（理由见 §7.1）。
+- 版本统一：C0a 用 `snow 0.10.0`、C0b 用 `0.9.x`；C-01 初始实现固定为 0.10.0，本次依赖维护升级到 `snow = "=0.10.3"`（见 §7.7）。
 - 前向保密：每连接新生成 ephemeral X25519；长期密钥只参与认证 DH，不加密 payload。
 
 ### 3.2 prologue
@@ -284,7 +284,11 @@ C0a/C0b 的结论「认证失败后 nonce 已推进、会话不可复用」在 *
 
 ### 7.7 `snow` 版本统一
 
-`=0.10.0`。理由：C0a 用它在 UniFFI 边界上跑通（Kotlin/Swift/Python 都能拿到对象句柄），且 0.10 才有**按方向**的 `rekey_outgoing()/rekey_incoming()`（0.9.x 只有整态 rekey，做不出 §4.3 的方向性）。C0b 的 0.9.x 结论其余部分（无 IO、字节进出、wasm 可行）继续有效，版本以本文件为准。
+实现依赖固定为 `=0.10.3`。C0a 曾用 0.10.0 在 UniFFI 边界上跑通（Kotlin/Swift/Python 都能拿到对象句柄），且 0.10 才有**按方向**的 `rekey_outgoing()/rekey_incoming()`（0.9.x 只有整态 rekey，做不出 §4.3 的方向性）。C0b 的 0.9.x 结论其余部分（无 IO、字节进出、wasm 可行）继续有效，版本以本文件为准。
+
+本次只更新实现依赖。线格式、字段含义、错误码、判序规则和 C-02 向量保持不变。
+在 `protocol/core` 中执行 `cargo test --locked` 以及 `cargo run --locked --features kat-gen --bin gen-kat`，
+并用 `git diff --exit-code -- ../v1/kat.json` 确认生成结果逐字节一致。独立分发的模块和客户端仍需重建并验证各自的原生库。
 
 ---
 

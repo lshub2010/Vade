@@ -8,6 +8,7 @@
 import type { ReactElement } from 'react';
 import type { NodeProps } from '@xyflow/react';
 import type { TopoFlowNode } from '../graph';
+import { Mark } from '../../app/Brand';
 import { NodeShell } from './NodeShell';
 
 export function CoreNode({ data }: NodeProps<TopoFlowNode>): ReactElement {
@@ -22,9 +23,7 @@ export function CoreNode({ data }: NodeProps<TopoFlowNode>): ReactElement {
       ariaLabel={`core，注册表 ${totals.nodes} 个节点，其中 ${totals.online} 个在线`}
     >
       <div className="topo-core-body">
-        <span className="topo-core-mark" aria-hidden="true">
-          V
-        </span>
+        <Mark />
         <span className="topo-core-name">core</span>
         <span className="topo-core-sub">
           {totals.online}/{totals.nodes} 在线

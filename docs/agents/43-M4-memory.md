@@ -85,7 +85,7 @@ schema/memory-admin.json        # ← 契约 C-16，你交付（memory/admin_* �
 | `memory/admin_promote` | `{id, by}` | `{ok, id}` —— `staging → active`，写 `promoted_by="admin:<name>"` |
 | `memory/admin_archive` | `{id, reason, by}` | `{ok}` —— 软归档，可恢复 |
 | `memory/admin_restore` | `{id, by}` | `{ok}` —— `archived → active` |
-| `memory/admin_stats` | `{}` | `{global_count, global_limit, staging_count, archived_count, oldest_at}` |
+| `memory/admin_stats` | `{}` | `{global_count, global_limit, staging_count, archived_count, oldest_at, evolve?}` —— `evolve` 为 RFC-0017 追加的可选只读块（`null`=自进化关闭，缺键=模块不支持） |
 
 三条硬约束：
 

@@ -4,6 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vade-sdk"
+# Placeholder: tools/stamp_sdk_version.py checks this line and __version__
+# together in each isolated release checkout, before building either artifact.
 version = "0.1.0"
 description = "Vade module SDK — connect, register tools, serve tool calls (C-07 frozen surface)"
 readme = "README.md"

@@ -392,3 +392,65 @@ def test_skills_addition_is_additive_for_old_clients():
                         .read_text(encoding="utf-8"))
     payload = set(schema["events"]["turn.completed"]["payload"])
     assert payload == {"turn_id", "state", "usage", "stopped_reason", "skills"}
+
+
+def test_turn_audit_has_ordered_model_tool_chain_and_skill_names_only():
+    from types import SimpleNamespace
+
+    async def scenario():
+        llm = MockLLMProvider([
+            [Delta(tool_calls=(ToolCallDelta(index=0, id="t", name="fs__read_file",
+                                             arguments='{"path":"private-value"}'),))],
+            [Delta(text="done")],
+        ])
+        rows = []
+        engine = LoopEngine(FakeRouter(), llm, FakeSnapshot, Recorder(),
+                            audit=SimpleNamespace(record=rows.append),
+                            prompt_hooks=lambda: [_skill_hook(("kb-guide",))])
+        await engine.run_turn(_turn(), ())
+        assert [r["kind"] for r in rows] == ["llm.call", "tool_call", "llm.call", "turn_completed"]
+        assert all(r["turn_id"] == "t1" and r["session_id"] == "s1" for r in rows)
+        assert rows[1]["duration_ms"] == 0 and rows[1]["step"] == 1
+        assert rows[1]["module_id"] == "com.example.fs" and rows[1]["status"] == "ok"
+        assert rows[1]["args_digest"] and rows[-1]["skills"] == ["kb-guide"]
+        assert "private-value" not in json.dumps(rows)
+
+    asyncio.run(scenario())
+
+
+def test_each_tool_step_counts_the_system_prefix_and_recent_results():
+    """Only the second call goes over threshold when the prefix is included."""
+    async def run():
+        llm = MockLLMProvider([
+            [Delta(tool_calls=(ToolCallDelta(index=0, id="step", name="fs__read_file",
+                                             arguments='{"path":"a"}'),))],
+            [Delta(text="done")],
+        ])
+        router = FakeRouter(ToolCallResult(True, "com.example.fs/read_file", result={"text": "x" * 400}))
+        rows = [Message("old", "s1", "user", "y" * 240), Message("q", "s1", "user", "do it", turn_id="t1")]
+        engine = LoopEngine(router, llm, FakeSnapshot, Recorder(), history=lambda _: rows,
+                            config=LoopConfig(ctx_tokens=500, persona="p" * 360),
+                            compaction=CompactionConfig(protect_first_n=0, protect_last_n=0))
+        result = await engine.run_turn(_turn(), ())
+        first, second = (call["messages"] for call in llm.calls)
+        assert first[-2]["content"] == rows[0].content
+        assert second[:-3] == first[:-2]
+        assert second[-3] == first[-1] == {"role": "user", "content": "do it"}
+        assert second[-2]["tool_calls"][0]["id"] == second[-1]["tool_call_id"] == "step"
+        assert result.assistant_text == "done" and len(router.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_fitting_long_history_counts_each_original_row_only_once():
+    calls = 0
+
+    def counter(text):
+        nonlocal calls
+        calls += 1
+        return len(text)
+
+    rows = [Message(str(i), "s", "user", "abc") for i in range(500)]
+    builder = ContextBuilder(CompactionConfig(protect_first_n=0, protect_last_n=0), token_counter=counter)
+    assert builder.fit(rows, ctx_tokens=700) == rows[-20:]
+    assert calls == len(rows)

@@ -18,7 +18,7 @@ Recomputes everything the ledger claims and diffs it. Four independent checks:
      the RFC file (rows whose first cell is an A-id) and compared; the checked
      count is recounted from [x] markers.
 
-Contract parsing is a plain `json.load` — the heavy lifting in
+Contract parsing uses `json.loads` and `yaml.safe_load` (C-08) — the heavy lifting in
 tools/check_contracts.py (emit-site scans, handler registration) is a
 different gate and is NOT duplicated here; this file only checks that the
 LEDGER document does not drift from the contracts and the RFC texts.
@@ -32,6 +32,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "docs" / "rfc" / "LEDGER.md"
@@ -79,6 +81,7 @@ def contract_truth() -> tuple[dict, dict]:
     rpc = json.loads((SCHEMA / "rpc.json").read_text(encoding="utf-8"))
     events = json.loads((SCHEMA / "events.json").read_text(encoding="utf-8"))
     manifest = json.loads((SCHEMA / "manifest.schema.json").read_text(encoding="utf-8"))
+    config = json.loads((SCHEMA / "config.schema.json").read_text(encoding="utf-8"))
     errors = json.loads((SCHEMA / "errors.json").read_text(encoding="utf-8"))
 
     per_dir = {name: len(direction) for name, direction in (rpc.get("directions") or {}).items()}
@@ -114,6 +117,30 @@ def contract_truth() -> tuple[dict, dict]:
             entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
             entry["manifest_fields"].extend(block.get("fields") or [])
             entry["append_versions"]["manifest.schema.json"] = block.get("version")
+    for block in (config.get("x-vade") or {}).get("appends") or []:
+        # C-18 evolves through its own `x-vade.appends` (the `[modules]` table),
+        # so a C-18 append is implementation evidence exactly like a C-03 one.
+        key = rfc_key(block.get("doc") or "")
+        if key:
+            entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
+            entry["manifest_fields"].extend(block.get("fields") or [])
+            entry["append_versions"]["config.schema.json"] = block.get("version")
+    # The two HTTP planes are OpenAPI. Keep their version counts
+    # separate from the three original JSON append counters.
+    for plane in ("admin", "ui"):
+        name = f"{plane}-api.yaml"
+        info = yaml.safe_load((SCHEMA / name).read_text(encoding="utf-8"))["info"]
+        appends = info.get("x-vade-appends") or []
+        for block in appends:
+            key = block.get("rfc") or ""
+            check(bool(re.fullmatch(r"RFC-\d{4}", key)) and bool(block.get("adds")),
+                  f"invalid {name} append: {key!r}")
+            entry = per_rfc.setdefault(key, {"methods": [], "events": [], "manifest_fields": [], "append_versions": {}})
+            check(name not in entry["append_versions"], f"duplicate {name} append: {key}")
+            entry["append_versions"][name] = block.get("version")
+        check(bool(appends) and appends[-1]["version"] == info["version"], f"{name} version / appends mismatch")
+        aggregate[plane+"_version"] = info["version"]
+        aggregate["appends_"+plane] = len(appends)
     return aggregate, per_rfc
 
 
@@ -149,6 +176,33 @@ def acceptance_truth(rfc_path: Path) -> tuple[int, int]:
     return len(rows), checked
 
 
+def check_section_one_appends(aggregate: dict) -> None:
+    """The §1 prose row must agree with the recomputed block counts.
+
+    `check_ledger` used to compare only the trailing JSON facts block and the
+    per-RFC rows, so §1 kept a stale "rpc.json 13 块 / 合计 25" through three
+    green runs while §3/§4 said 12/24 (f15 review P1-2). A prose table that no
+    gate reads is exactly where drift survives.
+    """
+    text = LEDGER.read_text(encoding="utf-8")
+    line = next((ln for ln in text.splitlines() if ln.startswith("| append 登记块 |")), None)
+    check(line is not None, "LEDGER.md §1: the `append 登记块` row is missing")
+    if line is None:
+        return
+    seen = re.findall(r"\*\*(\d+)\*\*", line)
+    check(len(seen) == 4, f"LEDGER.md §1 append row must carry four bold counts: {line!r}")
+    if len(seen) != 4:
+        return
+    expected = [
+        aggregate["appends_rpc"],
+        aggregate["appends_events"],
+        aggregate["appends_manifest"],
+        aggregate["appends_rpc"] + aggregate["appends_events"] + aggregate["appends_manifest"],
+    ]
+    check([int(value) for value in seen] == expected,
+          f"LEDGER.md §1 append counts {seen} != contracts {expected}")
+
+
 def main() -> int:
     if not LEDGER.exists():
         print("ledger: FAIL (docs/rfc/LEDGER.md missing)")
@@ -175,6 +229,7 @@ def main() -> int:
           "aggregate: rpc_methods_total != sum(rpc_methods_by_direction) inside the LEDGER itself")
     check(claimed.get("events_total_incl_turn_state") == claimed.get("events_total_excl_turn_state", -99) + 1,
           "aggregate: events_total_incl_turn_state != events_total_excl_turn_state + 1 inside the LEDGER itself")
+    check_section_one_appends(aggregate)
 
     # -- 2/3/4. per-RFC rows --------------------------------------------------
     rfcs_facts = facts.get("rfcs") or {}
@@ -197,15 +252,78 @@ def main() -> int:
             FAILURES.append(f"{key}: missing from the LEDGER facts block")
             continue
 
-        # impl_state sanity vs contract evidence.
+        # impl_state sanity vs contract evidence. Two kinds of evidence:
+        #   * a C-05 append block (per_rfc), or
+        #   * an in-place contract bump declared as `contract_versions`
+        #     (RFC-0017 / C-16 `x-vade.version`) AND verified impl paths.
+        # A path that merely exists proves nothing, so the in-place form must
+        # name the contract file and its exact version, which is re-read here.
         has_appends = key in per_rfc
+        # A contract that names this RFC in `x-vade.rfc` IS evidence, whether or
+        # not the RFC's own append block registered it: C-18's `[modules]` lands
+        # as a C-18 append, but a contract can also bump in place. Deriving this
+        # from the schema means deleting `contract_versions` from the ledger can
+        # no longer hide a version bump — the contract still says who owns it.
+        # A contract naming this RFC must ALSO be covered by the ledger's
+        # `contract_versions`, at the version the file really carries: deriving
+        # `has_appends` from the schema alone let a ledger that silently dropped
+        # `contract_versions` pass, so a version bump could go unreported.
+        for rel in sorted((ROOT / "schema").glob("*.json")):
+            try:
+                doc = json.loads(rel.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            xvade = doc.get("x-vade") or {}
+            if xvade.get("rfc") != key:
+                continue
+            has_appends = True
+            claimed = (fact.get("contract_versions") or {}).get(f"schema/{rel.name}")
+            check(claimed is not None,
+                  f"{key}: schema/{rel.name} declares `x-vade.rfc: {key}` but the LEDGER "
+                  f"omits it from `contract_versions` — the version bump would go unreported")
+            check(claimed == xvade.get("version"),
+                  f"{key}: schema/{rel.name} is {xvade.get('version')!r} but the LEDGER "
+                  f"claims {claimed!r}")
         impl_state = fact.get("impl_state")
-        if has_appends:
+        impl_paths = fact.get("impl") or []
+        contract_versions = fact.get("contract_versions") or {}
+        checker_path = Path(__file__).resolve()
+        for rel, claimed in contract_versions.items():
+            check(isinstance(claimed, str) and bool(claimed.strip()),
+                  f"{key}: claimed version for {rel} must be a non-empty string")
+            path = ROOT / rel
+            check(path.exists(), f"{key}: contract file does not exist: {rel}")
+            if not path.exists():
+                continue
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                FAILURES.append(f"{key}: cannot read {rel}: {exc}")
+                continue
+            xvade = doc.get("x-vade") or {}
+            check(xvade.get("version") == claimed,
+                  f"{key}: {rel} version {xvade.get('version')!r} != claimed {claimed!r}")
+            # The evidence points contract -> RFC, mirroring `x-vade.appends`
+            # (`doc: docs/rfc/...`). An RFC naming a contract it never touched
+            # fails because the contract itself does not name this RFC.
+            check(xvade.get("rfc") == key,
+                  f"{key}: {rel} does not declare `x-vade.rfc: {key}` — "
+                  f"it cannot be this RFC's implementation evidence")
+        for rel in impl_paths:
+            check((ROOT / rel).resolve() != checker_path,
+                  f"{key}: the ledger checker cannot be its own implementation evidence")
+        if contract_versions and impl_paths:
+            # In-place contract work lives in the contract or the runtime; a
+            # random existing doc must not be able to vouch for "已实现".
+            check(any(rel.startswith(("core/vade/", "schema/")) for rel in impl_paths),
+                  f"{key}: in-place contract claim needs an impl path under core/vade/ or schema/")
+        if has_appends or (impl_paths and contract_versions):
             check(impl_state == "已实现",
-                  f"{key}: contracts register appends for it, so impl_state must be 已实现, got {impl_state!r}")
+                  f"{key}: contract/impl evidence exists, so impl_state must be 已实现, got {impl_state!r}")
         else:
             check(impl_state in EMPTY_IMPL_STATES,
-                  f"{key}: no contract appends exist, impl_state {impl_state!r} is not one of {sorted(EMPTY_IMPL_STATES)}")
+                  f"{key}: no contract appends and no verified in-place bump, impl_state {impl_state!r} "
+                  f"is not one of {sorted(EMPTY_IMPL_STATES)}")
 
         # contract adds, re-derived from the schema files.
         for field in ("methods", "events", "manifest_fields"):
@@ -215,12 +333,16 @@ def main() -> int:
               f"{key}.append_versions: LEDGER {fact.get('append_versions')} != contracts {per_rfc.get(key, {}).get('append_versions', {})}")
 
         # implementation paths must exist; empty only when impl_state allows it.
-        impl_paths = fact.get("impl") or []
         if not impl_paths:
             check(impl_state in EMPTY_IMPL_STATES,
                   f"{key}: empty impl list but impl_state is {impl_state!r}")
         for rel in impl_paths:
-            check((ROOT / rel).exists(), f"{key}: implementation path does not exist: {rel}")
+            path = ROOT / rel
+            check(path.exists(), f"{key}: implementation path does not exist: {rel}")
+            # A directory proves nothing: `impl: ["core/vade/"]` used to pass.
+            if path.exists():
+                check(path.is_file(),
+                      f"{key}: implementation path must be a file, not a directory: {rel}")
 
         # acceptance table recount.
         rows_n, checked_n = acceptance_truth(rfc_path)

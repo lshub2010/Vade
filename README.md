@@ -1,22 +1,23 @@
+![Vade — Modular agent runtime](docs/assets/vade-banner.webp)
+
+**English** · [简体中文](README.zh-CN.md)　 /　 [Downloads](https://github.com/lshub2010/Vade/releases) · [Clients](https://github.com/lshub2010/vade-client) · [Deployment](docs/DEPLOYMENT.md) · [Python SDK](sdk/python/)
+
 # Vade
 
-English | [简体中文](README.zh-CN.md)
+**Run your agent on your own machines. Bring the tools to the data.**
 
-**Vade** (偕行, "walking together") is a thin-core, module-first agent runtime.
+Ask from your phone which tests broke in a project on your workstation. A file module on the workstation can read the test report from an allowed directory. A model can suggest a fix. If the next step needs a shell command, Core can pause for approval before the shell module runs it.
 
-Core authenticates peers, routes calls, manages sessions and the turn loop, and owns
-key handling, policy and audit. Models, tools and memory can run in separate processes.
-The [Android, desktop and Web client](https://github.com/lshub2010/vade-client)
-has its own repository. The React `admin-ui/` in this repository is the administration
-interface, **not** the interactive client or a tool module.
+Core keeps the conversation, routes requests and records decisions. You choose which machines run the model, tools and memory. Data sent to a remote model leaves your machine, so review the provider and each module’s permissions before connecting real files.
 
-> The name is Latin *vade* ("go"), as in *vade mecum*, "go with me". The Chinese name 偕行 comes from the Book of Songs: 「与子偕行」, "walk together with you".
+| Start here | What you need |
+| --- | --- |
+| [Try Core locally](#run-a-local-core) | A Linux machine and the built-in mock model. No API key required. |
+| [Connect a client](docs/PAIRING.md) | Android, desktop or Web from the [client repository](https://github.com/lshub2010/vade-client). |
+| [Add a tool](#modules) | Start with Echo, then select a module or build one with the SDK. |
+| [Operate a server](docs/DEPLOYMENT.md) | Linux archives, TLS, private administration, backups and recovery. |
 
-> [!WARNING]
-> This is a development tree, not a release announcement. Back up before testing.
-> Use [release assets](https://github.com/lshub2010/Vade/releases) only after checking
-> their exact tag, platform, checksums and known gaps. A local build, candidate artifact
-> or workflow definition is not evidence of publication, signing or production readiness.
+**0.10.0** · [Changes and migration notes](docs/release/v0.10.0.md). Check the [published releases](https://github.com/lshub2010/Vade/releases) for available downloads. Back up your data before opening an existing session database.
 
 ## Run a local Core
 
@@ -34,7 +35,7 @@ export PYTHONPATH="core:protocol/core/python"
 .venv/bin/python -c "import vade, vade_protocol; print(vade.__version__)"
 ```
 
-For the administration UI, build the matching bundle with Node.js 22 and npm:
+To rebuild the bundled administration UI, use Node.js 22 and npm. Run
 `(cd admin-ui && npm ci && npm run build)`. A missing bundle may leave only
 the administration APIs and JSON discovery. This does not build or host the Web client.
 
@@ -96,8 +97,7 @@ permission to import a module’s implementation.
 | [mcp-bridge](https://github.com/lshub2010/Vade-module-mcp-bridge) | Dynamic tools from configured stdio or HTTP upstreams; unknown risk defaults to high |
 
 1. Use the module’s own checkout, virtual environment and tests. Install a verified
-   SDK wheel compatible with its `pyproject.toml`. The SDK’s source placeholder is
-   not the release version. Check `--check` and the module's standalone examples
+   SDK wheel compatible with its `pyproject.toml`. Check that the source, wheel and runtime versions agree. Check `--check` and the module's standalone examples
    before attempting a real connection. Standalone calls do not go through Core approval.
 2. Connected modules require the C-01 binding, their own persistent identity, a
    matching Core allowlist entry and the verified Core Noise public key. The original
@@ -146,6 +146,14 @@ fallback in the source is not macOS runtime acceptance.
 | [Python SDK](sdk/python/) · [design](docs/design.md) | Implementing and connecting a module. |
 | [Quickstart](docs/QUICKSTART.md) · [deployment in Chinese](docs/DEPLOYMENT.zh-CN.md) | Local development and operation. |
 | [Release notes](docs/release/) · [alpha evidence](docs/ALPHA.md) | Historical snapshots, not a verdict on this checkout. |
+
+## How Vade fits together
+
+- **Core** owns sessions, identity, routing and policy. The data listener serves clients and modules. The separate administration listener serves the bundled React UI.
+- **Clients** share a workspace across Android, desktop and Web. Use the administration UI to inspect nodes, manage invitations and check the audit service.
+- **Modules** run as independent processes. Start only the capabilities you need and scope each process to the resources it needs.
+
+Vade takes its name from the Latin *vade mecum*, “go with me”. The Chinese name 偕行 comes from 「与子偕行」 in the *Book of Songs*.
 
 ## Contributing
 

@@ -15,6 +15,8 @@ case "$VERSION" in
   0.8.0-beta) sdk_version=0.8.0+b00 ;;
   0.8.0-beta.1) sdk_version=0.8.0+b01 ;;
   0.8.*) echo "package_core: unreviewed 0.8 release" >&2; exit 1 ;;
+  0.10.0) sdk_version=0.10.0 ;;
+  0.10.*) echo "package_core: unreviewed 0.10 release" >&2; exit 1 ;;
   *) sdk_version= ;;
 esac
 
@@ -49,7 +51,7 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 for rel, before, after in (
-    ("core/vade/__init__.py", "0.2.0-beta.1", sys.argv[2]),
+    ("core/vade/__init__.py", "0.10.0" if sys.argv[2] == "0.10.0" else "0.2.0-beta.1", sys.argv[2]),
     ("sdk/python/vade_sdk/__init__.py", sys.argv[3], sys.argv[3]),
 ):
     path = root / rel

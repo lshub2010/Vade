@@ -151,7 +151,8 @@ def test_reject_unapproved_inputs(tmp_path, failure):
 def test_preflight_precedes_build_and_the_clones_are_rechecked():
     jobs = yaml.safe_load((WORKFLOWS / "release.yml").read_text())["jobs"]
     source = jobs["source"]
-    assert source["steps"][-2]["with"]["name"] == "candidate-module-shas"
+    assert source["steps"][-3]["with"]["name"] == "candidate-module-shas"
+    assert "stable_release.py ci" in source["steps"][-2]["run"]
     assert "preflight" in source["steps"][-1]["run"]
     assert "receipt.outputs.pins" in source["outputs"]["pins"]
     for name in ("core", "sdk"):

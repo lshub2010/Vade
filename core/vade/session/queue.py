@@ -21,7 +21,9 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from ..errors import VadeError
-from .models import Message, QueueItem, Turn, TurnState, message_ref, new_id, now_ms
+from .models import (
+    CANCELLED_BEFORE_EXECUTION, Message, QueueItem, Turn, TurnState, message_ref, new_id, now_ms,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -164,7 +166,7 @@ class TurnQueue:
             self._finalized.popitem(last=False)
 
     def enqueue(self, turn: Turn, content: Sequence[Mapping[str, Any]], *,
-                claim: int | None = None) -> int:
+                claim: int | None = None, can_start: Callable[[], bool] | None = None) -> int:
         """Insert `turn`; `claim` is the slot `claim()` already reserved for it.
 
         With a claim the capacity decision was already made (and taken), so this
@@ -180,7 +182,8 @@ class TurnQueue:
                 )
         elif len(self._pending) + len(self._claims) >= self._max_pending:
             raise VadeError("OVERLOADED", f"queue is full ({self._max_pending} pending turns)")
-        item = QueueItem(turn=turn, content=tuple(dict(b) for b in content), enqueued_at=self._clock())
+        item = QueueItem(turn=turn, content=tuple(dict(b) for b in content),
+                         enqueued_at=self._clock(), can_start=can_start)
         self._pending.append(item)
         return len(self._pending)
 
@@ -342,7 +345,26 @@ class TurnQueue:
         `_finalize` owns the release (it is the only writer), and it keeps the
         id in the bounded `_finalized` FIFO so late finishers stay refused.
         """
+        if item.can_start is not None and not item.can_start():
+            await self._finalize(
+                item.turn, TurnState.CANCELLED,
+                {"turn_id": item.turn_id, "by": "system", "state": TurnState.CANCELLED.value},
+            )
+            self._forget_turn(item.turn_id)  # no executor will consume the cancel flag
+            return
         await self._execute_one(item)
+
+    async def _guarded_execute(self, item: QueueItem) -> Any:
+        # Both start events and create_task can yield before the executor runs.
+        # A started turn must end as interrupted, via the task.cancelled() path.
+        running = self._running
+        if (running is None or running.turn_id != item.turn_id or self.is_finalized(item.turn_id)
+                or (item.can_start is not None and not item.can_start())):
+            raise asyncio.CancelledError
+        # Consume the guard only at actual executor entry, without yielding.
+        # An interruption before this point must not feed a later prompt.
+        self._running = replace(running, can_start=None)
+        return await self._executor(item.turn, item.content)
 
     async def _execute_one(self, item: QueueItem) -> None:
         turn = item.turn.with_state(TurnState.RUNNING, started_at=self._clock())
@@ -381,7 +403,9 @@ class TurnQueue:
 
         finish = asyncio.Event()
         self._finish = finish
-        task = asyncio.create_task(self._executor(turn, item.content), name=f"turn-{turn.id[:8]}")
+        work = (self._guarded_execute(item) if item.can_start is not None
+                else self._executor(turn, item.content))
+        task = asyncio.create_task(work, name=f"turn-{turn.id[:8]}")
         self._turn_task = task
         self._turn_tasks[turn.id] = task
         task.add_done_callback(lambda _t: finish.set())
@@ -594,6 +618,12 @@ class TurnQueue:
             # `reconcile_unfinished_turns` already writes `restart` this way, so
             # a shutdown writes `shutdown` and a client can tell the two apart.
             payload["data"] = {"reason": reason}
+        # The event retains the cause (e.g. shutdown). The row also needs
+        # to distinguish an unused guard from an executor interrupted mid-run.
+        running = self._running
+        if running is not None and running.turn_id == turn.id and running.can_start is not None:
+            turn = replace(turn, stopped_reason=CANCELLED_BEFORE_EXECUTION)
+        elif reason is not None:
             turn = replace(turn, stopped_reason=reason)
         if message is not None:
             turn = turn.with_state(TurnState.INTERRUPTED, partial_message_id=pointer)
@@ -802,7 +832,9 @@ class TurnQueue:
         for item in queued:
             if self.is_finalized(item.turn_id):
                 continue
-            turn = replace(item.turn, stopped_reason="shutdown")
+            # Shutdown can drain a follow-up before it reaches the dequeue check.
+            stopped = CANCELLED_BEFORE_EXECUTION if item.can_start is not None else "shutdown"
+            turn = replace(item.turn, stopped_reason=stopped)
             await self._finalize(
                 turn, TurnState.INTERRUPTED,
                 {"turn_id": item.turn_id, "by": "system",

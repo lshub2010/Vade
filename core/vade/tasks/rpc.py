@@ -134,18 +134,24 @@ class TaskRPC:
         require_proof(connection, params)
 
         async def enqueue(task: Task, body: str) -> str:
-            target = task.child_session_id
+            parent, target = task.session_id, task.child_session_id
+
+            # Retain only the task binding after commit. A late worker status
+            # can overwrite CANCELLING while the cancel token is still set.
+            def can_start() -> bool:
+                current = self.registry.get(task_id)
+                return (current is not None and current.session_id == parent
+                        and current.child_session_id == target and not current.is_terminal
+                        and current.state is not TaskState.CANCELLING
+                        and self.registry.cancel_token(task_id) is None)
 
             def check() -> None:
                 if _read_only(connection) or live_owner(connection) != owner:
                     raise VadeError("READ_ONLY_SESSION", "the requesting device is no longer writable")
                 require_proof(connection, params)
-                current = self.registry.require(task_id)
-                if (not target or target == task.session_id or current.session_id != task.session_id
-                        or current.child_session_id != target or current.is_terminal
-                        or current.state is TaskState.CANCELLING):
+                if not target or target == parent or not can_start():
                     raise VadeError("INVALID_ARGUMENT", "the subagent is no longer active")
-                for sid in (task.session_id, target):
+                for sid in (parent, target):
                     session = self._sessions.get_session(sid)
                     if session is None or session.state != "open":
                         raise VadeError("NOT_FOUND", "the conversation is unavailable")
@@ -155,7 +161,7 @@ class TaskRPC:
             # No redirect by a caller-supplied child id and no in-turn steering.
             turn, _ = await self._sessions.submit(
                 target, [{"type": "text", "text": body}], uuid4().hex,
-                device_id=owner, before_commit=check,
+                device_id=owner, before_commit=check, can_start=can_start,
             )
             return turn.id
 

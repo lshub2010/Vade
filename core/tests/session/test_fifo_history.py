@@ -154,3 +154,112 @@ def test_cancelled_tail_can_still_be_explicitly_regenerated(tmp_path):
             await log.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopen"])
+@pytest.mark.parametrize("case", ["before_executor", "during_provider", "regenerate"])
+def test_subagent_interruption_prompt_history(tmp_path, case, reopen):
+    """Only an explicit retry may send a follow-up rejected at executor entry."""
+    from vade.tasks.rpc import TaskRPC
+    from ..task.helpers import FakeConnection, make_registry
+
+    async def scenario():
+        app = _app(tmp_path)
+        log = app.session
+        registry = make_registry(log, subagent_message=True)
+        rpc = TaskRPC(registry, session_log=log)
+        conn = FakeConnection()
+        conn.auth_mode = "device_key"
+        conn.native_ui_live = lambda: True
+        parent, child = log.create_session(), log.create_session()
+        sid = child.id
+        task = await registry.spawn(kind="subagent", name="target", session_id=parent.id,
+                                    child_session_id=sid)
+        marker = "A-followup-7dc2"
+        entered = asyncio.Event()
+        emit = log.emit
+        chat = app.loop.llm.chat
+
+        async def cancel_on_start(session_id, event_type, *args, **kwargs):
+            event = await emit(session_id, event_type, *args, **kwargs)
+            if (session_id == sid and event_type == "turn.started"
+                    and not registry.require(task.task_id).is_terminal):
+                await rpc.task_cancel(conn, {"task_id": task.task_id})
+                await registry.finish(task.task_id, "cancelled")
+            return event
+
+        async def pause_first_request(*args, **kwargs):
+            async for delta in chat(*args, **kwargs):
+                if not entered.is_set():
+                    entered.set()
+                    await asyncio.Event().wait()  # interrupted before the first delta
+                yield delta
+
+        if case == "during_provider":
+            app.loop.llm.chat = pause_first_request
+        else:
+            log.emit = cancel_on_start
+        try:
+            result = await rpc.subagent_message(conn, {"task_id": task.task_id, "text": marker})
+            tid = result["turn_id"]
+            if case == "during_provider":
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                assert await log.interrupt(sid, tid)
+            await log.wait_idle(sid)
+            assert _prompts(app) == ([[marker]] if case == "during_provider" else [])
+
+            if reopen:
+                await log.close()
+                app = _app(tmp_path)
+                log = app.session
+            row = log.store.find_turn(sid, tid)
+            assert row.state is TurnState.INTERRUPTED
+            assert [m["content"] for m in log.snapshot(sid)["messages"]] == [marker]
+            if case == "regenerate":
+                await log.regenerate(sid, tid, "retry")
+                expected = [marker]
+            else:
+                await log.submit(sid, _text("B-normal"), "next")
+                expected = [marker, "B-normal"] if case == "during_provider" else ["B-normal"]
+            await log.wait_idle(sid)
+            assert _prompts(app)[-1] == expected
+            assert row.stopped_reason == (None if case == "during_provider" else "cancelled_before_execution")
+        finally:
+            await registry.aclose()
+            await log.close()
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_before_cancelled_followup_dequeues(tmp_path):
+    async def scenario():
+        app = _app(tmp_path)
+        log = app.session
+        sid = log.create_session().id
+        entered = asyncio.Event()
+
+        async def hold_first(parts):
+            entered.set()
+            await asyncio.Event().wait()
+
+        app.prompt_hooks = [hold_first]
+        try:
+            await log.submit(sid, _text("in progress"), "first")
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            allowed = True
+            pending, _ = await log.submit(sid, _text("cancelled"), "a", can_start=lambda: allowed)
+            allowed = False
+        finally:
+            await log.close()
+
+        app = _app(tmp_path)
+        log = app.session
+        try:
+            assert log.store.find_turn(sid, pending.id).state is TurnState.INTERRUPTED
+            await log.submit(sid, _text("next"), "b")
+            await log.wait_idle(sid)
+            assert _prompts(app) == [["in progress", "next"]]
+        finally:
+            await log.close()
+
+    asyncio.run(scenario())

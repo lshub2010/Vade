@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .parts import parts_text
 from .quote import QUOTE, quote_text
@@ -22,6 +22,10 @@ __all__ = [
     "TERMINAL_STATES", "new_id", "now_ms", "message_ref",
     "SubagentState", "SUBAGENT_TERMINAL_STATES", "SubagentRun", "new_run_id",
 ]
+
+
+# A guarded turn interrupted before executor entry, even if already announced as started.
+CANCELLED_BEFORE_EXECUTION = "cancelled_before_execution"
 
 
 Role = str  # "system" | "user" | "assistant" | "tool"
@@ -418,6 +422,8 @@ class QueueItem:
     content: tuple[dict[str, Any], ...] = ()
     enqueued_at: int = field(default_factory=now_ms)
     interrupt_requested: bool = False
+    # Cleared on the running item at executor entry.
+    can_start: Callable[[], bool] | None = None
 
     @property
     def turn_id(self) -> str:

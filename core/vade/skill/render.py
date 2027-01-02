@@ -32,6 +32,9 @@ __all__ = ["CATALOG_HEADER", "Rendered", "estimate_tokens", "render_catalog", "r
 
 CATALOG_HEADER = "Skills (activate with @name; bodies load on activation):"
 MIN_BODY_CHARS = 400
+# D83/AC-68's 12 KB is an additional wire-text limit, not C-11's
+# body_budget_chars. Use decimal KB so both interpretations are respected.
+BODY_BUDGET_BYTES = 12_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +47,14 @@ class Rendered:
 
 
 def estimate_tokens(text: str) -> int:
-    """Cheap conservative estimate; the exact tokenizer lives in the model module.
+    """Offline upper bound for a byte-pair tokenizer over raw UTF-8.
 
-    Four characters per token is the usual English ratio and stays *under* the
-    real count for CJK, so a budget check never overshoots.
+    Without the provider's vocabulary, dividing characters by four can
+    underestimate even a short CJK line. Charge one unit per input byte
+    before any merges. This is a conservative packing rule for the catalog
+    text, not provider usage, framing overhead or a universal tokenizer.
     """
-    return max(1, (len(text) + 3) // 4)
+    return len(text.encode("utf-8"))
 
 
 def _catalog_line(state: object) -> str:
@@ -115,14 +120,14 @@ def render_catalog(
     """
     if not states:
         return "", ()
-    budget = max(0, int(token_budget)) * 4
+    budget = max(0, int(token_budget))
     header = CATALOG_HEADER
     kept: list[str] = []
     dropped: list[str] = []
-    used = len(header) + 1
+    used = estimate_tokens(header)
     for state in _priority(states, activated, hits):
         line = _catalog_line(state)
-        cost = len(line) + 1
+        cost = estimate_tokens("\n" + line)
         if used + cost > budget:
             dropped.append(str(getattr(state, "name")))
             continue
@@ -153,26 +158,28 @@ def render_bodies(
     budget = max(0, int(budget_chars))
     chunks: dict[str, str] = {}
     dropped: list[str] = []
-    used = 0
+    used_chars = used_bytes = 0
     for state in ordered:
         name = str(getattr(state, "name"))
         header = f"## skill: {name}\n"
         body = str(getattr(state, "body", ""))
-        cost = len(header) + len(body) + 2  # + blank line between sections
-        if used + cost <= budget:
-            chunks[name] = header + body
-            used += cost
-            continue
-        room = budget - used - len(header) - 2
-        if room >= MIN_BODY_CHARS and len(body) > room:
-            # Never interpolate `state.path` here: the prompt is not the place
-            # to disclose the host's filesystem layout (or the data dir).
+        # Include exactly one blank separator between sections. Output is
+        # sorted below, which doesn't change the number of separators.
+        overhead = ("\n\n" if chunks else "") + header
+        room_chars = budget - used_chars - len(overhead)
+        room_bytes = BODY_BUDGET_BYTES - used_bytes - len(overhead.encode("utf-8"))
+        if len(body) > room_chars or len(body.encode("utf-8")) > room_bytes:
+            if min(room_chars, room_bytes) < MIN_BODY_CHARS:
+                dropped.append(name)
+                continue
+            # The hint is part of the budget. Decode only a prefix of a
+            # known-valid UTF-8 string; drop a split final code point.
             hint = "\n\n[... truncated, remaining text omitted ...]"
-            cut = body[: max(0, room - len(hint))].rstrip()
-            chunks[name] = header + cut + hint
-            used = budget
-            continue
-        dropped.append(name)
+            raw = body[:room_chars - len(hint)].encode("utf-8")
+            body = raw[:room_bytes - len(hint)].decode("utf-8", "ignore").rstrip() + hint
+        chunks[name] = header + body
+        used_chars += len(overhead) + len(body)
+        used_bytes += len((overhead + body).encode("utf-8"))
     if not chunks:
         return "", (), tuple(sorted(dropped))
     text = "\n\n".join(chunks[name] for name in sorted(chunks))

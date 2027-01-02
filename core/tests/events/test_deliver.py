@@ -529,6 +529,7 @@ class _FakeApp:
 
     def __init__(self, connection, store, registry):
         self.config = _Config({
+            "evolve.enabled": True,
             "evolve.allow_transcript": True,
             "evolve.allowlist": [("com.example.evolve", ALLOWED_FP)],
             "evolve.redact": [],

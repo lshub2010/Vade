@@ -177,19 +177,22 @@ def test_fake_module_registers_over_real_ws(live_core):
     with fake.FakeModule(ws_url, _hex_pub(app.identity), identity_path=module_identity_path) as client:
         reply = client.register(json.loads(GOOD_MANIFEST.read_text(encoding="utf-8")))
 
-    assert "error" not in reply, reply
-    result = reply["result"]
-    assert result["accepted"] is True
-    assert result["session_id"] == f"{MODULE_ID}#{INSTANCE_ID}"
-    assert "read_file" in result["tool_names"]
+        # Registration is live *inside* the socket context. On exit the
+        # disconnect callback must retire that id; keeping it was a stale
+        # online node, not proof of a successful registration.
+        assert "error" not in reply, reply
+        result = reply["result"]
+        assert result["accepted"] is True
+        assert result["session_id"] == f"{MODULE_ID}#{INSTANCE_ID}"
+        assert "read_file" in result["tool_names"]
 
-    record = app.registry.get(MODULE_ID, INSTANCE_ID)
-    assert record is not None
-    assert record.fingerprint == _fp(module_pub)
-    assert record.connection_id
-    # The snapshot C5a would render must work for a live node.
-    [node] = app.registry_api.snapshot_for_admin()
-    assert node["tool_count"] == len(result["tool_names"])
+        record = app.registry.get(MODULE_ID, INSTANCE_ID)
+        assert record is not None
+        assert record.fingerprint == _fp(module_pub)
+        assert record.connection_id
+        # The snapshot C5a would render must work for a live node.
+        [node] = app.registry_api.snapshot_for_admin()
+        assert node["tool_count"] == len(result["tool_names"])
 
 
 def test_bad_manifest_is_rejected_over_the_wire_with_a_pointer(live_core):

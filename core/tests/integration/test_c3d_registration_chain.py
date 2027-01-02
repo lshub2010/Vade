@@ -225,3 +225,91 @@ def test_subscriptions_shape_is_enforced_by_the_schema() -> None:
         validate_manifest(manifest_dict(subscriptions="session.turn"))
     assert excinfo.value.code == "MANIFEST_INVALID"
     assert "subscriptions" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_evolve_consent_stops_queued_delivery_replay_and_proposals(app: App, caplog):
+    """AC-26: shut down the whole network intake without deleting prior state."""
+    import logging
+    from tests.test_skill.helpers import skill_text
+
+    conn = _connection(app)
+    await _register(app, conn, manifest_dict())
+    handler, bus, store = make_rpc_handler(app), app.event_bus, app.session_store
+    subscribe = {"method": "events/subscribe", "params": {
+        "topics": ["session.turn", "session.closed"], "since_seq": {"s": 0},
+    }}
+
+    def propose(name):
+        return handler(conn, {"method": "skill/proposal", "params": {
+            "name": name, "action": "create", "content": skill_text(name),
+        }})
+
+    assert (await propose("no-grant")).code == "PERMISSION_DENIED"
+    assert (await handler(conn, subscribe))["accepted"] == ["session.turn", "session.closed"]
+    assert (await propose("before-off"))["status"] == "pending"
+    root = app.skill_proposals.pending_root
+    assert (root / "before-off" / "SKILL.md").is_file()
+    store.create_session(Session(id="s", created_at=now_ms()))
+    add_turn(store, session_id="s", assistant="queued-private")
+    assert bus.pump("s") == 1
+    with caplog.at_level(logging.INFO):
+        bus.set_evolve_enabled(False)
+    assert "evolve disabled" in caplog.text
+    await bus.drain()
+    assert not conn.delivered()
+    assert (await propose("after-off")).code == "PERMISSION_DENIED"
+    assert (root / "before-off" / "SKILL.md").is_file()
+    assert not (root / "after-off").exists()
+    rejected = await handler(conn, subscribe)
+    assert rejected == {"accepted": [], "replayed": 0, "rejected": [
+        {"topic": topic, "reason": "disabled by config"}
+        for topic in ("session.turn", "session.closed")
+    ]}
+    add_turn(store, session_id="s", assistant="disabled-private")
+    store.create_session(Session(id="off", created_at=now_ms()))
+    add_turn(store, session_id="off", assistant="closed-private")
+    assert bus.pump() == bus.emit_closed("off") == 0
+    assert not bus.stats()["journal"]
+    assert not conn.delivered()
+    bus.set_evolve_enabled(True)
+    assert (await propose("stale-grant")).code == "PERMISSION_DENIED"
+    assert (await handler(conn, subscribe))["replayed"] == 0
+    add_turn(store, session_id="s", assistant="visible")
+    assert bus.emit_closed("s") == 1
+    await bus.drain()
+    frames = conn.delivered()
+    assert [f["topic"] for f in frames] == ["session.turn", "session.closed"]
+    assert "private" not in str(frames) and "visible" in str(frames)
+    assert frames[-1]["payload"]["turns_total"] == 1
+    assert "visible" not in str(bus.audit_records())
+    records = [row for row in bus.audit_records() if row["event"] == "events.deliver"]
+    assert len(records) == 2 and all(row["module_id"] == MODULE and row["bytes"] > 0
+                                     for row in records)
+    # A previously authorised socket must lose both grants when disabled at
+    # the registry, even before the socket's asynchronous close takes effect.
+    conn.request_close = lambda *_args: None
+    app.registry.set_enabled(MODULE, "evo-1", False)
+    assert (await propose("stale-node")).code == "PERMISSION_DENIED"
+    assert not (root / "stale-node").exists()
+
+
+@pytest.mark.asyncio
+async def test_default_off_prevents_subscribe_even_with_allowlist(tmp_path):
+    from vade import events
+    from tests.events.helpers import FakeManifest, FakeRecord, FakeRegistry
+    from types import SimpleNamespace
+
+    cfg = load_config(cli={"core.data_dir": str(tmp_path),
+                           "evolve.allow_transcript": True, "evolve.allowlist": [f"{MODULE}:{FP}"]})
+    conn = FakeConnection("c", module_id=MODULE, fingerprint=FP)
+    registry = FakeRegistry([FakeRecord(MODULE, "evo-1", "c",
+                                        manifest=FakeManifest(("session.turn",)))])
+    obj = SimpleNamespace(config=cfg, registry=registry, _connections=lambda: {"c": conn})
+    events.install(obj)
+    assert not obj.event_bus.evolve_enabled
+    result = await obj.event_bus.on_subscribe(conn, {"topics": ["session.turn"]})
+    assert result["accepted"] == []
+    assert result["rejected"] == [{"topic": "session.turn", "reason": "disabled by config"}]
+    assert not obj.event_bus.may_propose(conn)
+    obj.event_bus.close()

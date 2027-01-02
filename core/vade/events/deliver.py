@@ -60,8 +60,10 @@ from typing import Any, Deque, Iterable, Mapping
 from ..errors import VadeError
 from ..logging import get_logger
 from . import transcript as tx
+from .revision_sync import send_active_revisions
+from ..registry.session_policy import send_session_policy
 from .subscribe import (
-    EVOLVE_TOPICS, Subscription, SubscriptionTable, validate_topics,
+    EVOLVE_TOPICS, REASONS, Subscription, SubscriptionTable, validate_topics,
 )
 
 __all__ = ["DeliveryQueue", "EventBus", "DEFAULT_CAPACITY", "DEFAULT_TIMEOUT_S",
@@ -104,6 +106,9 @@ class DeliveryQueue:
     _worker: Any = None
     _audit: Any = None
     _closed: bool = False
+    module_id: str | None = None
+    _permit: Any = None
+    _app: Any = None
 
     # ------------------------------------------------------------------ queue
     def offer(self, envelope: Mapping[str, Any]) -> bool:
@@ -176,6 +181,26 @@ class DeliveryQueue:
         return True
 
     async def _send(self, frame: Mapping[str, Any]) -> None:
+        # The permission may have changed while this frame waited in the
+        # queue (or while wait_for scheduled this coroutine).
+        if self._closed or (self._permit and not self._permit(self.sink, frame["params"]["topic"])):
+            raise PermissionError("subscription no longer active")
+        if self._app is not None and frame["params"]["topic"] in EVOLVE_TOPICS:
+            try:
+                await send_session_policy(self._app, self.sink, self._permit)
+            except Exception:
+                self._emit_audit("events.session_policy_unavailable", frame["params"], ok=False)
+            if self._closed or (self._permit and not self._permit(self.sink, frame["params"]["topic"])):
+                raise PermissionError("subscription no longer active")
+        if frame["params"]["topic"] == "session.closed" and self._app is not None:
+            try:
+                await send_active_revisions(self._app, self.sink, self._permit)
+            except Exception:
+                # Optional metadata must not suppress ordinary TTL/summary work.
+                # An opted-in client will skip proposals without a valid update.
+                self._emit_audit("events.revisions_unavailable", frame["params"], ok=False)
+            if self._closed or not self._permit(self.sink, "session.closed"):
+                raise PermissionError("subscription no longer active")
         send_event = getattr(self.sink, "send_event", None)
         if callable(send_event):
             await send_event(dict(frame))
@@ -215,7 +240,7 @@ class DeliveryQueue:
                     reason: str | None = None, turns: int = 0, bytes: int = 0) -> None:
         if self._audit is None:
             return
-        self._audit(event, module_id=None, instance_id=self.instance_id,
+        self._audit(event, module_id=self.module_id, instance_id=self.instance_id,
                     session_id=envelope.get("session_id"), turns=turns, bytes=bytes,
                     ok=ok, reason=reason)
 
@@ -228,6 +253,7 @@ class EventBus:
         *,
         store: Any = None,
         app: Any = None,
+        evolve_enabled: bool = True,  # standalone buses; install() explicitly defaults off
         allow_transcript: bool = False,
         allowlist: Iterable[Any] | None = (),
         redact: Iterable[str] | None = (),
@@ -271,6 +297,88 @@ class EventBus:
         #: not retain the manifest -- tests, or a future remote table.
         self._declared: dict[tuple[str, str], tuple[str, ...]] = {}
         self._audit_records: Deque[dict[str, Any]] = deque(maxlen=AUDIT_RECORDS)
+
+        # Only the small, immutable switch is shared with the admin thread.
+        # Queue, subscription and journal mutations stay on the data loop.
+        self._switch = (0, evolve_enabled is True)
+        self._prepared = -1 if app is not None else 0
+        self._new_turns: dict[str, set[str]] = {}
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+        if not evolve_enabled:
+            log.info("evolve disabled", extra={"code": None, "msg": "evolve disabled"})
+
+    @property
+    def evolve_enabled(self) -> bool:
+        return self._switch[1]
+
+    def set_evolve_enabled(self, enabled: bool) -> None:
+        """Close the gate immediately; an off/on cycle invalidates old grants."""
+        if enabled is self.evolve_enabled:
+            return
+        self._switch = (self._switch[0] + 1, enabled is True)
+        if not enabled:
+            log.info("evolve disabled", extra={"code": None, "msg": "evolve disabled"})
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self.prepare_evolve)
+
+    def prepare_evolve(self) -> bool:
+        """Start from current metadata, never from transcripts collected while off.
+
+        A session can straddle the switch. Its terminal and close frames may
+        include only turns first queued in this opt-in period. On any metadata
+        error the gate stays shut and the next pump retries the baseline.
+        """
+        epoch, enabled = self._switch
+        if self._prepared == epoch:
+            return enabled and self.table.allow_transcript
+        for topic in EVOLVE_TOPICS:
+            for sub in self.table.subscribers(topic):
+                self.table.drop(sub.connection_id)
+                queue = self._queues.pop((sub.instance_id, sub.connection_id), None)
+                if queue is not None:
+                    queue.close()
+        self._journal.clear()
+        self._watermarks.clear()
+        self._turn_attempts.clear()
+        self._turn_first_seq.clear()
+        self._seen.clear()
+        self._new_turns.clear()
+        if enabled and self.table.allow_transcript:
+            store = self.store
+            if store is None:
+                return False
+            try:
+                for sid in self._session_ids(store):
+                    self._watermarks[sid] = int(store.last_seq(sid))
+                    self._new_turns[sid] = set()
+            except Exception:
+                self._audit("events.baseline_failed", ok=False)
+                return False
+        self._prepared = epoch
+        return self._switch == (epoch, True) and self.table.allow_transcript
+
+    def _permitted(self, connection: Any, topic: str, epoch: int) -> bool:
+        if topic not in EVOLVE_TOPICS:
+            return True
+        if self._switch != (epoch, True) or self._prepared != epoch:
+            return False
+        who = self.identify(connection)
+        sub = self.table.get(who.connection_id)
+        if (not sub or topic not in sub.topics or sub.module_id != who.module_id
+                or sub.instance_id != who.instance_id):
+            return False
+        accepted, _ = self.table.evaluate(
+            [topic], declared=who.declared, role=who.role,
+            module_id=who.module_id, fingerprint=who.fingerprint,
+        )
+        return bool(accepted)
+
+    def may_propose(self, connection: Any) -> bool:
+        """A network proposal requires a current, authenticated evolve grant."""
+        return any(self._permitted(connection, topic, self._prepared) for topic in EVOLVE_TOPICS)
 
     # ------------------------------------------------------------- providers
     @property
@@ -369,11 +477,16 @@ class EventBus:
             raise VadeError("INVALID_ARGUMENT", "session_id must be a non-empty string")
         since_seq = self._since_seq(params.get("since_seq"), session_id)
         fields, override = self.table.resolve_redact(params.get("redact"), present="redact" in params)
+        active = self.prepare_evolve()
         who = self.identify(connection)
         accepted, rejected = self.table.evaluate(
             topics, declared=who.declared, role=who.role,
             module_id=who.module_id, fingerprint=who.fingerprint,
         )
+        if not active:
+            rejected.extend({"topic": t, "reason": REASONS["config"]}
+                            for t in accepted if t in EVOLVE_TOPICS)
+            accepted = [t for t in accepted if t not in EVOLVE_TOPICS]
         if override:
             self._audit("events.redact_override_denied", module_id=who.module_id or None,
                         instance_id=who.instance_id or None, ok=False)
@@ -383,6 +496,11 @@ class EventBus:
             topics=frozenset(accepted), since_seq=since_seq, redact=fields,
             subscribed_at=float(self._clock()),
         )
+        # A replacement subscription may request stricter redaction. Never
+        # flush queued entries built under a previous grant into the new one.
+        previous = self._queues.pop((who.instance_id, who.connection_id), None)
+        if previous is not None:
+            previous.close()
         self.table.put(subscription)
         # A subscription is a queue with a lifetime; the socket's close hook is
         # the only reliable end-of-lifetime signal the transport exposes. Do it
@@ -550,6 +668,8 @@ class EventBus:
             queue = DeliveryQueue(
                 instance_id=sub.instance_id, connection_id=sub.connection_id, sink=sink,
                 capacity=self.capacity, timeout_s=self.timeout_s, _audit=self._audit_delivery,
+                module_id=sub.module_id, _app=self._app,
+                _permit=lambda conn, topic, epoch=self._prepared: self._permitted(conn, topic, epoch),
             )
             self._queues[key] = queue
         elif queue.sink is None:
@@ -558,6 +678,16 @@ class EventBus:
 
     def _audit_delivery(self, event: str, **fields: Any) -> None:
         self._audit(event, **{k: v for k, v in fields.items() if v is not None})
+        audit = getattr(self._app, "audit", None)
+        if audit is not None:
+            try:
+                audit.record({
+                    "kind": event, "status": "ok" if fields["ok"] else "error",
+                    "module_id": fields.get("module_id"), "session_id": fields.get("session_id"),
+                    "extra": {"turns": fields.get("turns", 0), "bytes": fields.get("bytes", 0)},
+                })
+            except Exception:
+                log.warning("event audit unavailable", extra={"code": None, "msg": "audit_unavailable"})
 
     def _envelope(self, topic: str, session_id: str | None, seq_from: int,
                   seq_to: int, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -566,6 +696,8 @@ class EventBus:
 
     def _dispatch(self, topic: str, session_id: str | None, seq_from: int, seq_to: int,
                   payload: Mapping[str, Any]) -> int:
+        if topic in EVOLVE_TOPICS and self._switch != (self._prepared, True):
+            return 0
         # Journal first, subscribers second: the journal is what makes a gap
         # recoverable, so it must fill even while nobody is connected.
         if topic in EVOLVE_TOPICS and session_id:
@@ -596,7 +728,8 @@ class EventBus:
         it as `session.turn` would hand the consumer a payload whose shape does
         not match the topic it arrived under.
         """
-        if "session.turn" not in sub.topics or not sub.since_seq:
+        if (self._switch != (self._prepared, True)
+                or "session.turn" not in sub.topics or not sub.since_seq):
             return 0
         queue = self._queue_for(sub)
         if queue is None:
@@ -617,6 +750,8 @@ class EventBus:
     # ------------------------------------------------------------------- pump
     def pump(self, session_id: str | None = None) -> int:
         """Deliver every finished-but-undelivered turn. Safe to call repeatedly."""
+        if not self.prepare_evolve():
+            return 0
         store = self.store
         if store is None:
             return 0
@@ -686,6 +821,8 @@ class EventBus:
         first_seq: dict[str, int] = {}
         for event in events:
             turn_id = str((getattr(event, "payload", {}) or {}).get("turn_id") or "")
+            if turn_id and session_id in self._new_turns and event.type == "turn.queued":
+                self._new_turns[session_id].add(turn_id)
             if turn_id and turn_id not in first_seq:
                 first_seq[turn_id] = int(event.seq)
         emitted = 0
@@ -695,6 +832,8 @@ class EventBus:
             payload_in = getattr(event, "payload", {}) or {}
             turn_id = str(payload_in.get("turn_id") or "")
             if not turn_id:
+                continue
+            if session_id in self._new_turns and turn_id not in self._new_turns[session_id]:
                 continue
             if self._seen_turn(session_id, turn_id):
                 continue
@@ -778,10 +917,18 @@ class EventBus:
         store = self.store
         if store is None:
             return 0
+        if not self.prepare_evolve():
+            self._closed_sessions.add(session_id)
+            return 0
         # The last turn must be delivered before the closing beat, otherwise a
         # session whose final turn finished just now loses it.
         self.pump(session_id)
-        payload = tx.closed_payload(store, session_id, closed_at=int(self._clock() * 1000))
+        visible = self._new_turns.get(session_id)
+        if visible is not None and not visible:
+            self._closed_sessions.add(session_id)
+            return 0
+        payload = tx.closed_payload(store, session_id, closed_at=int(self._clock() * 1000),
+                                    include_turns=visible)
         if payload is None:
             return 0
         self._closed_sessions.add(session_id)

@@ -466,7 +466,7 @@ def test_config_rejects_unknown_keys_and_dangerous_changes_need_confirm(ctx, app
         items = {i["key"]: i for i in (await client.get("/admin/api/config", headers=bearer(token))).json()["items"]}
         assert items["evolve.enabled"]["value"] is False
         assert items["evolve.enabled"]["source"] == "overrides"
-        assert items["evolve.enabled"]["mode"] == "restart"
+        assert items["evolve.enabled"]["mode"] == "hot"  # no consumer here: PUT reports restart
 
     asyncio.run(scenario())
 

@@ -40,6 +40,7 @@ import asyncio
 import contextlib
 import hashlib
 import inspect
+import ipaddress
 import json
 import os
 import secrets
@@ -430,6 +431,30 @@ def _jsonable_row(row: Any) -> dict[str, Any]:
         for key, value in row.items()
         if value is None or isinstance(value, (str, int, float, bool))
     }
+
+
+def _socket_peer(scope: Mapping[str, Any]) -> str | None:
+    """Observed peer of this WS link, not a service URL or a proxy's origin.
+
+    The bundled ASGI listener disables proxy headers. A reverse proxy, local
+    relay or NAT therefore appears as the immediate peer, including its
+    possibly ephemeral source port. Never consult headers or module fields.
+    """
+    scheme, peer = scope.get("scheme"), scope.get("client")
+    if scheme not in ("ws", "wss") or not isinstance(peer, (tuple, list)) or len(peer) != 2:
+        return None
+    host, port = peer
+    if (not isinstance(host, str) or "%" in host or len(host) > 45
+            or type(port) is not int or not 1 <= port <= 65535):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if ip.is_multicast or ip.is_unspecified:
+        return None
+    address = f"[{ip}]" if ip.version == 6 else str(ip)
+    return f"{scheme}://{address}:{port}"
 
 
 class AsgiWebSocket:
@@ -959,6 +984,7 @@ class CoreApp:
             handshake_timeout_s=float(self.config.get("core.handshake_timeout_s", 5)),
             on_rpc=self._on_rpc,
             on_close=self._forget,
+            audit=self._audit,
             browser_session=browser,
             device_id=device_id,
             # The credential this socket PROVED, not one it claims. A cookie
@@ -975,6 +1001,9 @@ class CoreApp:
             # static key it holds; this hook runs exactly then.
             on_established=None if has_cookie else self._bind_device_identity,
         )
+        # Only the guarded admin view of a registered module can read this.
+        if not browser:
+            connection._admin_peer = _socket_peer(scope)
         connection.ui_token = token if has_cookie else None
         # CSRF only makes sense for a page that could read __Host-ac_csrf;
         # a cookie-bearing native client (no Origin) cannot, and the upgrade
@@ -1091,6 +1120,9 @@ class CoreApp:
 
     def _forget(self, connection: Connection) -> None:
         self._connections.pop(connection.connection_id, None)
+        node = getattr(connection, "registered_node", None)
+        if node is not None and self.registry is not None:
+            self.registry.mark_disconnected(*node, connection_id=connection.connection_id)
 
     # ------------------------------------------------------------------ governance
     def revoke_session(self, device_id: str) -> tuple[str, ...]:

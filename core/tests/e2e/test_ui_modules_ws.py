@@ -113,6 +113,7 @@ def live_core(tmp_path):
         whitelist=app.whitelist,
         make_crypto=build_module_crypto(app),
         on_rpc=make_rpc_handler(app),
+        audit=app.audit,
     )
     server = uvicorn.Server(
         uvicorn.Config(
@@ -211,3 +212,79 @@ def test_ui_modules_over_a_real_browser_socket(live_core):
 
     # 5. The method is on the live dispatch table, not just in the schema.
     assert "ui/modules" in app.session_handlers
+
+
+def test_noise_heartbeat_and_peer_close_are_visible_in_registry_and_audit(live_core, monkeypatch):
+    app, _, ws_url, tmp_path = live_core
+    fake = _load_fake_module()
+    identity_path = tmp_path / "module.key"
+    pub = _hex_pub(load_or_create(identity_path))
+    app.whitelist.add(MODULE_ID, INSTANCE_ID, _fp(pub), public_key=pub)
+    with fake.FakeModule(ws_url, _hex_pub(app.identity), identity_path=identity_path) as client:
+        assert client.register(MANIFEST)["result"]["accepted"]
+        before = app.registry.get(MODULE_ID, INSTANCE_ID)
+        # Windows monotonic can return the same tick for two adjacent
+        # frames. Advance only the registry clock, not the socket/test clock.
+        next_tick = before.last_frame_at + 0.25
+        monkeypatch.setattr(app.registry, "_clock", lambda: next_tick)
+        reply = client.call("module/heartbeat", {"load": 0.0, "inflight": 0})
+        assert reply["result"]["ok"] and reply["result"]["server_time"].endswith("Z")
+        assert app.registry.get(MODULE_ID, INSTANCE_ID).last_frame_at == next_tick
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline and app.registry.get(MODULE_ID, INSTANCE_ID).connection_id:
+        time.sleep(0.01)
+    assert app.registry.get(MODULE_ID, INSTANCE_ID).health.value == "offline"
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        rows = app.audit_reader.query(kind="rpc", module_id=MODULE_ID)["items"]
+        if len(rows) >= 2:
+            break
+        time.sleep(0.02)
+    assert {row["method"] for row in rows} == {"module/register", "module/heartbeat"}
+    assert all(row["status"] == "ok" and row["extra"]["e2e"] for row in rows)
+
+
+def test_paired_quote_opt_in_and_legacy_readback_across_real_sockets(live_core):
+    from websockets.sync.client import connect
+    from vade.loop.engine import TurnOutcome
+
+    app, http_url, ws_url, _ = live_core
+
+    async def echo(_turn, _content):
+        return TurnOutcome(assistant_text="answer", stopped_reason="stop")
+
+    app.session.set_executor(echo)  # no model, provider or tool network activity
+    pair = httpx.post(http_url + "/ui/session", headers={"Origin": http_url},
+                      json={"pair_code": app.pairing.create(Purpose.BROWSER)}, timeout=5)
+    assert pair.status_code == 200
+    headers = {"Cookie": "__Host-ac_ui=" + pair.cookies["__Host-ac_ui"]}
+    csrf = pair.cookies["__Host-ac_csrf"]
+
+    def call(ws, tag, method, **params):
+        ws.send(json.dumps({"jsonrpc": "2.0", "id": tag, "method": method, "params": params}))
+        return _recv_reply(ws, tag)
+
+    with connect(ws_url, origin=http_url, additional_headers=headers) as current, \
+            connect(ws_url, origin=http_url, additional_headers=headers) as old:
+        connected = call(current, 1, "ui/attach", session_id=None, csrf=csrf)["result"]
+        sid = connected["session_id"]
+        assert "quote_v1" not in connected
+        source = [{"type": "text", "text": "原文🙂"}]
+        assert "result" in call(current, 2, "ui/submit", session_id=sid, csrf=csrf,
+                                content=source, client_msg_id="original")
+        active = call(current, 3, "ui/attach", session_id=sid, quote_v1=True)["result"]
+        assert active["quote_v1"] is True
+        first_id = active["snapshot"]["messages"][0]["id"]
+        quote = {"type": "quote", "message_id": first_id, "text": "原文🙂"}
+        parts = [quote, {"type": "text", "text": "回复"}]
+        assert "quote_v1" not in call(old, 4, "ui/attach", session_id=sid)["result"]
+        denied = call(old, 5, "ui/submit", session_id=sid, csrf=csrf, content=parts, client_msg_id="legacy")
+        assert denied["error"]["code"] == "INVALID_ARGUMENT"
+        assert "result" in call(current, 6, "ui/submit", session_id=sid, csrf=csrf,
+                                content=parts, client_msg_id="reply")
+        active_rows = call(current, 7, "ui/attach", session_id=sid, quote_v1=True)["result"]["snapshot"]["messages"]
+        legacy_rows = call(old, 8, "ui/attach", session_id=sid)["result"]["snapshot"]["messages"]
+        current_reply = [r for r in active_rows if r["role"] == "user"][-1]
+        old_reply = [r for r in legacy_rows if r["role"] == "user"][-1]
+        assert current_reply["parts"] == parts and current_reply["id"] == old_reply["id"]
+        assert old_reply["content"] == "> 原文🙂\n回复" and "parts" not in old_reply

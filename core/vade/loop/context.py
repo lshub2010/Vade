@@ -1,4 +1,4 @@
-"""Context window fitting — every number comes from `[compaction]`.
+"""Context fitting and read-only session-memory injection policy.
 
 No hardcoded 0.5/0.2/20/3 here: a config change must change behaviour without
 touching code, and `tail_mode` is a restart item (it breaks prefix cache), so it
@@ -13,7 +13,7 @@ Order of attack (22-C3 §T4):
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -109,6 +109,33 @@ class BlobStore:
         return path.read_text(encoding="utf-8") if path.exists() else None
 
 
+@dataclass(frozen=True, slots=True)
+class SessionMemoryBudget:
+    """A read-only cap on the ranked C-16 prefix, never a storage quota."""
+    char_limit: int = 4200
+
+    def __post_init__(self) -> None:
+        # C-18 also permits legacy settings outside the narrower UI range.
+        if type(self.char_limit) is not int or self.char_limit < 0:
+            raise ValueError("invalid session memory character limit")
+
+    def render(self, items: Sequence[Any]) -> str:
+        # Preserve MemoryPort's existing 50-row default even with an
+        # over-returning port. Never split a fact or skip ahead on overflow.
+        rows: list[str] = []
+        remaining = self.char_limit
+        for item in items[:50]:
+            text = getattr(item, "text", "")
+            if not isinstance(text, str) or not text:
+                continue
+            cost = len(text) + int(bool(rows))  # include the join newline
+            if cost > remaining:
+                break
+            rows.append(text)
+            remaining -= cost
+        return "\n".join(rows)
+
+
 class ContextBuilder:
     def __init__(
         self,
@@ -120,6 +147,20 @@ class ContextBuilder:
         self.config = config or CompactionConfig()
         self.blobs = blob_store
         self._count = token_counter
+        self.memory_budget = SessionMemoryBudget()
+
+    def apply_memory_limit(self, limit: int) -> None:
+        self.memory_budget = SessionMemoryBudget(limit)
+
+    def apply_policy(self, *, threshold: float, target_ratio: float, protect_last_n: int) -> None:
+        """Publish one immutable snapshot; never replace the blob store or token counter."""
+        from ..config import valid_compaction_ratios
+
+        if (not valid_compaction_ratios(threshold, target_ratio)
+                or type(protect_last_n) is not int or protect_last_n < 0):
+            raise ValueError("invalid compaction policy")
+        self.config = replace(self.config, threshold=threshold, target_ratio=target_ratio,
+                              protect_last_n=protect_last_n)
 
     def tokens(self, messages: Sequence[Message]) -> int:
         total = 0
@@ -149,12 +190,14 @@ class ContextBuilder:
         compaction into a no-op: everything the predicate rejects still goes
         through steps 1–3 unchanged.
         """
-        ctx = ctx_tokens or self.config.ctx_tokens
+        # One policy for the entire fit, even if a caller's token counter
+        # re-enters the configuration surface between the three phases.
         cfg = self.config
+        ctx = ctx_tokens or cfg.ctx_tokens
         if self.tokens(messages) <= cfg.threshold * ctx:
             return list(messages)
 
-        keep = self._protected_indices(messages, current_turn_id, protect=protect)
+        keep = self._protected_indices(messages, current_turn_id, cfg=cfg, protect=protect)
         working = list(messages)
 
         # 1) prune old oversized tool results without calling a model
@@ -185,17 +228,31 @@ class ContextBuilder:
             if index in keep:
                 index += 1
                 continue
-            del working[index]
-            keep = {i - 1 if i > index else i for i in keep}
+            # A tighter tail must not leave a bare tool result in the next
+            # model request. A protected member protects the whole batch.
+            end = self._batch_end(working, index)
+            del working[index:end]
+            keep = {i - (end - index) if i >= end else i for i in keep}
         return working
+
+    @staticmethod
+    def _batch_end(messages: Sequence[Message], start: int) -> int:
+        """An assistant tool-call row and its following results form one unit."""
+        head = messages[start]
+        end = start + 1
+        if head.role == "assistant" and head.tool_calls:
+            while end < len(messages) and messages[end].role == "tool":
+                end += 1
+        return end
 
     def _protected_indices(
         self,
         messages: Sequence[Message],
         current_turn_id: str | None,
+        *,
+        cfg: CompactionConfig,
         protect: Callable[[Message], bool] | None = None,
     ) -> set[int]:
-        cfg = self.config
         protected: set[int] = set()
         for index, message in enumerate(messages):
             if message.role == "system":
@@ -207,10 +264,14 @@ class ContextBuilder:
         protected.update(range(min(cfg.protect_first_n, len(messages))))
         if cfg.protect_last_n:
             protected.update(range(max(0, len(messages) - cfg.protect_last_n), len(messages)))
+        for i, message in enumerate(messages):
+            if message.role != "assistant" or not message.tool_calls:
+                continue
+            batch = range(i, self._batch_end(messages, i))
+            if any(index in protected for index in batch):
+                protected.update(batch)
         return protected
 
 
 def _replace_content(message: Message, content: str) -> Message:
-    from dataclasses import replace
-
     return replace(message, content=content)

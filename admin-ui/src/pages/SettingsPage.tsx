@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { ApiError, api, describeError } from '../app/api';
 import { useAuth } from '../app/auth';
@@ -23,19 +23,26 @@ export function SettingsPage(): ReactElement {
   const [usage, setUsage] = useState<ConfigUsage | null>(null);
   const [usageError, setUsageError] = useState('');
 
-  const loadConfig = useCallback(async (): Promise<void> => {
+  const requestId = useRef(0);
+  const loadConfig = useCallback(async (): Promise<ConfigItem[] | null> => {
+    const id = ++requestId.current;
     try {
       const result = await api<ConfigListResponse>('/admin/api/config');
+      if (id !== requestId.current) return null;
+      if (!Array.isArray(result?.items)) throw new Error('内核没有返回有效的配置列表。');
       setItems(result.items);
       setConfigError('');
       setUnsupported(false);
+      return result.items;
     } catch (cause) {
+      if (id !== requestId.current) return null;
       if (cause instanceof ApiError && cause.status === 501) {
         setUnsupported(true);
         setItems(null);
-        return;
+        return null;
       }
       setConfigError(describeError(cause));
+      return null;
     }
   }, []);
 
@@ -67,7 +74,7 @@ export function SettingsPage(): ReactElement {
         <div>
           <h1 id="settings-title">设置</h1>
           <p className="muted">
-            密码、已绑定设备、登出全部、记忆与进化策略，以及只读的生效配置
+            登录与设备、默认模型、记忆与进化策略、生效配置
             {readOnly ? ' · 当前会话只读' : ''}
           </p>
         </div>
@@ -109,6 +116,7 @@ export function SettingsPage(): ReactElement {
             usage={usage}
             usageError={usageError}
             onSaved={onSaved}
+            reloadConfig={loadConfig}
             onUsageRefresh={() => void loadUsage()}
             fp8={fp8}
           />

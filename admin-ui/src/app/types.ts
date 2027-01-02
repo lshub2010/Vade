@@ -170,6 +170,9 @@ export interface ConfigItem {
   min?: number;
   max?: number;
   values?: string[];
+  /** Optional per-key capabilities. Missing metadata never authorizes a model edit. */
+  writable?: boolean;
+  etag?: string;
 }
 
 export interface ConfigListResponse {

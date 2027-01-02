@@ -71,6 +71,8 @@ export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal;
+  /** Strong, quoted per-item validator from config. Never use a wildcard. */
+  ifMatch?: string;
   /** 不附带 Bearer（登录 challenge / login / health / 探测 cookie 会话）。 */
   anonymous?: boolean;
   /** 401 时不触发全局登出（登录页自己处理错误）。 */
@@ -107,6 +109,12 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (options.ifMatch !== undefined) {
+    if (method !== 'PUT' || !/^"[!#-~]{1,256}"$/.test(options.ifMatch)) {
+      throw new Error('更新条件无效，请刷新配置。');
+    }
+    headers['If-Match'] = options.ifMatch;
+  }
   if (!options.anonymous && accessToken) headers.Authorization = `Bearer ${accessToken}`;
   if (!options.anonymous && csrfToken && method !== 'GET') headers['X-CSRF-Token'] = csrfToken;
 

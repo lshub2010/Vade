@@ -101,7 +101,8 @@ def install(app: Any) -> None:
     cfg = app.config
     bus = EventBus(
         app=app,
-        allow_transcript=bool(cfg.get("evolve.allow_transcript", False)),
+        evolve_enabled=cfg.get("evolve.enabled", False) is True,
+        allow_transcript=cfg.get("evolve.allow_transcript", False) is True,
         allowlist=cfg.get("evolve.allowlist") or (),
         # core-side only: the redact list is never taken from a request, and a
         # request that tries to shorten it is recorded (see SubscriptionTable).

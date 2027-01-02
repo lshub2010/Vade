@@ -12,6 +12,7 @@
 # > schema defaults. Environment form is VADE_<SECTION>__<KEY>, e.g.
 #   VADE_CORE__LOG_LEVEL=debug
 #   VADE_SERVER__UI_ORIGINS='["https://vade.example.com"]'
+#   VADE_SERVER__LISTEN_HOSTS='["127.0.0.1","localhost","vade.example.com"]'
 
 [core]
 # Data plane. Pattern is ^[^:]+:[0-9]{1,5}$ — no IPv6 literal.
@@ -20,7 +21,7 @@ listen     = "127.0.0.1:8443"
 
 # Admin plane. This value is ALSO the Host/Origin this listener accepts, so a
 # reverse proxy under a public hostname gets 403 ORIGIN_MISMATCH. Leave it on
-# loopback and use an SSH tunnel (docs/DEPLOYMENT.md §10.3).
+# loopback. See docs/DEPLOYMENT.md §11.3 for restricted LAN access.
 admin_host = "127.0.0.1:8444"
 
 # Absolute path. A relative one is resolved against the process working
@@ -33,9 +34,9 @@ log_level  = "info"          # debug | info | warning | error
 # TLS
 #
 # Leave this section out when a reverse proxy terminates TLS (recommended).
-# Set BOTH keys to have the core serve https/wss itself; setting only one of
-# them silently produces plaintext. The files must exist or startup fails.
-# There is no certificate auto-generation at startup in 0.0.2 — see
+# For Core-terminated TLS set BOTH keys. A partial or invalid pair fails
+# startup. Only loopback listeners may omit both paths.
+# There is no certificate auto-generation at startup — see
 # docs/DEPLOYMENT.md §6.4.
 # ---------------------------------------------------------------------------
 # [tls]
@@ -56,11 +57,15 @@ api_key_env = "VADE_LLM_API_KEY"             # export this in /etc/vade/vade.env
 # Optional / commonly adjusted. Defaults shown.
 # ---------------------------------------------------------------------------
 # [server]
-# # Exact-match CORS allowlist for /ui/session. Empty = no CORS headers, which
-# # is correct when the browser UI is served from the same origin as the core
-# # (i.e. through the same proxy). "*" is refused at load time.
+# # Same-origin Web pairing can succeed with this list empty, but /ui/blob*
+# # denies browser uploads carrying Origin with 403 ORIGIN_MISMATCH. For Web
+# # attachments, set the exact trusted HTTPS origin (include a non-default
+# # port; no path or trailing slash). "*" is refused. Example pair of values:
+# # ui_origins = ["https://vade.example.com"]
+# # listen_hosts = ["127.0.0.1", "localhost", "vade.example.com"]
+# # Defaults below: each configured origin's host (no port) must appear in
+# # listen_hosts or startup is refused. These keys do not expose the admin UI.
 # ui_origins = []
-# # A ui_origins host must also be listed here, or startup is refused.
 # listen_hosts = ["127.0.0.1", "localhost"]
 
 # [audit]

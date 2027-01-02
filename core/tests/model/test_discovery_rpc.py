@@ -428,3 +428,27 @@ def test_production_install_wires_the_persisted_cache_path(tmp_path):
             await app.shutdown()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("key_name,expected", [
+    ("", None),
+    ("VADE_TEST_API_KEY", "Bearer selected-fixture"),
+])
+def test_discovery_and_chat_use_only_the_selected_credential(monkeypatch, key_name, expected):
+    """An empty config value selects an unauthenticated endpoint in both paths."""
+    from vade.llm.openai_compat import OpenAICompatProvider
+    from vade.session import _build_builtin
+
+    monkeypatch.setenv("VADE_LLM_API_KEY", "unrelated-fixture")
+    monkeypatch.setenv("VADE_TEST_API_KEY", "selected-fixture")
+    cfg = _builtin_cfg(**{"llm.api_key_env": key_name})
+    seen = []
+
+    async def observe(provider):
+        seen.append(provider._headers().get("Authorization"))
+        return ["test-model"]
+
+    monkeypatch.setattr(OpenAICompatProvider, "list_models", observe)
+    asyncio.run(ModelResolver(cfg, None).discover())
+    assert seen == [expected]
+    assert _build_builtin(cfg)._headers().get("Authorization") == expected

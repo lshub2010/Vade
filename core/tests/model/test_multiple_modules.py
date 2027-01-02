@@ -10,13 +10,19 @@ is always `<module_id>/chat`, so the fixtures here go through the real
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 
-from vade.llm.catalog import build_catalog
+from vade.errors import VadeError
+from vade.llm.catalog import ModelResolver, build_catalog
 from vade.llm.module import ModuleLLMProvider
-from vade.router.dispatch import ToolCallResult
+from vade.loop.engine import LoopEngine
+from vade.loop.tools import build_snapshot
+from vade.registry.manifest import validate_manifest
+from vade.router.dispatch import Router
+from vade.session.models import Turn
 
 from .helpers import chat_manifest, make_config, registry_of
 
@@ -43,16 +49,137 @@ def _two_modules():
     )
 
 
-class RecordingRouter:
-    """Stand-in for `Router` that records the namespaced tool id it was given."""
+def _pool(first="large", second="large"):
+    """A decides the default. B has the freshest heartbeat and wins load ties."""
+    return registry_of(
+        chat_manifest(ALPHA, "a", models=[{"name": first}] if first else [], priority=9),
+        chat_manifest(ALPHA, "b", models=[{"name": second}], priority=1),
+        clock=count(1).__next__,
+    )
 
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
 
-    async def call(self, tool_id, args, *, session_id, call_id, deadline_ms):
-        self.calls.append({"tool_id": tool_id, "args": dict(args), "session_id": session_id,
-                           "call_id": call_id, "deadline_ms": deadline_ms})
-        return ToolCallResult(ok=True, tool_id=tool_id, result={"message": {"content": "ok"}})
+class ModelTransport:
+    """Only stub the wire. The reply identifies the instance that answered."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def call(self, target, method, params, deadline_ms):
+        self.calls.append((target, params))
+        return {"ok": True, "result": {"message": {"content": target.instance_id}}}
+
+
+@pytest.mark.parametrize("pin", [None, ALPHA])
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    ("large", "small", "a"),  # B must never see a prompt for A's model.
+    ("large", "large", "b"),  # Both eligible: pooled scheduling still applies.
+    (None, "small", "a"),     # Only A advertises the synthetic default.
+])
+def test_pooled_model_call_and_audit_use_the_same_eligible_instance(pin, first, second, expected):
+    registry = _pool(first, second)
+    cfg = _module_cfg(**{"llm.model_module": pin or ""})
+    model_id = f"{ALPHA}/{first or '*'}"
+    selection = ModelResolver(cfg, registry).resolve(model_id if pin else None)
+    assert selection.resolved and selection.model_id == model_id
+    transport = ModelTransport()
+    router = Router(transport, registry)
+    provider = ModuleLLMProvider(router, registry, model_module=pin)
+    events = []
+
+    async def emit(*args, **kwargs):
+        pass
+
+    engine = LoopEngine(router, provider, lambda: build_snapshot(registry), emit,
+                        audit=SimpleNamespace(record=events.append))
+    turn = Turn(id="turn", session_id="session", user_text="hi", model_id=selection.model_id)
+    outcome = asyncio.run(engine.run_turn(turn, ()))
+    (target, params), = transport.calls
+    args = params["args"]
+    assert target.instance_id == outcome.assistant_text == expected
+    if first:
+        assert args["model"] == first
+    else:
+        assert "model" not in args
+    row, = [event for event in events if event["kind"] == "llm.call"]
+    assert (row["module_id"], row["instance_id"]) == (ALPHA, target.instance_id)
+    assert row["extra"]["model"] == model_id
+
+
+@pytest.mark.parametrize("state", ["offline", "disabled", "circuit-open", "changed"])
+def test_pooled_model_has_no_substitute_when_last_eligible_instance_is_lost(state):
+    registry = _pool(second="small")
+    transport = ModelTransport()
+    router = Router(transport, registry)
+    provider = ModuleLLMProvider(router, registry)
+    model_id = f"{ALPHA}/large"
+    assert build_catalog(_module_cfg(), registry).get(model_id).available
+    if state == "offline":
+        registry.mark_disconnected(ALPHA, "a")
+    elif state == "disabled":
+        registry.set_enabled(ALPHA, "a", False)
+    elif state == "circuit-open":
+        for _ in range(5):
+            router.breaker.record_failure(ALPHA, "a")
+    else:
+        # The capability change lands between provider selection and dispatch.
+        select = provider.select
+
+        def change_after_selection(model):
+            record = select(model)
+            manifest = chat_manifest(ALPHA, "a", models=[{"name": "small"}])
+            registry.update_capabilities(validate_manifest(manifest), fingerprint=record.fingerprint)
+            return record
+
+        provider.select = change_after_selection
+
+    attribution = {}
+
+    async def run():
+        return [delta async for delta in provider.chat([], model=model_id, attribution=attribution)]
+
+    with pytest.raises(VadeError) as exc:
+        asyncio.run(run())
+    assert exc.value.code == "UNAVAILABLE"
+    assert transport.calls == [] and attribution == {}
+
+
+def test_pooled_model_balances_concurrent_calls_and_attributes_cancellation():
+    async def scenario():
+        started = asyncio.Event()
+
+        class HoldFirst(ModelTransport):
+            async def call(self, target, method, params, deadline_ms):
+                reply = await super().call(target, method, params, deadline_ms)
+                if len(self.calls) == 1:
+                    started.set()
+                    await asyncio.Future()
+                return reply
+
+            async def cancel(self, target, call_id):
+                pass
+
+        registry = _pool()
+        transport = HoldFirst()
+        router = Router(transport, registry)
+        provider = ModuleLLMProvider(router, registry)
+
+        async def chat(attribution):
+            return [d.text async for d in provider.chat([], model=f"{ALPHA}/large", attribution=attribution)]
+
+        first, second = {}, {}
+        task = asyncio.create_task(chat(first))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            assert await chat(second) == ["a"]
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert [t.instance_id for t, _ in transport.calls] == ["b", "a"]
+        assert first == {"module_id": ALPHA, "instance_id": "b"}
+        assert second == {"module_id": ALPHA, "instance_id": "a"}
+
+    asyncio.run(scenario())
 
 
 def _collect(provider: ModuleLLMProvider) -> list[str]:
@@ -80,22 +207,23 @@ def test_two_model_modules_coexist_and_both_appear_in_the_catalog():
 
 def test_provider_selects_the_higher_priority_module_and_calls_its_namespaced_chat():
     registry = _two_modules()
-    router = RecordingRouter()
-    provider = ModuleLLMProvider(router, registry)
+    transport = ModelTransport()
+    provider = ModuleLLMProvider(Router(transport, registry), registry)
 
     assert provider.select().module_id == BETA
-    assert _collect(provider) == ["ok"]
-    assert router.calls[0]["tool_id"] == f"{BETA}/chat", (
+    assert _collect(provider) == ["b-1"]
+    (target, params), = transport.calls
+    assert (target.module_id, target.tool) == (BETA, "chat"), (
         "a model call must never reach the bare `chat` name or a neighbour module"
     )
-    assert router.calls[0]["session_id"] == ""
+    assert params["ctx"]["session_id"] == ""
 
 
 def test_llm_model_module_still_pins_selection_and_routing():
     registry = _two_modules()
     cfg = _module_cfg(**{"llm.model_module": ALPHA})
-    router = RecordingRouter()
-    provider = ModuleLLMProvider(router, registry, model_module=cfg.get("llm.model_module"))
+    transport = ModelTransport()
+    provider = ModuleLLMProvider(Router(transport, registry), registry, model_module=cfg.get("llm.model_module"))
 
     catalog = build_catalog(cfg, registry)
     assert [entry.id for entry in catalog.entries] == [f"{ALPHA}/alpha-large"], (
@@ -103,8 +231,9 @@ def test_llm_model_module_still_pins_selection_and_routing():
     )
 
     assert provider.select().module_id == ALPHA
-    assert _collect(provider) == ["ok"]
-    assert router.calls[0]["tool_id"] == f"{ALPHA}/chat", (
+    assert _collect(provider) == ["a-1"]
+    (target, _), = transport.calls
+    assert (target.module_id, target.tool) == (ALPHA, "chat"), (
         "priority must not override an explicit llm.model_module pin"
     )
 
@@ -117,8 +246,6 @@ def test_the_provider_channel_is_not_a_tool_the_model_can_call():
     call its own provider (FR-2.7 forbids module/core reverse calls), and with
     several model modules online it got one such callable per module.
     """
-    from vade.loop.tools import build_snapshot
-
     registry = _two_modules()
     snapshot = build_snapshot(registry)
     assert snapshot.names() == ()
@@ -145,11 +272,6 @@ def test_with_core_never_adds_the_same_llm_name_twice():
 
 def test_a_llm_name_collision_across_modules_is_rejected_not_shadowed():
     """The prefix map should make this impossible; if it ever does not, say so."""
-    from types import SimpleNamespace
-
-    from vade.errors import VadeError
-    from vade.loop.tools import build_snapshot
-
     def record(module_id: str, tools: list[str]):
         manifest = SimpleNamespace(
             tools=[
@@ -223,3 +345,39 @@ def test_a_llm_name_collision_across_modules_is_rejected_not_shadowed():
         assert "same__name" in caught.value.message
     finally:
         ToolNameMap.build = classmethod(original)
+
+
+@pytest.mark.parametrize(("pin", "expected"), [(None, BETA), ("", BETA), (ALPHA, ALPHA)])
+def test_production_preflight_to_first_module_turn(tmp_path, monkeypatch, pin, expected):
+    """Use the deployment example, schema defaults, real registry and session loop."""
+    from vade import __main__ as cli
+    from vade import _startup_security as security
+    from vade.config import load_config
+    from vade.session import install
+
+    path = tmp_path / "production.toml"
+    path.write_text(
+        f'[core]\ndata_dir = "{(tmp_path / "state").as_posix()}"\n'
+        '[llm]\nprovider = "module"\nfallback_to_builtin = false\n'
+        + (f'model_module = "{pin}"\n' if pin is not None else ""), encoding="utf-8")
+    monkeypatch.setattr(security, "protect_process", lambda: None)
+    assert cli.main(["--production", "--check-config", "--config", str(path)]) == 0
+    assert not (tmp_path / "state").exists()
+
+    async def run():
+        transport = ModelTransport()
+        app = SimpleNamespace(config=load_config(toml_path=str(path)), registry=_two_modules(),
+                              module_caller=transport)
+        install(app)
+        try:
+            sid = app.session.create_session().id
+            await app.session.submit(sid, [{"type": "text", "text": "hi"}], "first")
+            await app.session.wait_idle(sid)
+            (target, params), = transport.calls
+            assert (target.module_id, target.tool) == (expected, "chat")
+            assert params["args"]["model"] == ("alpha-large" if expected == ALPHA else "beta-fast")
+            assert app.session.get_session(sid).messages[-1].content == target.instance_id
+        finally:
+            await app.session.close()
+
+    asyncio.run(run())

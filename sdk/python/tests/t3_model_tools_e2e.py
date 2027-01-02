@@ -22,7 +22,9 @@ What it proves, in order:
      assistant message, each name resolved from core's frozen snapshot by
      suffix (``echo__echo`` / ``echo__add`` / ``echo__sleep`` / ``echo__boom``)
      — never hard-coded names core did not advertise;
-  4. core runs all four against the real ``com.example.echo`` module over
+  4. the local fixture checks each exact high-risk request under strict
+     C-18 and grants each once (not a test of transport authentication);
+     core runs all four against the real ``com.example.echo`` module over
      Noise, one by one: ``echo`` / ``add`` / ``sleep`` succeed and ``boom``
      returns a structured ``INTERNAL`` failure. A failed tool does not fail the
      turn — core sends all four results back as ``tool`` messages;
@@ -30,7 +32,9 @@ What it proves, in order:
      completes with ``state == "completed"``;
   6. the durable event stream holds four ``turn.tool_call`` and four
      ``turn.tool_result`` events, every call precedes its own result, all four
-     results precede ``turn.completed``, and every ``tool_call_id`` matches.
+     results precede ``turn.completed``, and every ``tool_call_id`` matches;
+  7. the same module pair completes a single Echo call across the 200-message
+     boundary and continues conversations with long histories and files.
 
 Every module key is whitelisted out of band (same honest stand-in for pairing
 as ``sdk/python/tests/e2e_real_core.py`` documents).
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import json
 import os
 import shutil
@@ -64,9 +69,10 @@ FINAL_TEXT = "T3-FINAL: echo, add and sleep ran; boom failed with INTERNAL as de
 MODEL_MODULE_ID = "com.example.model"
 ECHO_MODULE_ID = "com.example.echo"
 
-#: (tool suffix, tool_call id, arguments, expected outcome) in the order the
+#: (tool suffix, tool_call id, arguments) in the order the
 #: upstream returns them. The actual names come from what core advertised.
-CALL_SPECS: tuple[tuple[str, str, dict[str, Any]], ...] = (
+CallSpecs = tuple[tuple[str, str, dict[str, Any]], ...]
+CALL_SPECS: CallSpecs = (
     ("echo", "call_t3_echo_1", {"text": ECHO_TEXT}),
     ("add", "call_t3_echo_2", {"a": 2, "b": 3}),
     ("sleep", "call_t3_echo_3", {"ms": 1}),
@@ -182,11 +188,19 @@ class UpstreamState:
         self.requests: list[dict[str, Any]] = []
         self.tools: dict[str, str] = {}
         self.problem: str | None = None
+        self.calls = CALL_SPECS
 
-    def record(self, body: dict[str, Any]) -> int:
+    def begin_case(self, calls: CallSpecs) -> None:
+        with self.lock:
+            self.calls = calls
+            self.requests.clear()
+            self.tools.clear()
+            self.problem = None
+
+    def record(self, body: dict[str, Any]) -> CallSpecs:
         with self.lock:
             self.requests.append(body)
-            return len(self.requests)
+            return self.calls
 
     def set_tools(self, mapping: dict[str, str]) -> None:
         with self.lock:
@@ -199,6 +213,25 @@ class UpstreamState:
     def snapshot(self) -> tuple[list[dict[str, Any]], dict[str, str], str | None]:
         with self.lock:
             return list(self.requests), dict(self.tools), self.problem
+
+
+def _paired_tools(messages: list[dict[str, Any]]) -> bool:
+    """Reject dangling results and unfinished batches like a strict upstream."""
+    pending: set[str] = set()
+    for message in messages:
+        if message["role"] == "tool":
+            result_id = message.get("tool_call_id")
+            if result_id not in pending:
+                return False
+            pending.remove(result_id)
+        elif pending:
+            return False
+        elif message.get("tool_calls"):
+            ids = [call.get("id") for call in message["tool_calls"]]
+            pending = set(ids)
+            if message["role"] != "assistant" or not all(ids) or len(pending) != len(ids):
+                return False
+    return not pending
 
 
 class FakeOpenAIHandler(BaseHTTPRequestHandler):
@@ -231,13 +264,16 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
             self._send(400, {"error": {"type": "bad_request", "message": str(exc)}})
             return
 
-        self.state.record(body)
+        calls = self.state.record(body)
         messages = body.get("messages") or []
+        if not _paired_tools(messages):
+            self.state.fail("unpaired tool history")
+            self._send(400, {"error": {"type": "bad_request", "message": "unpaired tool history"}})
+            return
         tool_messages = [m for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
 
-        if tool_messages:
-            # Second round: core has executed all four tools and sent the
-            # results back. Answer with the final assistant text.
+        if tool_messages or not calls:
+            # Return text after tools, or immediately for plain turns.
             self._send(200, {
                 "id": "chatcmpl-t3-2",
                 "object": "chat.completion",
@@ -274,7 +310,7 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
             chosen[suffix] = matches[0]
         self.state.set_tools(chosen)
 
-        # Four tool_calls in ONE assistant message, ids in declaration order.
+        # One assistant message, ids in declaration order.
         tool_calls = [
             {
                 "id": call_id,
@@ -284,7 +320,7 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
                     "arguments": json.dumps(args, ensure_ascii=False),
                 },
             }
-            for suffix, call_id, args in CALL_SPECS
+            for suffix, call_id, args in calls
         ]
         self._send(200, {
             "id": "chatcmpl-t3-1",
@@ -380,6 +416,94 @@ def _toml_path(path: Path) -> str:
     so this renders the same text as before.
     """
     return path.as_posix().replace("\\", "\\\\").replace('"', '\\"')
+
+
+async def _history_cases(app, state: UpstreamState, prefix_count: int, approve, check) -> None:
+    from vade.session.models import Message, new_id
+
+    _banner("Echo and follow-up at the Model message limit")
+    for count in (198, 199):
+        # Seed SQLite in one transaction. The first turn of the original
+        # scenario measured the size of the actual system prompt prefix.
+        sid = app.session.create_session().id
+        history = [Message(new_id(), sid, "assistant" if i % 2 else "user", f"old-{i}")
+                   for i in range(count - prefix_count - 1)]
+        app.session_store.append(sid, history, [])
+        question = f"Echo once at {count}"
+        echo = CALL_SPECS[:1]
+        state.begin_case(echo)
+        turn, _ = await app.session.submit(sid, [{"type": "text", "text": question}], "echo")
+        async with asyncio.timeout(30):
+            await approve(turn, echo)
+            await app.session.wait_idle(sid, timeout=30)
+        requests, _, problem = state.snapshot()
+        actual = [len(r["messages"]) for r in requests]
+        check(f"{count} messages then one Echo pair", problem is None and len(actual) == 2
+              and actual[0] == count and actual[1] <= 200,
+              f"messages={actual} problem={problem}")
+        expected_pair = requests[1]["messages"][-2:] if len(requests) == 2 else []
+        if len(requests) == 2:
+            first, second = (r["messages"] for r in requests)
+            if count + 2 == 200:
+                check("exactly 200 messages need no eviction", second[:-2] == first)
+            user, assistant, result = second[-3:]
+            check("system prefix, question and paired Echo retained",
+                  first[:prefix_count] == second[:prefix_count] and user == first[-1]
+                  and user["role"] == "user" and user["content"] == question
+                  and assistant["role"] == "assistant" and len(assistant["tool_calls"]) == 1
+                  and assistant["tool_calls"][0]["id"] == result["tool_call_id"] == echo[0][1]
+                  and result["role"] == "tool" and json.loads(result["content"])["text"] == ECHO_TEXT)
+        events = app.session_store.read_since(sid, 0)
+        trace = [e.type for e in events if e.type in ("turn.tool_call", "turn.tool_result")]
+        saved = app.session_store.load(sid)
+        check("one Echo execution, final reply and untrimmed SQLite history",
+              trace == ["turn.tool_call", "turn.tool_result"] and saved.turns[-1].state.value == "completed"
+              and saved.messages[-1].content == FINAL_TEXT and list(saved.messages[:len(history)]) == history)
+
+        # The persisted rows plus system prefix already exceed the cap.
+        state.begin_case(())
+        await app.session.submit(sid, [{"type": "text", "text": "next"}], "next")
+        await app.session.wait_idle(sid, timeout=30)
+        requests, _, problem = state.snapshot()
+        saved = app.session_store.load(sid)
+        followup = requests[0]["messages"] if len(requests) == 1 else []
+        check("follow-up preserves the Echo pair with no replay",
+              problem is None and 4 <= len(followup) <= 200
+              and followup[-1]["content"] == "next"
+              and followup[-4:-2] == expected_pair
+              and saved.turns[-1].state.value == "completed" and saved.messages[-1].content == FINAL_TEXT
+              and [e.type for e in app.session_store.read_since(sid, 0)
+                   if e.type in ("turn.tool_call", "turn.tool_result")] == trace, problem or "")
+
+
+async def _attachment_case(app, state: UpstreamState, check) -> None:
+    from vade.blob import Principal
+
+    _banner("ordinary file and text-only follow-up")
+    sid = app.session.create_session().id
+    owner = Principal("t3-owner", "device")
+    body = b"only metadata should reach the model"
+    receipt = {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+    meta = {"name": "report.txt", "mime": "text/plain"}
+    blobs = app.blob.service
+    _, upload = blobs.begin(owner, {"kind": "file", **meta, **receipt})
+    blobs.put_part(owner, upload["upload_id"], 0, body)
+    _, file = await blobs.acomplete(owner, upload["upload_id"], receipt)
+    part = {"type": "file", "file_id": file["file_id"], "size": len(body), **meta}
+    for key, parts in (("with-file", [part]), ("follow-up", [])):
+        state.begin_case(())
+        await app.session.submit(sid, [{"type": "text", "text": key}, *parts], key, device_id=owner.device_id)
+        await app.session.wait_idle(sid, timeout=30)
+        requests, _, _ = state.snapshot()
+        saved = app.session_store.load(sid)
+        check(f"{key} reaches Model with just the file hint",
+              len(requests) == 1 and saved.turns[-1].state.value == "completed"
+              and saved.messages[-1].content == FINAL_TEXT
+              and saved.messages[0].parts[-1]["file_id"] == file["file_id"]
+              and key in requests[0]["messages"][-1]["content"]
+              and any("with-file" in m["content"] and "report.txt" in m["content"] and "text/plain" in m["content"]
+                      for m in requests[0]["messages"] if m["role"] == "user")
+              and body.decode() not in json.dumps(requests))
 
 
 async def main() -> int:
@@ -566,15 +690,36 @@ async def main() -> int:
         session = app.session.create_session()
         sink = CollectSink()
         await app.session.attach(session.id, None, sink)
-        await app.session.submit(
+        turn, _position = await app.session.submit(
             session.id,
             [{"type": "text", "text": "Run echo, add, sleep and boom, then summarise."}],
             "t3-msg-1",
         )
+        # C-18: unlisted third-party tools now require approval even when the
+        # manifest declares them low. Exercise the real approval port with a
+        # local fixture, not a policy override or a blanket session grant.
+        async def approve_fixture_calls(target, specs):
+            for suffix, _call_id, args in specs:
+                while not (pending := app.approval_port.pending(target.session_id)):
+                    await asyncio.sleep(0.01)
+                (request,) = pending
+                if (request["turn_id"] != target.id or request["risk"] != "high"
+                        or request["depth"] != 0 or request["tool"] != f"{ECHO_MODULE_ID}/{suffix}"
+                        or request["args"] != args):
+                    raise AssertionError(f"unexpected T3 approval for {request['tool']}")
+                accepted, row = await app.approval_port.decide(
+                    request["request_id"], "approve", "once",
+                    by="t3-fixture", actor_kind="loopback_admin",
+                )
+                check(f"one-shot approval for {suffix}",
+                      accepted and row["scope"] == "once" and row["decision"] == "approve")
+
         try:
-            await app.session.wait_idle(session.id, timeout=45)
+            async with asyncio.timeout(45):
+                await approve_fixture_calls(turn, CALL_SPECS)
+                await app.session.wait_idle(session.id, timeout=45)
         except TimeoutError:
-            check("turn finished", False, "wait_idle timed out")
+            check("turn finished", False, "approval or wait_idle timed out")
 
         events = app.session_store.read_since(session.id, 0)
         terminal = [e for e in events if e.type == "turn.completed"]
@@ -802,6 +947,10 @@ async def main() -> int:
             f"tool_call={sink_types.count('turn.tool_call')} "
             f"tool_result={sink_types.count('turn.tool_result')} sink_types={sink_types}",
         )
+        if not failures:
+            await _history_cases(app, upstream_state, len(requests[0]["messages"]) - 1,
+                                 approve_fixture_calls, check)
+            await _attachment_case(app, upstream_state, check)
     finally:
         _stop(model_proc)
         _stop(echo_proc)

@@ -1,5 +1,5 @@
 /**
- * 节点外壳：形状描边 + 四向 Handle + 状态类名。
+ * 节点外壳：形状描边 + 有效方向的 Handle + 状态类名。
  *
  * 描边走 SVG，状态走 CSS 变量（`--topo-node-stroke/dash/width`），
  * 这样「颜色 + 线型」两条通道由同一个 `.topo-state-*` 类驱动，不会某天只改了一半。
@@ -22,6 +22,7 @@ export function NodeShell({
   state,
   size,
   handleType,
+  targetSide,
   ariaLabel,
   selected = false,
   children,
@@ -30,6 +31,7 @@ export function NodeShell({
   state: string;
   size: Size;
   handleType: 'source' | 'target';
+  targetSide?: (typeof SIDES)[number];
   ariaLabel: string;
   selected?: boolean;
   children: ReactNode;
@@ -64,7 +66,7 @@ export function NodeShell({
 
       <div className="topo-node-content">{children}</div>
 
-      {SIDES.map((side) => (
+      {(targetSide ? [targetSide] : SIDES).map((side) => (
         <Handle
           key={side}
           id={side}

@@ -2,18 +2,17 @@
 
 [English](DEPLOYMENT.md) | **简体中文**
 
-本文面向在 Linux 服务器上运行 Vade core（`python -m vade`）的运维人员。文中
-每一条命令、路径、键名与默认值都对照过 `dev_gingshan` 上 `0.0.5-alpha` 的代码；
-没有凭空发明的 CLI 参数。凡是“schema 里有、这一版没接线”的东西，正文会直接
-写明，而不是描述一个“应该如此”的行为。
+本指南面向 Linux 上的 Core 主机进程，不代表已上线或所有架构都已验收。示例中的版本、指纹和端点
+是占位值；按目标检出核对 `schema/config.schema.json`、`python -m vade --help`、发行说明及校验和。
+容器须另读[归档校验、TLS 与存储要求](../deploy/README.md)，不要拿明文回环配置直接绑定容器网桥。
 
 | 项 | 值 |
 |---|---|
-| 发布包 | `vade-core-0.0.5-alpha-linux-{x86_64,aarch64}.tar.gz` |
+| 发布包 | `vade-core-<version>-linux-{x86_64,aarch64}.tar.gz` |
 | Python | 3.11+（CI 与本文实测均为 3.12） |
-| Rust | 1.85+ —— **仅**在需要自行重编 `libvade_protocol.so` 时；发布包已带 |
+| Rust | stable —— **仅**在需要自行重编 `libvade_protocol.so` 时；发布包已带 |
 | init | systemd（样例见 `deploy/systemd/`） |
-| 监听 1 | 数据面 `127.0.0.1:8443` —— `/healthz`、`/ui/session`、`/ws`、`/ui/blob*` |
+| 监听 1 | 数据面 `127.0.0.1:8443` —— `/healthz`、`/readyz`、`/ui/session`、`/ws`、`/ui/blob*` |
 | 监听 2 | 管理面 `127.0.0.1:8444` —— `/admin/*`、`/login` |
 | 状态 | 每进程一个 `data_dir`，由 `data/core.lock` 独占 |
 
@@ -21,14 +20,11 @@
 
 1. **两个面是两个监听、两套信任模型。** 数据面从不提供 `/admin`（故意回 `404`
    而不是 `403`）。管理面默认只听回环，且其 `Host` 白名单由
-   `[core].admin_host` 生成 —— 想用反代指向它之前，先读 §10.3。
+   `[core].admin_host` 生成 —— 想用反代指向它之前，先读 §11.3。
 2. **浏览器会话是 `Secure` cookie。** `POST /ui/session` 恒定下发
    `__Host-ac_ui=…; Secure`。明文 HTTP 下真实浏览器会直接丢弃，所以生产环境
    必须在某处有 TLS（反代或 core 自身），除非你只在 `http://127.0.0.1` 上用。
 
-> 版本说明：本文按 `0.0.5-alpha` 的代码写成，键名与默认值以
-> `schema/config.schema.json` 为准；升级后若 schema 有增删，以新版本的
-> schema 与实际代码为准。
 
 ---
 
@@ -36,7 +32,7 @@
 
 | 进程 | 默认端口 | 协议 | 提供 |
 |---|---|---|---|
-| core 数据面 | 8443 | HTTP + WebSocket | `/healthz`、`POST/DELETE /ui/session`、`/ws`、`/ui/blob*` |
+| core 数据面 | 8443 | HTTP + WebSocket | `/healthz`、`/readyz`、`POST/DELETE /ui/session`、`/ws`、`/ui/blob*` |
 | core 管理面 | 8444 | HTTP（回环）或 HTTPS | `/admin/setup`、`/admin/bind`、`/admin/api/*`、`/login` |
 | 模块 | 只出站 | `ws://` / `wss://` 连 8443 | 连上来、声明 manifest、处理 RPC |
 | 客户端 | 只出站 | `wss://…/ws` | 配对一次后 attach |
@@ -46,7 +42,7 @@
 core，第二个会以 `another core is already running with data dir … (held:
 …/core.lock)` 拒绝启动。
 
-最小可用配置只有三个键，其余都有 schema 默认值。
+首次部署请先配置持久化目录和模型路由，按 §10 用服务身份运行生产预检。
 
 ---
 
@@ -59,7 +55,7 @@ core，第二个会以 `another core is already running with data dir … (held:
 | 内存 | 1 GiB | Argon2id 每次 64 MiB；SQLite 页缓存；WS 缓冲 |
 | 磁盘 | 程序 + venv 约 250 MiB，另加数据 | blob 默认配额 **每设备** 2 GiB |
 | 端口 | 回环 8443/8444，或反代只开 443 | 8444 绝不对外 |
-| 时间 | NTP 同步 | 配对码、setup token 都是时间敏感 |
+| 时间 | NTP 同步 | 配对码有时限，未初始化的默认令牌重启会轮换 |
 
 精简镜像上补齐 wheel 所需的系统包：
 
@@ -69,31 +65,32 @@ sudo apt-get install -y python3 python3-venv python3-pip curl ca-certificates ta
 ```
 
 `cryptography`、`argon2-cffi`、`uvicorn`、`starlette`、`httpx` 都有 manylinux
-wheel，正常安装不需要编译器。只有重编协议绑定时才需要 Rust 1.85+：
+wheel，正常安装不需要编译器。只有重编协议绑定时才需要 Rust stable（1.89 或更高）：
 
 ```bash
 cd protocol/core
-cargo build --release --features uniffi --lib
+cargo build --locked --release --features uniffi-runtime --lib
 cp target/release/libvade_protocol.so python/
 ```
 
 ---
 
-## 3. 从 0.0.2 发布包安装
+## 3. 从匹配版本的 Linux 发布包安装
 
 ### 3.1 下载与校验
 
 ```bash
-VADE_VERSION=0.0.5-alpha
+set -eu
+: "${VADE_VERSION:?set the exact published version without the leading v}"
 ARCH=x86_64                     # 或 aarch64
 BASE="https://github.com/lshub2010/Vade/releases/download/v${VADE_VERSION}"
 
 curl -fLO "${BASE}/vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
 curl -fLO "${BASE}/SHA256SUMS"
 
-# SHA256SUMS 覆盖整个 release（core、模块、客户端），
-# --ignore-missing 让你只校验下载了的那个包。
-sha256sum -c SHA256SUMS --ignore-missing
+# 只验证本次下载的目标归档，不能用同目录下的其他文件代替。
+archive="vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
+awk -v name="$archive" '$2 == name || $2 == "./" name' SHA256SUMS | sha256sum -c -
 ```
 
 不要跳过校验：包里是 core 进程内加载的原生库。
@@ -113,12 +110,12 @@ sudo -u vade "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}/install
 sudo ln -sfn "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}" /opt/vade/current
 ```
 
-`install.sh` 结束时会打印启动命令：
+`install.sh` 从 pip 配置的软件源安装依赖，结束时打印帮助命令，不会启动 Core：
 
 ```text
-Installed. Start with:
-  PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --config core.toml
-Copy deploy/core.toml.example to core.toml and edit it first.
+Python environment installed; Core has not started.
+  PYTHONPATH="core:protocol/core/python" .venv/bin/python -m vade --help
+Review README.md or README.zh-CN.md before choosing a model and starting Core.
 ```
 
 ### 3.3 目录内容
@@ -132,7 +129,7 @@ Copy deploy/core.toml.example to core.toml and edit it first.
 ├── sdk/python/                # 模块侧 SDK
 ├── admin-ui/dist/             # 预构建管理页，挂载在 /login 与 /assets（见 §7.4）
 ├── deploy/                    # 本文附带的样例
-├── docs/                      # DEPLOYMENT(+zh-CN)、PAIRING
+├── docs/                      # DEPLOYMENT(+zh-CN)、PAIRING、QUICKSTART
 ├── requirements.txt
 └── install.sh
 ```
@@ -191,7 +188,7 @@ data_dir   = "/var/lib/vade/data"
 log_level  = "info"
 
 # TLS：由前置的 Caddy/Nginx 终止时，这两个键都别写。
-# 只写其中一个不会报错，而是静默退回明文（见 §6.3）。
+# 只写其中一个会拒绝启动（见 §6.3）。
 # [tls]
 # cert = "/etc/vade/tls/server.crt"
 # key  = "/etc/vade/tls/server.key"
@@ -208,13 +205,13 @@ api_key_env = "VADE_LLM_API_KEY"             # 环境变量“名字”，不是
 | 键 | 默认 | 生效方式 | 含义 |
 |---|---|---|---|
 | `core.listen` | `127.0.0.1:8443` | 重启 | 数据面绑定。模式 `^[^:]+:[0-9]{1,5}$`，**不支持 IPv6 字面量** |
-| `core.admin_host` | `127.0.0.1:8444` | 重启 | 管理面绑定，**同时**是它接受的 `Host`/`Origin`（§10.3） |
+| `core.admin_host` | `127.0.0.1:8444` | 重启 | 管理面绑定，**同时**是它接受的 `Host`/`Origin`（§11.3） |
 | `core.data_dir` | `./data` | 重启 | 状态目录，相对**进程工作目录**解析，不是相对本文件 |
 | `core.log_level` | `info` | 热 | `debug`/`info`/`warning`/`error`，stdout 输出 JSON 行 |
 | `tls.cert` / `tls.key` | 未设 | 重启 | PEM 路径。要么都写、要么都不写；写了就必须存在 |
 | `tls.spki_pin` | 未设 | 重启 | schema 接受，本版**未消费** |
 | `tls.san` | `[]` | 重启 | schema 接受，本版**未消费**（不生成证书，见 §6.4） |
-| `server.ui_origins` | `[]` | 重启 | `/ui/session` 的精确 CORS 白名单；`*` 加载期即拒 |
+| `server.ui_origins` | `[]` | 重启 | UI 会话 CORS 及浏览器附件请求的精确来源名单；附件请求的 `Origin` 不在名单中则返回 403；加载时拒绝 `*` |
 | `server.listen_hosts` | `["127.0.0.1","localhost"]` | 重启 | 只用于校验 `ui_origins` 的 host；host 不在表里则启动失败 |
 | `audit.retention_days` | `30` | 重启 | 超过天数的日表会被删除；`< 1` 拒绝启动 |
 | `audit.path` | `data/audit.sqlite3` | 重启 | 字面默认值表示“用 `<data_dir>/audit/audit.db`” |
@@ -223,7 +220,7 @@ api_key_env = "VADE_LLM_API_KEY"             # 环境变量“名字”，不是
 | `llm.provider` | `openai_compatible` | 重启 | `openai_compatible` / `module` / `mock` |
 | `llm.base_url` | `""` | 重启 | 端点根，**含** `/v1` |
 | `llm.model` | `""` | 热 | 默认模型名 |
-| `llm.api_key_env` | `""` → `VADE_LLM_API_KEY` | 重启 | 存放密钥的环境变量名 |
+| `llm.api_key_env` | `""` | 重启 | 密钥环境变量名。留空时，模型发现与对话请求均不带密钥 |
 | `llm.default_model` | `""` | 热 | 会话未选模型时的全局 `<provider>/<model>` |
 | `llm.model_module` | `""` | 重启 | `provider="module"` 时限定单个模块 |
 | `llm.fallback_to_builtin` | `true` | 重启 | 模块离线时回落内置适配器 |
@@ -261,13 +258,18 @@ VADE_SERVER__UI_ORIGINS='["https://vade.example.com"]'
 优先级：**CLI > 环境变量 > `<data_dir>/config.overrides.json` > `core.toml` >
 默认值**。管理页只写 `config.overrides.json`，永不回写你的 `core.toml`。
 
-### 5.5 两个加载陷阱
+**更改默认模型：** 在已获写权限的管理面打开「设置 → 默认模型与运行策略」，
+选中当前内核提供的完整模型 ID 并确认。没有为会话单独选择模型时，下一轮使用
+新默认；选择「按模型优先级自动选择」会把 `llm.default_model` 设为空字符串。
+浏览器、环境变量或 CLI 覆盖时仅可查看。遇到冲突请刷新并核对，不要直接重试。
 
-* `--config` 指向**不存在的文件不会报错**：toml 被跳过，core 用默认值启动
-  （`127.0.0.1:8443`、`./data`）。端口对不上时先看
-  `vade: listeners up — data ws://…` 这行，或 `systemctl show -p ExecStart`。
-* `data_dir` 相对**工作目录**。永远写绝对路径，否则状态落在 systemd 启动时
-  所在的位置。
+### 5.5 启动前确认路径
+
+* 显式传入的 `--config` 必须存在，服务账户必须能读取和解析它。预检或启动失败时，
+  对照 `systemctl show -p ExecStart vade-core` 检查绝对路径与文件权限。
+* `--production` 和 `--check-config` 都要求指定配置文件。生产模式还要求
+  `core.data_dir` 为绝对路径，避免启动目录变化导致服务打开另一份数据。
+* 若实际端口与配置不同，请检查 `--bind`、`--admin-bind` 和环境变量覆盖。
 
 ---
 
@@ -279,7 +281,7 @@ VADE_SERVER__UI_ORIGINS='["https://vade.example.com"]'
 |---|---|---|
 | 反代终止 TLS | core 只听 `127.0.0.1`，不配 `[tls]` | 推荐：证书、续期、HSTS 都交给 Caddy/Nginx |
 | core 终止 TLS | `[tls].cert` + `[tls].key`，两个面共用 | 没有反代，或管理面绑到内网地址 |
-| 只用回环 | 不配 `[tls]`、不上反代 | 开发；浏览器把 `http://127.0.0.1` 当安全上下文，`Secure` cookie 可用 |
+| 只用回环 | 不配 `[tls]`、不上反代 | 仅用于本机开发；浏览器 Cookie 验收请使用受信 HTTPS |
 
 两个面共用同一份证书，没有“按面分别配 TLS”的开关。
 
@@ -302,9 +304,13 @@ cert = "/etc/vade/tls/server.crt"
 key  = "/etc/vade/tls/server.key"
 ```
 
-* 两个键必须同时存在。只配 `cert` 或只配 `key` 的结果是**明文**，不是报错
-  —— 代码只在两者都真值时才走 TLS 分支。
-* 配了但文件不存在：启动失败，`configured TLS file … does not exist`。
+* **升级前检查**：只要数据面或管理面绑定非回环地址，就必须同时提供两个路径。
+  通配地址、局域网地址、域名均适用，反代或开发模式不豁免。若由同机反代
+  终止 TLS，请将两面都绑到 `127.0.0.1`，并同时省略两个键。数据面将
+  `localhost` 固定为 `127.0.0.1`，不交给 DNS 解析。
+* 只提供一项或填空字符串，即使在回环上也拒绝启动。创建数据目录或启动监听前，
+  Core 校验 PEM 证书链能否加载、叶证书有效期和服务端用途、未加密私钥是否匹配。
+  客户端仍须校验信任链或固定指纹、核对主机名。失败后应修正配置，不提供明文绕过。
 * 开了 TLS 后数据面是 `https`/`wss`，启动横幅里的管理面也会打成 `https://…`。
 * 管理面绑非回环地址**必须**有证书：
   `refusing to start the admin plane on non-loopback host … without TLS`。
@@ -317,12 +323,23 @@ python -m vade --print-tls-fingerprint          # 用配置里的 [tls].cert
 python -m vade admin print-tls-fingerprint --cert /etc/vade/tls/server.crt
 ```
 
+管理面直连且使用自签叶证书时，解锁后的原生管理邀请会带上该证书的
+`tls=`，不是 Noise 密钥或颁发机构的指纹。请通过可信途径用上面的命令核对，
+另行核对 Core 身份指纹 `fp` 和管理地址、端口。管理地址必须在证书 SAN
+范围内且设备可达，不要自行把邀请中的通配地址或仅服务器可达的回环地址
+改写成其他主机。CA 签发的证书仍需系统信任。此邀请不改变浏览器或数据面的信任。
+
+**进程保护**：Linux 版在加载私钥前对当前进程设置 `PR_SET_DUMPABLE=0` 并回读确认。
+若沙箱禁止该操作，Core 会拒绝启动。普通调试器附加也可能受限。macOS 版将当前
+进程的 `RLIMIT_CORE` 软限制设为 0 并回读，明确提示该替代措施不涵盖系统崩溃报告。
+其余平台返回 `UNSUPPORTED`。以上都不改主机全局配置，也不代表已验证内存清零、
+交换区保护或应用层脱敏。
+
 ### 6.4 不会自动生成自签证书
 
 `schema/config.schema.json` 写着 “null = auto-generated self-signed”，
 `vade.identity.tls.ensure_certificates()` 也确实实现了生成逻辑 —— 但
-**`python -m vade` 从不调用它**。`[tls]` 留空时 core 就是明文 HTTP，横幅里
-打的是 `http://` 管理面地址。请把证书当成你自己的事：
+**`python -m vade` 从不调用它**。`[tls]` 留空时，仅在两个面都绑定回环地址时允许明文 HTTP。请把证书当成你自己的事：
 
 ```bash
 # 内部 CA 或公网 CA 都行；core 只读 PEM 文件
@@ -353,7 +370,7 @@ sudo chmod 0640 /etc/vade/tls/server.key
 
 ```text
 setup_token=acs_9f3c… setup_path=/var/lib/vade/data/setup.token
-vade: first-run admin setup — open http://127.0.0.1:8444/admin/setup. A loopback request is already authorised; a remote browser needs the full token from the file above (`python -m vade admin print-setup-token`). The token rotates on every restart until setup completes.
+vade: first-run admin setup — open http://127.0.0.1:8444/#/setup in the bundled UI. JSON API: http://127.0.0.1:8444/admin/setup. A loopback request is already authorised; a remote browser needs the full token from the file above (`python -m vade admin print-setup-token`). The token rotates on every restart until setup completes.
 ```
 
 运维上要记住：
@@ -373,10 +390,14 @@ vade: first-run admin setup — open http://127.0.0.1:8444/admin/setup. A loopba
 sudo systemctl stop vade-core
 
 # 至少 12 字符、不在弱口令表、不同字符超过 3 个
-printf '%s\n' 'correct horse battery staple 9' \
+sudo -v
+read -r -s -p 'New admin password: ' VADE_INIT_PASSWORD
+printf '\n'
+printf '%s\n' "$VADE_INIT_PASSWORD" \
   | sudo -u vade env PYTHONPATH=/opt/vade/current/core:/opt/vade/current/protocol/core/python \
       /opt/vade/current/.venv/bin/python -m vade admin init \
       --password-stdin --data-dir /var/lib/vade/data
+unset VADE_INIT_PASSWORD
 
 sudo systemctl start vade-core
 ```
@@ -394,9 +415,10 @@ curl -s http://127.0.0.1:8444/admin/setup
 #  "bind_url":"vade://bind?h=127.0.0.1:8444&fp=<fp8>&t=<ticket>&v=1",
 #  "fp8":"<fp8>","expires_at":1795441520}
 
-curl -s -X POST http://127.0.0.1:8444/admin/setup \
+python3 -c 'import getpass, json; print(json.dumps({"password": getpass.getpass()}))' | \
+  curl -fsS -X POST http://127.0.0.1:8444/admin/setup \
   -H 'content-type: application/json' \
-  -d '{"password":"correct horse battery staple 9"}'
+  --data-binary @-
 # 200，空响应体；写 admin.json、删 setup.token
 ```
 
@@ -423,7 +445,7 @@ curl -s -X POST http://<管理面地址>:8444/admin/setup/unlock \
 ```
 
 解锁失败与配对码共用账本：同一 IP 5 分钟错 5 次 → `ADMIN_LOCKED`。但注意
-§10.3：管理面绑非回环必须配 TLS，而在本版把 `/admin` 放到公网域名反代后面
+§11.3：管理面绑非回环必须配 TLS，而在本版把 `/admin` 放到公网域名反代后面
 是不支持的。
 
 ### 7.4 发布包里的管理页
@@ -444,10 +466,11 @@ curl -s -X POST http://<管理面地址>:8444/admin/setup/unlock \
 
 `admin-ui/dist/index.html` 存在时，`create_admin_app` 会通过
 `vade.admin.static.mount_static` 挂载 `/assets`，所以发布包在 `/login` 提供可用
-的 SPA。初始化向导本身仍是 JSON（`GET /admin/setup`）；界面不可达时用本机 CLI
+的 SPA。首次配置在浏览器打开管理面根路径加 `#/setup`，如 `https://127.0.0.1:8444/#/setup`。
+向导使用的接口 `GET /admin/setup` 返回 JSON，不是网页。界面不可达时用本机 CLI
 （§7.5）恢复。
 
-源码树如果从未跑过 `npm run build`，就没有 `admin-ui/dist`，此时
+若所选代码或包不含 `admin-ui/dist`，此时
 `static_dist` 为 `None`，`/login` 退回 JSON discovery
 （`{"login":"POST /admin/api/login","setup_required":…}`）。裁剪掉该目录的
 安装也是同样表现。
@@ -471,61 +494,38 @@ curl -s -X POST http://<管理面地址>:8444/admin/setup/unlock \
 
 ## 8. 客户端配对
 
-### 8.1 启动横幅
+### 8.1 获取一次性浏览器码
 
-每次启动、且**两个** socket 都绑定成功后，core 铸一个一次性浏览器码，
-往 **stdout** 打两行：
+生产模式和随附的 systemd 服务都关闭启动配对码。由已授权的管理员设备向
+`POST /admin/api/invites` 提交 `{"purpose":"browser","ttl":180}`，私下把一次性码
+交给用户。过期或已兑换时重新签发，服务可以持续运行。浏览器只读会话不能签发。
 
-```text
-pair_code=幕峡-DVN25E purpose=browser expires_in=600s
-vade: first-run pairing — enter this code in the app/browser (it redeems via POST /ui/session). Single-use, expires in 600s; restart the core for a fresh one. Pass --no-pair-banner to hide this.
-```
-
-* 横幅的 `purpose` 恒为 `browser`；`expires_in` 单位是秒（600）。
-* 码形如 `2 个汉字-6 位 base32`，不进 JSON 日志、不落明文磁盘 ——
-  `pairing.sqlite3` 里只有 `scrypt(normalize(code))`。
-* `--no-pair-banner` 同时关掉“打印”和“铸码”（脚本、测试、以及走别的通道
-  配对的部署）。
-* 用了 `--no-pair-banner`，journald 里就没有可泄露的码；不用的话，这个码在
-  10 分钟内等同于凭据，日志要按凭据对待。
-
-```bash
-sudo journalctl -u vade-core -o cat | grep '^pair_code=' | tail -1
-```
+仅在本机交互试用时，未指定 `--production` 和 `--no-pair-banner` 的 Core 会在
+两个监听器就绪后向标准输出写入 `pair_code=… purpose=browser expires_in=600s`。
+限制终端和历史日志访问，避免复制到工单。详见[配对指南](PAIRING.md)。
 
 ### 8.2 兑换
 
-```bash
-printf '{"pair_code":"%s","client_name":"ops-laptop"}' "$CODE" > body.json
-curl -s -i -X POST https://vade.example.com/ui/session \
-  -H 'content-type: application/json' --data-binary @body.json
-```
-
-成功是 `200`，下发 **两个** cookie，响应体 `{"device_id":"ui-…"}`：
-
-```text
-set-cookie: __Host-ac_ui=…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=2592000
-set-cookie: __Host-ac_csrf=…; Path=/; Secure; SameSite=Lax; Max-Age=2592000
-```
-
-会话在服务端活 30 天（`ui_sessions.json`，只存摘要，0600）。同一个码第二次
-兑换回 `CODE_INVALID`，过期回 `CODE_EXPIRED`。同一个码错 5 次即销毁；同一 IP
-5 分钟内错 5 次会被锁。
+在客户端连接界面输入一次性码。`POST /ui/session` 成功后，Core 会设置 `__Host-ac_ui`
+与 `__Host-ac_csrf`。不要把真实码放进 URL、命令历史、共享日志或调试抓包。浏览器在同源
+HTTPS 上保存并发送 Cookie，WebSocket 使用 `/ws`。会话服务端保存摘要，当前有效期 30 天；
+一次性码已使用或过期就要换新码，不要反复重试。
 
 ### 8.3 客户端配置
 
-桌面 / WebAssembly 客户端读环境变量：
+- **桌面**：使用连接页。远程地址须用受信 HTTPS；本机纯 HTTP 测试请显式填写
+  `http://127.0.0.1:8443`。此处的「本机」指客户端所在设备。
+- **Android**：在应用内输入地址与码。启动器不会根据外部传入的 Intent 参数切换服务器。
+- **Web**：将单独构建的 Web 站点与数据面的 `/ui/*`、`/ws` 放在同一个可信
+  Origin（协议、主机、端口全相同），保留原始 Host、Origin 与 WebSocket 升级。
+  即使 `server.ui_origins = []` 时能配对，同一个反代后的浏览器上传附件时，
+  只要请求的 `Origin` 不在名单内，仍会收到 403 `ORIGIN_MISMATCH`。
+  要启用 Web 附件，请将 `server.ui_origins` 设为实际使用的可信 HTTPS 来源
+  （如 `["https://vade.example.com:9443"]`；默认 443 端口应省略，不写路径和末尾斜杠），
+  在 `server.listen_hosts` 中列入主机名（如 `vade.example.com`，不写端口），再重启 Core。
+  这不能替代同源路由，也不会配置独立的管理前端。
 
-```bash
-VADE_SOURCE=real VADE_HOST=vade.example.com VADE_PORT=443 \
-VADE_PAIR_CODE='幕峡-DVN25E' ./vade-ui
-```
-
-Android 读 intent extras：`source`、`host`、`port`、`pair_code`（裸键，没有
-`vade.` 前缀）。细节与“三端仍无配对输入框”的现状见 [`PAIRING.md`](PAIRING.md)。
-
-走 443 的 `wss://` 经过你的反代；`wss://vade.example.com:8443` 只有直接暴露
-8443 才成立（不推荐）。
+设备预授权、模块身份和管理绑定是不同路径。详见[配对说明](PAIRING.md)。
 
 ### 8.4 吊销会话
 
@@ -546,10 +546,18 @@ curl -s -i -X DELETE https://vade.example.com/ui/session \
 
 ### 9.1 安装
 
+每个模块独立建仓、独立服务和虚拟环境。以下以 echo 为例。准备恰好一个匹配的官方 SDK wheel 和
+一个模块 wheel（文件名以实际构建为准），并核对来源和散列。联机需要 SDK 的 `core` 额外依赖和
+同版本 Linux C-01 绑定。本例将 wheel 放在当前目录；安装依赖时还需要有可信的软件源。
+不要直接复用 Core 的虚拟环境，不要把工作目录或密钥共享给其他模块。
+
 ```bash
 sudo install -d -m 0755 /srv/vade-modules/echo
 sudo python3 -m venv /srv/vade-modules/echo/venv
-sudo /srv/vade-modules/echo/venv/bin/pip install ./vade_module_echo-0.0.2-py3-none-any.whl
+sudo /srv/vade-modules/echo/venv/bin/python -m pip install \
+  ./vade_sdk-*.whl ./echo_module-*.whl 'vade-sdk[core]'
+sudo /srv/vade-modules/echo/venv/bin/python -m pip check
+sudo -u vade /srv/vade-modules/echo/venv/bin/python -m echo_module --check
 ```
 
 ### 9.2 生成模块密钥并读出公钥
@@ -559,34 +567,43 @@ SDK 读 `MODULE_KEY_PATH`（默认 `data/module.key`）：64 个 hex 字符（32
 
 ```bash
 sudo install -d -m 0700 -o vade -g vade /srv/vade-modules/echo/data
-sudo -u vade sh -c 'openssl rand -hex 32 > /srv/vade-modules/echo/data/module.key'
-sudo chmod 0600 /srv/vade-modules/echo/data/module.key
-
-# 公钥与 fp8，公式与 core 完全一致：sha256(pub)[:16]
 sudo -u vade /srv/vade-modules/echo/venv/bin/python - <<'EOF'
-import hashlib, pathlib
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-seed = bytes.fromhex(pathlib.Path("data/module.key").read_text().strip())
-pub = X25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
-    serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-print("public_key:", pub.hex())
-print("fp8:", hashlib.sha256(pub).hexdigest()[:16])
+from vade_sdk.transport import fingerprint_of, load_or_create_key
+_, public_key = load_or_create_key("/srv/vade-modules/echo/data/module.key")
+print("public_key:", public_key.hex())
+print("fp8:", fingerprint_of(public_key))
 EOF
 ```
 
-### 9.3 加入白名单（当前只能手工）
+### 9.3 登记模块身份
 
-**模块配对码还没打通。** `POST /admin/api/invites
-{"purpose":"module","module_id":"com.example.echo"}` 会铸码并返回
-`vade://pair?…`，但 SDK 用 `--pair-code` 会以 `UNSUPPORTED` 退出
-（“core only accepts IK responders today”），而 core 的监听端也只构造 IK
-responder。`vade admin trust-key` 加的是**设备**公钥，不是模块的。可用路径
-只有手工白名单。
+**已有部署。** 原始 `v0.2.0-beta.1` SDK 不支持 `--pair-code` 首次接入。使用旧 SDK、
+对端未支持新协议，或已有预置密钥时，按本节后面的手工白名单流程核对。邀请码不授权替换已登记身份。
+
+**可选首次接入（RFC-0023 候选）。** 需要 Core 和 SDK 两端都已实现。只用于新增的**业务模块**，
+不是客户端设备注册、浏览器配对或管理员绑定。
+
+1. 由有写权限的管理员通过 `POST /admin/api/invites` 创建一次性邀请，例如
+   `{"purpose":"module","module_id":"com.example.echo","ttl":180}`。模块 ID 必须与清单一致；
+   每个 ID 同一时间最多有一份有效邀请，期限最长 180 秒。过期或 Core 重启后请重新签发。
+   不在日志、URL 或截图中保留配对码。
+2. 模块连接**受信的直连 WSS 数据端口**，例如 `wss://core.example.com:8443/ws`。保留 CA 验证与主机名校验；
+   私有 CA 使用 `CORE_TLS_CA_FILE` 指向可信 PEM。证书与 Noise 额外固定值分开配置（§9.4）。
+   反代在外部终止 TLS、再向 Core 转明文 WS 的路径不支持此首次接入。
+3. 为本实例设置独立持久化的 `MODULE_KEY_PATH` 和私有 `VADE_DATA_DIR`。**仅首次启动**通过受保护
+   的进程环境传入 `VADE_PAIR_CODE`。SDK 也可识别 `--pair-code`，不要把真码暴露在进程参数或命令历史里。
+   仍传普通 `--core` 地址，SDK 自动使用隔离的 `/ws/module-pair/v1` 完成首配，再建立新的 IK 连接注册。
+4. 从启动配置移除配对码，保留模块私钥和 `VADE_DATA_DIR/core_pin.json`。已有 pin 或 `CORE_PUBLIC_KEY`
+   不匹配时不得覆盖。单独确认注册成功；中途断开时先核对登记与 pin 状态，不要盲目重发。
+   模块身份不授予 UI、审批或管理权限。
+
+**手工白名单路径。** `vade admin trust-key` 登记的是管理设备，不是模块。
+更改白名单前先核对公钥，保留所有其他登记项。
 
 模块要钉的 core 公钥：
 
 ```bash
+sudo -u vade test -f /var/lib/vade/data/core.key && \
 sudo -u vade env PYTHONPATH=/opt/vade/current/core:/opt/vade/current/protocol/core/python \
   /opt/vade/current/.venv/bin/python -c \
   "from vade.identity import load_or_create; print(load_or_create('/var/lib/vade/data').public_key_hex)"
@@ -610,7 +627,7 @@ sudo -u vade env PYTHONPATH=/opt/vade/current/core:/opt/vade/current/protocol/co
 }
 ```
 
-`fingerprint` 必须等于 `sha256(bytes.fromhex(public_key))[:16]`，否则加载时
+`fingerprint` 必须等于 `hashlib.sha256(bytes.fromhex(public_key)).hexdigest()[:16]`，否则加载时
 整条被丢弃（fail closed），`candidate_keys()` 永远认证不了它。模块侧
 `instance_id` 默认 `main`（`--instance-id` / `VADE_INSTANCE_ID`）。改完重启
 core。
@@ -619,19 +636,22 @@ core。
 
 ```bash
 sudo -u vade env \
+  PYTHONPATH=/opt/vade/current/protocol/core/python \
   MODULE_KEY_PATH=/srv/vade-modules/echo/data/module.key \
   VADE_DATA_DIR=/srv/vade-modules/echo/data \
-  CORE_PUBLIC_KEY=<9.3 里的 64 位 hex> \
+  CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?set verified Core Noise public key}" \
   /srv/vade-modules/echo/venv/bin/python -m echo_module \
   --core ws://127.0.0.1:8443
 ```
 
 * `--core` 也读 `VADE_CORE_URL`；只有 core 在回环上是明文时才用 `ws://`，
   否则 `wss://vade.example.com`。
-* `wss://` + 自签证书时，把 `CORE_FINGERPRINT` 设为**证书 DER** 的 SHA-256
-  前缀：`openssl x509 -in server.crt -outform DER | sha256sum | cut -c1-16`。
-  这与 `--print-tls-fingerprint` 打的 SPKI pin 是**不同的值**，SDK 比的是
-  证书 DER。
+* 使用与该检出匹配的 SDK，`wss://` 验证系统信任链和主机名。私有 CA 可用
+  `CORE_TLS_CA_FILE` 指向受信 PEM。额外的 `CORE_TLS_FINGERPRINT` 固定证书 DER，
+  `CORE_NOISE_FINGERPRINT` 固定 Noise 静态公钥；建议使用完整的 SHA-256 十六进制值。
+  两者都不是 `--print-tls-fingerprint` 的 SPKI 前缀，也不能替代 `CORE_PUBLIC_KEY`。
+  老版本变量语义可能不同，先检查所装 SDK；不要关闭证书验证。
+
 * 模块日志先打 `module identity loaded`（带指纹），再打 `registered`。断线
   自动重连（0.5 s → 30 s，带抖动，永不放弃）。
 
@@ -643,6 +663,45 @@ sudo -u vade env \
 ---
 
 ## 10. systemd
+
+### 用服务配置预检并接流量
+
+只在包含下列选项的版本中执行。先核对包的校验和，按 §3–5 准备独立服务账号、配置、密钥和持久目录。停止写入并备份同一时点的配置、数据及模块状态。使用新目录安装，保留上一版本。
+
+首次打开旧会话库时，Core 自动添加可空的 `messages.tool_calls` 列。新消息会保存工具调用 ID、函数名和原始参数，方便后续对话与重启后配对。参数可能含敏感内容，请限制数据库和备份的访问权限。旧记录缺少调用信息时，Core 在模型请求中略去无法配对的工具记录，保留界面历史，不重放工具。
+
+Linux x86-64、glibc 2.34+、CPython 3.12 可在同平台联网机上用已核验归档中的锁文件准备依赖。将整个 wheel 目录带到目标机。离线模式只从绝对路径取包，校验所有哈希，并拒绝复用旧虚拟环境。
+
+```bash
+python3.12 -m pip download --require-hashes --only-binary=:all: \
+  -r deploy/local-cp312-x64.txt -d /tmp/vade-wheels
+# 在目标机的新归档目录中，确认 python3 指向 CPython 3.12
+./install.sh --offline /srv/vade-wheels
+```
+
+在与服务相同的用户和环境下运行以下命令。systemd 样例已通过 `ExecStartPre` 加载服务环境后自动执行。交互式 shell 不会自动读取 `EnvironmentFile`。
+
+```bash
+export PYTHONPATH="$PWD/core:$PWD/protocol/core/python"
+.venv/bin/python -m vade --config /etc/vade/core.toml --production --check-config
+```
+
+预检成功退出码为 0。它读取生效配置、校验监听地址、进程保护和已配置的证书与私钥，不绑定端口、不建库、不轮换令牌。端口占用、远程管理员的设备登记及真实模型可用性仍需启动后验证。显式指定的配置缺失或无法解析时，启动直接失败。
+
+- 管理面使用 `localhost` 时可能同时监听 `127.0.0.1` 与 `::1`。若数据面也在其中一个地址或相应通配地址上监听，请给管理面指定不同端口。预检发现重叠时返回 2。
+- `--production` 开启严格组件检查，要求绝对数据目录、关闭 `dev.allow_all`，禁用模拟模型和启动配对码，拒绝打印初始化令牌。
+- 使用内置模型或允许回退时，配置 HTTPS 地址、模型名及所需的密钥环境变量。地址不能含账号、查询或片段。环境变量名为空表示无凭据上游。纯模块模式设 `provider = "module"`、`fallback_to_builtin = false`，模型可在 Core 启动后注册。
+- 需要浏览器码时，由已授权的管理员设备通过 `POST /admin/api/invites` 显式请求 `{"purpose":"browser","ttl":180}`，通过私密渠道交付。浏览器只读会话无此权限。
+
+按 §10 启动后先查存活和就绪。下面适用于回环 HTTP，Core 直接终止 TLS 时使用匹配证书 SAN 的 HTTPS 地址和可信 CA。
+
+```bash
+curl --fail --silent --show-error http://127.0.0.1:8443/healthz
+curl --fail --silent --show-error http://127.0.0.1:8443/readyz
+```
+
+`/readyz` 在监听器全部启动且接受请求时返回 200，未就绪或停止接流量时返回 503，停服后连接会关闭。它不调用外部模型。用配套客户端完成配对、发送普通消息、确认高风险操作被拒时未执行，再切换生产流量。任一步失败就停止新进程，按备份章节恢复上一版本及同一时点的状态，重新验收后再开放入口。
+
 
 把 [`deploy/systemd/vade-core.service`](../deploy/systemd/vade-core.service)
 拷到 `/etc/systemd/system/vade-core.service`，然后：
@@ -659,7 +718,7 @@ unit 的假设：
 * `User=vade`、`Group=vade`、`WorkingDirectory=/opt/vade/current`；
 * `EnvironmentFile=-/etc/vade/vade.env`（可缺，故有 `-`）；
 * `PYTHONPATH` 用绝对路径指向 `core` 与 `protocol/core/python`；
-* `ExecStart=… -m vade --config /etc/vade/core.toml --strict`；
+* `ExecStart=… -m vade --config /etc/vade/core.toml --production --strict --no-pair-banner`；
 * `UMask=0077`、`StateDirectory=vade`（0700）、`ProtectSystem=strict`、
   `ProtectHome=true`、`PrivateTmp=true`、`NoNewPrivileges=true`；
 * `Restart=on-failure`、`RestartSec=3`、`TimeoutStopSec=30`。
@@ -675,7 +734,7 @@ unit 的假设：
 
 ## 11. 反向代理
 
-只发布**数据面**。管理面留在回环，用 SSH 隧道访问（§10.3）。
+只发布**数据面**。管理面留在回环，见 §11.3。
 
 ### 11.1 Caddy
 
@@ -737,20 +796,14 @@ server {
 `AdminConfig.allowed_hosts` 由 `[core].admin_host` 加 `127.0.0.1:8444`、
 `localhost:8444` 组成；schema 里**没有 `[admin]` 段**，`admin.allowed_hosts`
 也设不了。任何 `/admin` 请求，只要 `Host` 不在这个集合里就是
-`403 ORIGIN_MISMATCH`；`Origin` 不是 `http(s)://<admin_host>` 同样被拒。所以
-把它绑在 `127.0.0.1` 上开隧道：
+`403 ORIGIN_MISMATCH`；`Origin` 不是 `http(s)://<admin_host>` 同样被拒。建议保留默认回环绑定，并从同一主机访问，详见 §7。
 
-```bash
-ssh -N -L 8444:127.0.0.1:8444 ops@vade.example.com
-# 然后开 http://127.0.0.1:8444/login（本版实际提供什么见 §7.4）
-```
+若要从受信内网设备直接访问，须选择该主机的专用管理地址，为该地址配置可验证的 TLS 证书和
+密钥，并配置防火墙及适当的初始化凭据或已绑定设备。URL、Host 与 Origin 必须匹配，不要公开管理端口。
 
-确实需要不走 SSH 的远程访问时：把 `admin_host` 设成该主机的一个地址
-（如 `192.0.2.10:8444`），配 `[tls].cert`/`[tls].key`（非回环管理面强制），
-防火墙只放可信网段，浏览器访问 `https://192.0.2.10:8444` —— 此时
-`Host`/`Origin` 才对得上。在它前面套一层按域名分发的 vhost 是不行的。
-
-`--admin-allow-cidr` 只是 argparse 接受了参数，本版**没有实施**。
+当前源码的 `--admin-allow-cidr` 可重复指定，也接受逗号分隔的规范网络；只限制管理面的
+**直接连接来源**。不得把转发头当作真实客户端身份。代理后的最终用户限制须在代理层实施。
+较老版本可能只解析参数而不执行；务必先核实已安装版本。它不能替代 TLS、鉴权或防火墙。
 
 ### 11.4 反代带来的副作用
 
@@ -765,36 +818,102 @@ ssh -N -L 8444:127.0.0.1:8444 ops@vade.example.com
 
 ## 12. 健康检查
 
+以下命令只适用于明文回环主机。配置 Core TLS 时改用 HTTPS 并核验证书，容器见[独立探活说明](../deploy/README.md)。
+
 | 检查 | 命令 | 期望 |
 |---|---|---|
-| 数据面 | `curl -fsS http://127.0.0.1:8443/healthz` | `{"ok": true, "version": "0.1.0", "policy_mode": "default"}` |
+| 数据面 | `curl -fsS http://127.0.0.1:8443/healthz` | `{"ok": true, "version": "<build-version>", "policy_mode": "default"}` |
 | 管理面 | `curl -fsS http://127.0.0.1:8444/admin/api/health` | `{"ok":true,"version":"1.0.0","e2e_enabled":false,"audit":{…}}` |
 | 端口 | `ss -ltnp \| grep -E '8443\|8444'` | 配置地址上的两个监听 |
 | 进程 | `systemctl is-active vade-core` | `active` |
 
 `/healthz` 不需要鉴权，也刻意不返回配置、指纹或模块清单。`version` 取自
-`vade.__version__`（例如 `0.1.0-beta.1`），与发布版本一致。
+`vade.__version__`（例如 `<build-version>`），请与所验构建核对。
 
 `policy_mode` 只有在 `[dev].allow_all = true` 时才是 `allow_all`；生产必须
 保持默认的 `false`。
 
-监控应把“非 200”或“body 里没有 `ok: true`”都判为不健康。没有 `/readyz`，
-也没有 metrics 端点。
+监控应把非 200 或缺少 `ok: true` 判为失败。存活检查用 `/healthz`，流量切换前用
+`/readyz`。停止接流量时可能返回 503，关闭监听器后连接会失败。当前没有 metrics 端点。
+
+### 12.1 一条命令检查本机双端口
+
+在解压目录中执行与监听方式对应的一条。HTTPS 要求证书覆盖 `127.0.0.1`。
+
+```bash
+.venv/bin/python -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json
+.venv/bin/python -I deploy/check_service.py --http-loopback
+```
+
+默认数据端口为 8443，管理端口为 8444，可用 `--data-port`、`--admin-port` 指定。
+容器中在 Core 容器内执行，保持管理端口不对外映射。检查使用固定回环地址，
+不读取管理员密码、不使用代理、不跟随重定向，也不发模型请求。
+退出码 0 表示两路存活、数据面就绪、版本相同、数据面管理健康路由返回 404、
+默认审批策略启用且审计报告已安装、未降级。退出码 1 表示至少一项失败，2 表示
+参数或信任文件有误。此检查无法证明两端属于同一个实例，仍需核对可信身份指纹。
+`audit_incidents_since_start` 为 true 时请查审计日志，为 null 时指标不完整。
+历史异常不触发重启。JSON 仅含检查名、布尔值与空值，不输出路径、响应原文或令牌。
+
+### 12.2 生产容器
+
+Linux x86-64 环境可按[生产 Compose 操作步骤](../deploy/README.md#production-compose-on-linux-x86-64)
+准备审定归档、配套锁文件、离线依赖和外部 TLS 配置。试用配置中的 `mock` 会被生产预检拒绝。
+如使用独立模型模块，在外部 `core.toml` 的 `[llm]` 设 `provider = "module"`、`fallback_to_builtin = false`，
+省略 `model_module` 或留空时自动选择已注册的模型模块，指定 ID 时只选该模块。
+完成模块授权与注册。新部署使用独立的项目名，已有服务升级必须确认复用原项目和数据卷。
+以下示例约定项目名为 `vade-production`。执行前确认 8443 未被试用实例占用，升级前先备份。
+
+请使用支持可选、原样读取 `env_file` 的 Compose。内置模型或回退路径需要凭据时，
+在 `[llm]` 中设 `api_key_env = "VADE_LLM_API_KEY"`，由密钥管理工具将这一项写入仓库外的
+`$VADE_RUNTIME_DIR/core-model.env`，权限设为 0600。按 `变量名=值` 写一行，名称与配置一致，
+不加引号或 `export`。只在宿主机导出变量无效。纯模块或免凭据模式无需此文件。
+不要将密钥放入共享变量文件、构建参数或模块环境。仅用 `config --quiet` 验证，
+完整渲染配置或查看容器环境可能暴露密钥。轮换后先预检，再重建 Core 容器。
+
+```sh
+production() {
+  docker compose -p vade-production -f deploy/docker-compose.yml \
+    -f deploy/docker-compose.production.yml "$@"
+}
+production config --quiet &&
+production build vade-core &&
+production run --rm --no-deps vade-core --config /etc/vade/core.toml --production --check-config &&
+production up -d --no-build --pull never --wait --wait-timeout 90 vade-core &&
+production exec -T vade-core .venv/bin/python -I deploy/check_service.py --ca-file /etc/vade/tls/ca.crt --json
+```
+
+构建会核对归档和依赖摘要。管理口仍仅在容器回环上监听。任一步失败都应停止切流，
+按恢复流程核对状态。就绪检查不调用模型，切流前还要完成实际对话。
+给已有生产栈增配模块时，按[增配模块示例](../deploy/README.md#optional-seven-module-overlay-08-coordinated-pair)
+同时加载基础、生产和模块配置，保持原项目名、归档摘要和运行目录。检查 Core 健康后，
+只构建所选模块并用 `up -d --no-deps` 启动，避免另起或替换 Core。
+
+### 12.3 管理页日常检查
+
+- **节点**显示互斥状态分组，支持按工具名搜索。打开实例控制或确认框时暂停列表自动刷新。
+  事件流不可用时每 30 秒核对一次，页面在后台时停止订阅。手动刷新与筛选可单独操作。
+  只读浏览器可导出采样时间、六项计数和在线工具登记数，不包含机器地址、标签或工具名。
+- **设置 → 配对邀请**仅对已通过设备认证的会话开放。浏览器码用于聊天，签发后仅展示一次，
+  最长 180 秒。离开页面或切到后台会隐藏明文，隐藏不撤销。回到清单可按编号撤销未兑换的码。
+  仅列出升级后从管理面签发的有效邀请。重启后浏览器码可继续管理，模块码需重新签发。
+  升级前需撤销的旧码先在原进程处理。撤销不会关闭已经建立的会话。
+- **设置 → 其他配置**可按配置名和来源查找只读项，检查本机审计的失败、丢失、待恢复及重试计数。
+  远端只报告存活时，不能据此推断审计写入正常。
 
 ---
 
 ## 13. 备份与恢复
 
-状态和配置都要备：
+**停机后制作同一时间点的备份。** 先停止接收新写入，等待在途任务结束。
+停止 Core（使用示例服务时执行 `sudo systemctl stop vade-core`）和所有独立模块，
+确认写入进程均已退出。升级时不要在备份与切换之间重启服务。
 
-```bash
-sudo systemctl stop vade-core
-
-sudo tar --numeric-owner -C / -czf "/var/backups/vade-$(date +%F-%H%M).tar.gz" \
-  var/lib/vade etc/vade
-
-sudo systemctl start vade-core
-```
+用受控的加密备份工具一起保存旧二进制及配套依赖、服务定义、配置、TLS 与密钥材料、
+Core 和每个模块的**完整状态**。除了 `/etc/vade`、`/var/lib/vade`，还要核对实际配置
+的外部卷，包括审计、技能、附件及模块目录。排除 Core 临时的 `setup.token`。
+保留属主、权限、SQLite 配套文件和对应的附件原件。另记版本、架构、校验过的
+归档摘要、公钥指纹和备份时间。限制备份访问权限，先在隔离环境中验证可恢复性。
+不要把状态或密钥作为问题反馈附件。
 
 `data_dir` 里是什么（全都是状态）：
 
@@ -813,68 +932,39 @@ sudo systemctl start vade-core
 | `skills/` | 已安装技能 | 丢技能 |
 | `setup.token` | 仅初始化前存在 | **不要恢复**：启动会轮换 |
 
-```bash
-# 恢复
-sudo systemctl stop vade-core
-sudo tar --numeric-owner -C / -xzf /var/backups/vade-YYYY-MM-DD-HHMM.tar.gz
-sudo chown -R vade:vade /var/lib/vade
-sudo systemctl start vade-core
-curl -fsS http://127.0.0.1:8443/healthz
-```
+### 从干净目录恢复
 
-注意：
-
-* 要拿到 WAL 模式下 SQLite 的一致副本，停 core 是唯一可靠办法。不能停时，
-  对每个库用 `sqlite3 <db> ".backup '<out>'"`，`blobs/` 另行复制 —— 不要
-  `cp` 正在写的 WAL 库。
-* 归档要加密：里面有 `core.key`、`admin.json`、设备公钥和全部对话。
-* 在备用机上演练一次恢复。`core.key` 丢了只能把所有东西重新配对。
+1. 停掉所有写入进程。单独保留失败现场，**不要原地覆盖解压**。在隔离环境的空目录
+   恢复同一个已验证的备份点。阻断外部流量、外部凭据使用和自动拉起模块；启动前核对
+   挂载点、属主、权限、TLS 信任和全部生效的数据路径。不要复用旧初始化令牌。
+2. 旧快照可能早于某次撤销。**重连客户端和模块前**，依据当前可信记录，核对已撤销设备、
+   模块授权、会话、配对码和已轮换的凭据；必要时用受支持的方式使旧授权失效并重新配对。
+   如果无法确认当前授权，或无法隔离启动，就维持停机。
+3. 在隔离环境中验证数据完整性和身份，再单独启动配套的 Core。按 §14 检查后再接入
+   已核准的模块与客户端。直接复制运行中的 WAL 数据库，或逐个文件备份，不能证明
+   各数据库与附件之间的状态一致。
 
 ---
 
 ## 14. 升级与回滚
 
-发布包是可重定位的自包含目录，唯一必须活下来的是 `data_dir`。
+**不要让旧 Core 直接打开新版已使用过的数据。** 从 `v0.2.0-beta.1` 升级到
+`v0.8.0-beta` 时，首次启动就可能改变存储。使用模拟模型的本地试用程序不是生产迁移工具。
 
-```bash
-VADE_VERSION=0.0.5-alpha
-ARCH=x86_64
-BASE="https://github.com/lshub2010/Vade/releases/download/v${VADE_VERSION}"
+1. 按 §3.1 对照可信发布校验和核实版本与架构。按 §3.2 在旧目录旁准备新目录和配套依赖，
+   沿用现有服务账户，暂不切换 `current`。核对 `core.toml` 和 `config.overrides.json`
+   的兼容性。未知配置键可能阻止启动，不能靠清空设置解决。
+2. 暂停写入并核实停机备份（§13）。先用可弃用的副本演练，不在唯一副本上试错。
+   切换期间保持隔离，改用已审核的新版本，先启动 Core。
+3. 在实际配置的地址验证 TLS 信任和目标身份。核对数据面 `/healthz` 的版本和审批模式，
+   再确认管理面 `/admin/api/health` 健康。Linux x86_64 旧包 `0.2.0-beta.1` 的
+   **管理面**可能返回 `1.0.0`，这不是它的发行版本。不要跳过证书校验。
+4. 核对设置、已知会话和既有附件。数据面配对和管理授权分开验证。逐一接回匹配版本的
+   模块与客户端，验证实际业务后才恢复正常写入。
 
-# 0) 先备份（§13）
-sudo systemctl stop vade-core
-
-# 1) 下载、校验、解到旧树旁边
-cd /tmp
-curl -fLO "${BASE}/vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
-curl -fLO "${BASE}/SHA256SUMS"
-sha256sum -c SHA256SUMS --ignore-missing
-sudo tar -C /opt/vade/releases -xzf "vade-core-${VADE_VERSION}-linux-${ARCH}.tar.gz"
-sudo chown -R vade:vade "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}"
-sudo -u vade "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}/install.sh"
-
-# 2) 切换并启动
-OLD=$(readlink -f /opt/vade/current)
-sudo ln -sfn "/opt/vade/releases/vade-core-${VADE_VERSION}-linux-${ARCH}" /opt/vade/current
-sudo systemctl start vade-core
-curl -fsS http://127.0.0.1:8443/healthz
-
-# 3) 需要时回滚
-sudo systemctl stop vade-core
-sudo ln -sfn "$OLD" /opt/vade/current
-sudo systemctl start vade-core
-```
-
-注意：
-
-* 升级不会改写 `core.toml`，但**新版本新增的键是安全的，未知键是致命的**
-  —— 如果你用了新版本才有的键，回滚到旧版本会以 `UNKNOWN_CONFIG_KEY`
-  拒绝启动。把旧 `core.toml` 和旧树放在一起。
-* `sessions.db` / `blob.sqlite3` / `audit.db` 没有文档化的迁移框架。若未来版本
-  改了存储，回滚意味着恢复升级前备份，而不是只切符号链接。
-* 管理页写的 `config.overrides.json` 留在 `data_dir` 并在加载时校验，同样
-  适用未知键规则。
-* 旧版本目录留几天再删：磁盘便宜，重新配对不便宜。
+**回退会丢失备份后的变化。** 先再次停写并确认影响。按 §13 同时恢复旧软件、配置、
+Core 状态及全部模块数据。在隔离环境重核授权与身份，重新执行健康和业务检查。
+只切换发布目录的符号链接并不能回退数据。
 
 ---
 
@@ -884,23 +974,25 @@ sudo systemctl start vade-core
 |---|---|---|
 | `No module named vade` | `PYTHONPATH` 少了 `core` | 两个路径都用绝对路径导出 |
 | `protocol core python binding is not importable` | 少了 `protocol/core/python`、架构不符或 `.so` 缺失 | 装对应 `ARCH` 的发布包 |
-| 端口不是配置的端口 | `--config` 指向的文件不存在（被静默跳过） | 看 `vade: listeners up` 这行；用绝对路径 |
+| 配置预检失败 | 配置文件缺失、无权读取或配置无效 | 核对 §5.5，用服务账户复跑 §10 的预检 |
 | `UNKNOWN_CONFIG_KEY: llm.xxx` | 键名拼错或多写 | 只保留 schema 里的键 |
 | `refusing to start the admin plane on non-loopback host` | 远程 `admin_host` 没配 TLS | 配 `[tls].cert`+`key`，或绑回环 |
-| `configured TLS file … does not exist` | 路径错或密钥不可读 | 修路径/权限；两个键都要有 |
+| `refusing to start the data plane` | 非回环 `core.listen` 未配 TLS | 配齐证书和私钥，或让同机反代连接回环地址 |
+| `invalid TLS configuration` | PEM 文件无法加载、证书过期或私钥不匹配 | 检查路径、权限、证书日期和配套未加密私钥 |
+| `cannot verify process core-dump protection` | 进程保护不可用 | 检查系统支持和服务沙箱配置，不提供不安全绕过 |
 | `another core is already running with data dir` | `core.lock` 被占 | 停掉另一个进程；不要删正在持有的锁 |
 | 管理面 `403 ORIGIN_MISMATCH` | `Host`/`Origin` ≠ `core.admin_host` | 用隧道；不要按域名反代 `/admin` |
 | 8443 上访问 `/admin` 得到 `404` | 设计如此 | 用 8444 |
 | 配对后浏览器立刻掉会话 | 明文 HTTP 下的 `Secure` cookie | 上 HTTPS，或用 `http://127.0.0.1` |
 | `POST /ui/session` → `400 pair_code is required` | body 不是合法 UTF-8 JSON（常是中文码被 shell 转码） | 把 body 写成 UTF-8 文件，用 `--data-binary @body.json` |
-| 新码也 `CODE_INVALID` | 已兑换过，或 `--no-pair-banner` 根本没铸 | 重启拿新码 |
+| 兑换返回 `CODE_INVALID` | 配对码过期、用途不符或已使用 | 由授权设备按 §8.1 重新签发浏览器码 |
 | `CODE_EXPIRED` | 超过 600 秒 | 重启拿新码 |
 | 初始化 `ADMIN_LOCKED` | 该 IP 5 分钟内错 5 次 | 等 5 分钟 |
 | 反代后所有人配对都被锁 | 客户端都是 `127.0.0.1`（§11.4） | 等待；不要连续试码 |
 | 模块 `core public key unknown` | 没设 `CORE_PUBLIC_KEY`，也没有 `core_pin.json` | 用 §9.3 的 64 位 hex |
-| 模块 `core only accepts IK responders today` | 用了 `--pair-code` | 去掉；改手工白名单（§9.3） |
+| 模块 `core only accepts IK responders today` | SDK 或 Core 版本较旧 | 去掉配对码；按 §9.3 手工登记 |
 | 模块握手被 1011 关闭 | 白名单池为空/读不出来 | 查 `identity/whitelist.json` 与 fingerprint |
-| 模块 `PERMISSION_DENIED` TLS 指纹不符 | `CORE_FINGERPRINT` 不是证书 DER 前缀 | 用 `openssl x509 … \| sha256sum` 重算 |
+| 模块 `PERMISSION_DENIED` TLS 指纹不符 | 混淆证书与密钥指纹 | 核对证书 DER、Noise 公钥和 CA；禁止跳过证书校验 |
 | 上传被 HTML `413` 挡住 | 反代 `client_max_body_size` 太小 | 调到大于 `attach.max_bytes` |
 | `admin print-setup-token` 说 already initialised | `admin/admin.json` 已存在 | 正常，token 已不再使用 |
 | `admin …` 说 core appears to be running | CLI 拒绝写运行中的 `data_dir` | 先停服务 |
@@ -916,24 +1008,22 @@ sudo systemctl start vade-core
       `whitelist.json` / `admin.json` 0600，unit 里 `UMask=0077`。
 - [ ] `/etc/vade/core.toml` 0640 `root:vade`，没有密钥字面量（加载器会拦，
       但仍要自查）。
-- [ ] LLM 密钥只在 `/etc/vade/vade.env`（0600）或编排器 secret 里；
+- [ ] LLM 密钥只在 `/etc/vade/vade.env`（按 §4 限制访问）或编排器 secret 里；
       `api_key_env` 只写变量名。
 - [ ] 两个面都绑回环，公网只开 443。
 - [ ] TLS 在反代终止且用正式证书，HTTP 跳 HTTPS。
-- [ ] 管理面**不**由反代发布；访问走 SSH 隧道，或绑内网地址 + core TLS +
-      防火墙。
-- [ ] `[dev].allow_all = false`，unit 带 `--strict`。
+- [ ] 管理面**不**由反代发布；保留回环绑定，或在受限内网使用 Core TLS 和防火墙。
+- [ ] `[dev].allow_all = false`，unit 带 `--production`，且预检成功。
 - [ ] 初始化已完成（`admin/admin.json` 存在、`setup.token` 已删），口令 ≥12
       字符且只以 Argon2id 存储。
-- [ ] 本次启动不需要浏览器配对时用 `--no-pair-banner`；否则重启后立刻配对。
-- [ ] `journalctl` 访问受限（配对码是 10 分钟凭据）。
+- [ ] 管理设备可以按需签发配对码，服务启动日志不含明文凭据，日志访问受限。
 - [ ] `audit.retention_days`（默认 30）符合合规要求，`audit/audit.db`
       所在卷空间充足。
 - [ ] 备份加密、异地，且演练过恢复。
 - [ ] 发布包按 `SHA256SUMS` 校验。
 - [ ] 防火墙：8443/8444 对不可信网络关闭；模块密钥逐个白名单。
 - [ ] 已知“删除 `ui_sessions.json` = 所有浏览器下线”。
-- [ ] 监控 `/healthz` 与 `/admin/api/health`；对反复重启告警
+- [ ] 监控 `/healthz`、`/readyz` 与 `/admin/api/health`；对反复重启告警
       （`Restart=on-failure` 会把崩溃循环藏起来）。
 
 ---
@@ -945,7 +1035,7 @@ data/
 ├── core.key                  0600  core X25519 种子
 ├── core.lock                 0600  单实例锁（运行期持有）
 ├── pairing.sqlite3           0600  哈希后的配对码
-├── pairing.pepper            0600  scrypt pepper
+├── pairing.pepper            0600  配对码查询密钥
 ├── sessions.db               0600  会话（SQLite，WAL）
 ├── blob.sqlite3              0600  附件元数据
 ├── blobs/                    0700  附件字节（含 tmp/、orphan/）
@@ -971,10 +1061,10 @@ data/
 
 | 检查 | 结果 |
 |---|---|
-| `python -m vade --help` / `admin --help` | 参数与 11 个子命令与上文一致 |
+| `python -m vade --help` / `admin --help` | 列出可用参数与管理子命令 |
 | 最小 `core.toml` 启动 | `vade: listeners up — data ws://127.0.0.1:18443 admin http://127.0.0.1:18444` |
-| 启动横幅 | `pair_code=… purpose=browser expires_in=600s` + `setup_token=acs_…` |
-| `GET /healthz` | `{"ok": true, "version": "0.1.0", "policy_mode": "default"}` |
+| 交互式启动横幅（未启用生产模式） | `pair_code=… purpose=browser expires_in=600s` + `setup_token=acs_…` |
+| `GET /healthz` | `{"ok": true, "version": "<build-version>", "policy_mode": "default"}` |
 | `GET /admin/api/health` | `200`，带审计计数 |
 | `GET /login`、`GET /` | `200 text/html`（`admin-ui/dist/index.html`） |
 | `GET /assets/index-*.js` | `200` —— 已挂载 SPA bundle（§7.4） |

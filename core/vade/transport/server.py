@@ -1,7 +1,8 @@
 """Data-plane ASGI app: HTTPS helpers + WS upgrade. Pure ASGI, no framework.
 
-Routes on this listener: `/healthz`, `/ui/session` (`POST` mints a browser
-session, `DELETE` revokes the one that presented its cookie), `/ws`. Nothing
+Routes on this listener: `/healthz`, `/readyz`, `/ui/session` (`POST` mints a browser
+session, `DELETE` revokes the one that presented its cookie), `/ws` and an
+isolated first-enrollment exchange at `/ws/module-pair/v1`. Nothing
 else — in particular `/admin*` **does not exist here** (404, not 403): running
 module JavaScript in `/app` on the same origin as the admin plane would hand the
 admin API to third-party code. C5a owns 127.0.0.1:8444 separately.
@@ -40,6 +41,7 @@ import asyncio
 import contextlib
 import hashlib
 import inspect
+import ipaddress
 import json
 import os
 import secrets
@@ -53,7 +55,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from .. import __version__
 from ..errors import VadeError, http_status
 from ..logging import get_logger
-from .connection import Connection
+from .connection import Connection, ConnectionState
 
 __all__ = [
     "CoreApp",
@@ -432,6 +434,30 @@ def _jsonable_row(row: Any) -> dict[str, Any]:
     }
 
 
+def _socket_peer(scope: Mapping[str, Any]) -> str | None:
+    """Observed peer of this WS link, not a service URL or a proxy's origin.
+
+    The bundled ASGI listener disables proxy headers. A reverse proxy, local
+    relay or NAT therefore appears as the immediate peer, including its
+    possibly ephemeral source port. Never consult headers or module fields.
+    """
+    scheme, peer = scope.get("scheme"), scope.get("client")
+    if scheme not in ("ws", "wss") or not isinstance(peer, (tuple, list)) or len(peer) != 2:
+        return None
+    host, port = peer
+    if (not isinstance(host, str) or "%" in host or len(host) > 45
+            or type(port) is not int or not 1 <= port <= 65535):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if ip.is_multicast or ip.is_unspecified:
+        return None
+    address = f"[{ip}]" if ip.version == 6 else str(ip)
+    return f"{scheme}://{address}:{port}"
+
+
 class AsgiWebSocket:
     """Adapts ASGI websocket messages to `send(bytes)` / `receive()->bytes`."""
 
@@ -442,7 +468,7 @@ class AsgiWebSocket:
     async def send(self, data: bytes) -> None:
         await self._send({"type": "websocket.send", "bytes": bytes(data)})
 
-    async def receive(self) -> bytes | None:
+    async def receive(self, *, binary_only: bool = False) -> bytes | None:
         while True:
             message = await self._receive()
             if message["type"] == "websocket.disconnect":
@@ -450,6 +476,8 @@ class AsgiWebSocket:
             if message.get("bytes") is not None:
                 return bytes(message["bytes"])
             if message.get("text") is not None:
+                if binary_only:
+                    raise ValueError("expected a binary frame")
                 return str(message["text"]).encode("utf-8")
 
     async def close(self, code: int = 1000) -> None:
@@ -470,6 +498,7 @@ class CoreApp:
         close_connection: Callable[[str], None] | None = None,
         policy_mode: str = "default",
         version: str = CORE_VERSION,
+        ready_for_traffic: Callable[[], bool] | None = None,
         trust_forwarded_for: bool = False,
         connections: dict[str, Connection] | None = None,
         blob: Any | None = None,
@@ -492,6 +521,7 @@ class CoreApp:
         self._close_connection = close_connection
         self._policy_mode = policy_mode
         self._version = version
+        self._ready_for_traffic = ready_for_traffic
         self._trust_forwarded_for = trust_forwarded_for
         self._ui_origins = tuple(config.get("server.ui_origins", []) or [])
         self._listen_hosts = tuple(config.get("server.listen_hosts", []) or [])
@@ -581,16 +611,27 @@ class CoreApp:
     async def _http(self, scope: Mapping[str, Any], receive: Callable[[], Awaitable[dict[str, Any]]], send: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
         path = str(scope.get("path", "/"))
         method = str(scope.get("method", "GET")).upper()
-        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-
-        if path == "/healthz":
+        if path == "/ui/blob/read" and method in {"POST", "OPTIONS"}:
+            # This route validates credential octets in the blob app. Do not
+            # pre-decode them with the legacy generic UTF-8 header map.
+            if self._blob is None:
+                await self._json(send, 404, {"code": "NOT_FOUND", "message": "not found"})
+            else:
+                await self._blob(scope, receive, send)
+            return
+        if path in ("/healthz", "/readyz"):
             if method != "GET":
                 await self._json(send, 405, {"code": "INVALID_ARGUMENT", "message": "method not allowed"})
+                return
+            if path == "/readyz":
+                ready = self._ready_for_traffic is not None and self._ready_for_traffic()
+                await self._json(send, 200 if ready else 503, {"ok": ready})
                 return
             # No config, no fingerprints, no module info: this endpoint is unauthenticated.
             await self._json(send, 200, {"ok": True, "version": self._version, "policy_mode": self._policy_mode})
             return
 
+        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         if path == "/ui/session":
             if method == "POST":
                 await self._ui_session(scope, receive, send, headers)
@@ -648,7 +689,7 @@ class CoreApp:
 
         client_ip = self._client_ip(scope, headers)
         try:
-            record = self._pairing.consume(code, "browser", ip=client_ip)
+            record = await asyncio.to_thread(self._pairing.consume, code, "browser", ip=client_ip)
         except VadeError as exc:
             extra = self._status_headers(exc)
             await self._json(send, http_status(exc.code), exc.to_dict(), cors, extra)
@@ -758,6 +799,21 @@ class CoreApp:
             self._note_unpaired("denied", None, scope, headers, reason="no live session")
             await self._json(send, 401, {"code": "AUTH_FAILED", "message": "no live ui session"}, cors)
             return
+
+        # RFC-0027: a second tab can pair again and replace the browser's
+        # shared cookie. A tab supplying its original in-memory proof must
+        # never revoke the newer tab's session. The cookie remains required;
+        # a CSRF value alone grants nothing. Legacy callers omit the header.
+        proofs = [v for k, v in scope.get("headers", ()) if k.lower() == b"x-vade-csrf"]
+        if proofs:
+            expected = row.get("csrf_hash")
+            if (len(proofs) != 1 or not 0 < len(proofs[0]) <= 128
+                    or not isinstance(expected, str) or not expected.isascii()
+                    or not secrets.compare_digest(hashlib.sha256(proofs[0]).hexdigest(), expected)):
+                self._note_unpaired("denied", None, scope, headers, reason="session proof mismatch")
+                await self._json(send, 403, {"code": "ORIGIN_MISMATCH",
+                                             "message": "ui session proof mismatch"}, cors)
+                return
 
         device_id = str(row.get("device_id") or "")
         self._drop_sessions({session_key(token)}, reason="session unpaired")
@@ -886,6 +942,21 @@ class CoreApp:
     # ------------------------------------------------------------------ ws
     async def _ws(self, scope: Mapping[str, Any], receive: Callable[[], Awaitable[dict[str, Any]]], send: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
         path = str(scope.get("path", "/"))
+        if path == "/ws/module-pair/v1":
+            from .module_pair import serve as serve_pairing
+
+            # Direct TLS only. This socket cannot inherit any UI/admin
+            # session, join the ordinary connection table or dispatch RPCs.
+            headers = {k.lower() for k, _ in scope.get("headers", ())}
+            peer = _socket_peer(scope)
+            if (scope.get("scheme") != "wss" or not peer or scope.get("query_string")
+                    or headers & {b"origin", b"cookie", b"authorization", b"sec-websocket-protocol"}
+                    or not all(x is not None for x in (self.identity, self._pairing, self._whitelist, self.registry))):
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await send({"type": "websocket.accept"})
+            await serve_pairing(self, AsgiWebSocket(send, receive), urlsplit(peer).hostname)
+            return
         if path not in ("/ws", "/"):
             await send({"type": "websocket.close", "code": 1008})
             return
@@ -959,6 +1030,7 @@ class CoreApp:
             handshake_timeout_s=float(self.config.get("core.handshake_timeout_s", 5)),
             on_rpc=self._on_rpc,
             on_close=self._forget,
+            audit=self._audit,
             browser_session=browser,
             device_id=device_id,
             # The credential this socket PROVED, not one it claims. A cookie
@@ -975,11 +1047,29 @@ class CoreApp:
             # static key it holds; this hook runs exactly then.
             on_established=None if has_cookie else self._bind_device_identity,
         )
+        # Only the guarded admin view of a registered module can read this.
+        if not browser:
+            connection._admin_peer = _socket_peer(scope)
+        connection.native_ui_tls = scope.get("scheme") == "wss" and not browser
         connection.ui_token = token if has_cookie else None
         # CSRF only makes sense for a page that could read __Host-ac_csrf;
         # a cookie-bearing native client (no Origin) cannot, and the upgrade
         # origin gate already refused every cross-site caller.
         connection._csrf_exempt = origin is None  # type: ignore[attr-defined]  # type: ignore[attr-defined]
+        if session is not None:
+            def live_browser() -> bool:
+                row = self._sessions.get(connection.ui_token)
+                return (
+                    row is session and not row.get("revoked") and not row.get("read_only")
+                    and row.get("device_id") == connection.device_id
+                    and (connection._csrf_exempt or (connection.csrf_required
+                         and row.get("csrf_hash") == connection.csrf_hash))
+                    and connection.state is ConnectionState.ESTABLISHED
+                    and not connection._closed and not connection._drain_requested
+                    and connection._pending_close is None
+                )
+
+            connection.browser_ui_live = live_browser
         self._connections[connection_id] = connection
         await connection.run()
 
@@ -1062,7 +1152,7 @@ class CoreApp:
         if not fingerprint:
             return
         connection.device_key = str(fingerprint)
-        # The whitelist names MODULES (`module_id#instance_id`), not UI devices.
+        # Module membership and native UI enrollment are disjoint.
         # Granting `device_key` to every verified static key let a whitelisted
         # module approve its own `ui/tool.call` (same connection, same
         # request_id). Only a resolved UI identity may approve; everything else
@@ -1070,6 +1160,8 @@ class CoreApp:
         connection.auth_mode = "module_key"
         if self._whitelist is None:
             return
+        restricted = getattr(self._whitelist, "module_only", None)
+        connection.module_only = bool(callable(restricted) and restricted(str(fingerprint)))
         resolver = getattr(self._whitelist, "device_for_fingerprint", None)
         if not callable(resolver):
             return
@@ -1077,9 +1169,37 @@ class CoreApp:
         if device_id:
             # The identity is still recorded for blob ownership; only the
             # *credential class* distinguishes a UI device from a module.
-            connection.device_id = str(device_id)
-            if "#" not in str(device_id) and str(device_id).startswith("ui-"):
-                connection.auth_mode = "device_key"
+            if "#" in str(device_id):
+                connection.device_id = str(device_id)
+                return
+            # An fp8 is a lookup hint, never the proof. A UI membership must
+            # still match the full Noise static on this established IK socket.
+            # A UI candidate on an untrusted transport must not fall back
+            # to the legacy module RPC surface.
+            connection.native_ui_live = lambda: False
+            verify = getattr(self._whitelist, "ui_device_for_key", None)
+            if (not getattr(connection, "native_ui_tls", False)
+                    or not callable(verify) or device_id != f"ui-{fingerprint}"
+                    or getattr(crypto, "mode", None) != "ik"
+                    or verify(getattr(crypto, "remote_static", None)) != device_id):
+                return
+
+            def live() -> bool:
+                return (
+                    connection.state is ConnectionState.ESTABLISHED
+                    and connection.crypto is crypto and crypto.mode == "ik"
+                    and connection.device_key == fingerprint and connection.device_id == device_id
+                    and connection.auth_mode == "device_key" and not connection.module_only
+                    and not connection.browser_session and connection.registered_node is None
+                    and not connection.read_only and not connection._drain_requested
+                    and not connection._closed and connection._pending_close is None
+                    and not connection._key_expired()
+                    and verify(crypto.remote_static) == device_id
+                )
+
+            connection.device_id = device_id
+            connection.auth_mode = "device_key"
+            connection.native_ui_live = live
 
     @staticmethod
     def _cookie(header: str, name: str) -> str | None:
@@ -1091,6 +1211,9 @@ class CoreApp:
 
     def _forget(self, connection: Connection) -> None:
         self._connections.pop(connection.connection_id, None)
+        node = getattr(connection, "registered_node", None)
+        if node is not None and self.registry is not None:
+            self.registry.mark_disconnected(*node, connection_id=connection.connection_id)
 
     # ------------------------------------------------------------------ governance
     def revoke_session(self, device_id: str) -> tuple[str, ...]:
@@ -1144,6 +1267,9 @@ class CoreApp:
             await asyncio.sleep(self._ui_session_sweep_s)
             try:
                 closed = self.sweep_sessions()
+                purge = getattr(self._pairing, "sweep_expired", None)
+                if callable(purge):
+                    await asyncio.to_thread(purge)
             except Exception:  # pragma: no cover - a sweeper must not die silently
                 continue
             if closed:

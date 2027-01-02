@@ -60,6 +60,7 @@ class FakeModule:
         timeout: float = DEFAULT_TIMEOUT,
         ssl_context: Any | None = None,
         compression: str | None = "deflate",
+        connector: Callable[..., Any] | None = None,
     ) -> None:
         from websockets.sync.client import connect
 
@@ -69,7 +70,7 @@ class FakeModule:
         # `compression=None` is for wire-level tests (G5): permessage-deflate
         # hides plaintext on its own, so it must be off before a "no plaintext
         # on the wire" result can be attributed to Noise.
-        self._ws = connect(
+        self._ws = (connector or connect)(
             url,
             open_timeout=timeout,
             close_timeout=timeout,

@@ -21,6 +21,7 @@ from vade.loop.engine import LoopEngine
 from vade.loop.ports import InputAnswer, NullInputPort
 from vade.loop.tools import ToolEntry, ToolSnapshot
 from vade.router.dispatch import ToolCallResult
+from vade.session import _history_of
 from vade.session.manager import SessionLog
 from vade.session.models import TurnState
 from vade.session.replay import ReplayBuffer
@@ -124,7 +125,7 @@ def _build(tmp_path, *, script, ui=1, config=FAST, port=None, audit=None,
     registry = default_builtins(lambda: manager if port is None else port)
     engine = LoopEngine(
         FakeRouter(), MockLLMProvider(script), lambda: snapshot or ToolSnapshot(),
-        log.emit, audit=audit, builtins=registry,
+        log.emit, audit=audit, builtins=registry, history=_history_of(log),
     )
     log.set_executor(engine.run_turn)
     return log, manager, engine
@@ -193,6 +194,40 @@ def test_ask_user_emits_required_enters_waiting_input_and_returns_value(tmp_path
                                                        "value": "main.py"}
         # The turn went back to running and completed.
         assert [t.state.value for t in log.store.load(session.id).turns] == ["completed"]
+
+    asyncio.run(scenario())
+
+
+def test_answered_call_remains_paired_on_followup_and_reopen_without_replay(tmp_path):
+    async def scenario():
+        args = {"kind": "free_text", "prompt": "请确认文件名"}
+        log, manager, engine = _build(tmp_path, script=[
+            _call(ASK_USER_NAME, args, call_id=""),  # exercise the generated ID
+            [Delta(text="noted")], [Delta(text="next")],
+        ])
+        sid = log.create_session().id
+        try:
+            await start_turn(log, sid)
+            await manager.submit(session_id=sid, input_id=await wait_pending(manager), value="main.py")
+            await log.wait_idle(sid)
+            pair = engine.llm.calls[1]["messages"][-2:]
+            call, = pair[0]["tool_calls"]
+            assert call["id"] and call["id"] == pair[1]["tool_call_id"]
+            assert call["function"] == {"name": ASK_USER_NAME, "arguments": json.dumps(args)}
+            assert json.loads(pair[1]["content"])["value"] == "main.py"
+            for i in range(2):
+                if i:
+                    await log.close()
+                    log, _, engine = _build(tmp_path, script=[[Delta(text="again")]])
+                await start_turn(log, sid, f"continue-{i}")
+                await log.wait_idle(sid)
+                sent = engine.llm.calls[-1]["messages"]
+                assert [m for m in sent if m.get("tool_calls") or m["role"] == "tool"] == pair
+                for kind in ("turn.input_required", "turn.tool_call", "turn.tool_result"):
+                    assert len(of_type(log, sid, kind)) == 1
+                assert all("tool_calls" not in m for m in log.snapshot(sid)["messages"])
+        finally:
+            await log.close()
 
     asyncio.run(scenario())
 

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 from vade.admin.app import CSRF_HEADER, create_admin_app, refresh_message
 from vade.admin import setup_token
@@ -203,6 +204,20 @@ def test_a_new_device_login_kicks_the_previous_refresh(tmp_path):
 
 
 # --------------------------------------------------------------- 3) CSRF for real
+def test_logout_contract_requires_csrf_for_cookie_only():
+    schema_path = Path(__file__).resolve().parents[3] / "schema/admin-api.yaml"
+    schema = yaml.safe_load(schema_path.read_text(encoding="utf-8"))
+    logout = schema["paths"]["/admin/api/logout"]["post"]
+    assert logout["security"] == [{"bearerAuth": []}, {"cookieAuth": [], "csrfToken": []}]
+    csrf = schema["components"]["securitySchemes"]["csrfToken"]
+    assert csrf["type"] == "apiKey" and csrf["in"] == "header"
+    assert csrf["name"].lower() == CSRF_HEADER
+    header, = [p for p in logout["parameters"] if p["in"] == "header" and p["name"] == csrf["name"]]
+    assert not header["required"] and header["schema"]["minLength"] == 1
+    assert {"200", "401", "403"} <= logout["responses"].keys()
+    assert logout["responses"]["403"]["$ref"] == "#/components/responses/Forbidden"
+
+
 def test_browser_cookie_without_csrf_is_refused_on_every_non_get(tmp_path):
     ctx = make_context(tmp_path)
     app = create_admin_app(ctx)
@@ -217,6 +232,16 @@ def test_browser_cookie_without_csrf_is_refused_on_every_non_get(tmp_path):
         csrf = login.json()["csrf_token"]
 
         headers = {"Sec-Fetch-Site": "same-origin"}
+        recovery = "/admin/api/session/csrf"
+        for refused in ({"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"},
+                        {"Sec-Fetch-Site": "none"}, {"Origin": ORIGIN},
+                        {**headers, "Origin": "https://other.invalid"}):
+            denied = await plain.get(recovery, headers=refused)
+            assert denied.status_code == 403 and csrf not in denied.text
+        current = await plain.get(recovery, headers=headers)
+        assert current.status_code == 200 and current.json() == {"csrf_token": csrf}
+        assert current.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in current.headers
         missing = await plain.post("/admin/api/logout", json={}, headers=headers)
         assert missing.status_code == 403, missing.text
         assert missing.json()["code"] == "ORIGIN_MISMATCH"
@@ -228,12 +253,13 @@ def test_browser_cookie_without_csrf_is_refused_on_every_non_get(tmp_path):
 
         good = await plain.post("/admin/api/logout", json={}, headers={**headers, CSRF_HEADER: csrf})
         assert good.status_code == 200, good.text
+        assert (await plain.get(recovery, headers=headers)).status_code == 401
 
     asyncio.run(scenario())
     ctx.audit.close()
 
 
-def test_device_bearer_without_csrf_is_refused_too(tmp_path):
+def test_device_bearer_logout_does_not_require_csrf(tmp_path):
     ctx = make_context(tmp_path)
     device, key = new_device(ctx)
     app = create_admin_app(ctx)
@@ -244,6 +270,10 @@ def test_device_bearer_without_csrf_is_refused_too(tmp_path):
         assert login.status_code == 200, login.text
         tokens = login.json()
         assert tokens["csrf_token"]
+
+        denied = await client.get("/admin/api/session/csrf", headers={
+            **bearer(tokens["access_token"]), "Sec-Fetch-Site": "same-origin"})
+        assert denied.status_code == 403 and tokens["csrf_token"] not in denied.text
 
         missing = await client.post("/admin/api/logout", json={}, headers=bearer(tokens["access_token"]))
         assert missing.status_code == 200, missing.text
@@ -455,6 +485,7 @@ def test_cli_write_commands_refuse_while_the_lock_is_held(tmp_path):
     cli._require_not_running(tmp_path)  # no-op when free
 
 
+@pytest.mark.usefixtures("disposable_process_guard")
 def test_serve_refuses_to_start_a_second_core_on_the_same_data_dir(tmp_path):
     """The real entry point, not just the helper: `_serve` dies before startup."""
     import uvicorn

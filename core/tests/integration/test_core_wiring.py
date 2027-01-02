@@ -105,9 +105,11 @@ class ModuleSide:
 
 
 @pytest_asyncio.fixture()
-async def wired(tmp_path):
+async def wired(tmp_path, request):
     """App assembled exactly like `_serve`: startup -> install_components."""
-    config = load_config(cli={"core.data_dir": str(tmp_path)})
+    # These two connection-level tests have no approval actor. Explicitly
+    # classify their synthetic read only; never change production defaults.
+    config = load_config(cli={"core.data_dir": str(tmp_path), **getattr(request, "param", {})})
     app = App(config)
     await app.startup()
     install_components(app, strict=False)
@@ -130,6 +132,9 @@ async def test_startup_wires_a_real_module_caller_and_router(wired):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wired", [{"policy.tool_risk": {"com.example.fs": {"read_file": "low"}}}], indirect=True,
+)
 async def test_full_turn_goes_through_a_real_connection_not_a_stub(wired):
     app = wired
     ws = FakeWs()
@@ -186,6 +191,9 @@ async def test_full_turn_goes_through_a_real_connection_not_a_stub(wired):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wired", [{"policy.tool_risk": {"com.example.fs": {"read_file": "low"}}}], indirect=True,
+)
 async def test_module_jsonrpc_error_is_mapped_to_a_tool_error(wired):
     app = wired
     ws = FakeWs()

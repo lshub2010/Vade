@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import pytest
 
 from vade.session.manager import SessionLog
 from vade.session.models import Message, Session
@@ -478,7 +479,7 @@ def test_no_fts_infrastructure_is_required(tmp_path):
 def test_schema_and_helpers_agree_on_the_contract():
     """A1: rpc.json declares session/search at 1.5.0 with the same surface."""
     data = json.loads(SCHEMA_RPC.read_text(encoding="utf-8"))
-    assert data["version"] == "1.9.0"  # RFC-0018 module/config owns the C-05 head
+    assert data["version"] == "1.17.0"  # C-05 head; existing append versions pinned separately
     entry = data["directions"]["ui_to_core"]["session/search"]
     assert set(entry["params"]) == {"query", "limit", "offset", "session_id"}
     assert set(entry["result"]) == {"results", "total"}
@@ -499,3 +500,38 @@ def test_schema_and_helpers_agree_on_the_contract():
     assert find_ascii_ci("中文TODAY", "today") == 2
     snippet = make_snippet("a" * 300 + "NEEDLE" + "b" * 300, 300)
     assert len(snippet) <= SNIPPET_MAX and "NEEDLE" in snippet
+
+
+def test_offset_crosses_title_tier_and_keeps_earliest_body(tmp_path):
+    async def scenario():
+        log = _log(tmp_path)
+        try:
+            for i in range(5):
+                sid = f"s{i}"
+                _mk_session(log, sid, title="needle" if i < 2 else "other")
+                _mk_message(log, sid, f"first{i}", "one NEEDLE")
+                _mk_message(log, sid, f"later{i}", "second needle", 2)
+                log.store.update_session_meta(sid, {"updated_at": 100 + i})
+            page = await _search(log, "needle", limit=3, offset=1)
+            assert page["total"] == 5
+            assert _ids(page) == ["s0", "s4", "s3"]
+            assert [r["message_id"] for r in page["results"]] == [None, "first4", "first3"]
+            assert [r["matched_in"] for r in page["results"]] == ["title", "body", "body"]
+            assert (await _search(log, "needle", offset=2))["results"][0]["snippet"] == "one NEEDLE"
+            assert await _search(log, "needle", offset=10**60) == {"total": 5, "results": []}
+        finally:
+            await log.close()
+
+    asyncio.run(scenario())
+
+
+def test_scoped_search_and_model_selection_do_not_load_history(tmp_path, monkeypatch):
+    log = _log(tmp_path)
+    try:
+        _mk_session(log, "one")
+        _mk_message(log, "one", "m", "needle")
+        monkeypatch.setattr(log.store, "load", lambda *_: pytest.fail("loaded full history"))
+        assert log.search("needle", session_id="one")["total"] == 1
+        assert log.resolve_model("one") is None
+    finally:
+        asyncio.run(log.close())

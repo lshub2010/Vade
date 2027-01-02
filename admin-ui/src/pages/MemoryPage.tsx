@@ -1,3 +1,4 @@
+import { RefreshButton } from '../app/RefreshButton';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 import { ApiError, api } from '../app/api';
@@ -347,29 +348,11 @@ export function MemoryPage(): ReactElement {
 
   return (
     <section className="page" aria-labelledby="memory-title">
-      <header className="page-head">
-        <div>
-          <h1 id="memory-title">记忆</h1>
-          <p className="muted">
-            staging 晋升后才进入全局召回 · 归档需理由且可恢复 · 治理动作都写审计
-            {readOnly ? ' · 只读' : ''}
-          </p>
-        </div>
-        <button
-          type="button"
-          className="Button Button-ghost"
-          onClick={() => setReloadKey((value) => value + 1)}
-          disabled={loading}
-        >
-          {loading ? '刷新中…' : '刷新'}
-        </button>
+      <header className="page-summary">
+        <h1 id="memory-title">记忆</h1>
+        <RefreshButton loading={loading} onClick={() => setReloadKey((value) => value + 1)} />
+        <p>待确认的记忆晋升后才参与全局召回。归档需填写理由，操作会记入审计。</p>
       </header>
-
-      {readOnly && !unsupported ? (
-        <div className="notice notice-readonly" role="status">
-          浏览器会话只能查看：列表与详情可读，晋升 / 归档 / 恢复按钮不渲染。要治理记忆请用 Vade App 打开管理面。
-        </div>
-      ) : null}
 
       {statsError ? (
         <div className="alert" role="alert">

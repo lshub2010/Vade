@@ -140,30 +140,47 @@ def test_write_path_never_checkpoints(tmp_path):
     store.close()
 
 
-def test_schedule_checkpoint_returns_without_waiting_for_the_page_copy(tmp_path):
+def test_schedule_checkpoint_returns_without_waiting_for_the_page_copy(tmp_path, monkeypatch):
     """The trigger is a probe: it schedules, it never checkpoints inline."""
     path = tmp_path / "sessions.db"
-    store = SQLiteStore(path, checkpoint_bytes=64 * 1024)
+    store = SQLiteStore(path, checkpoint_bytes=64 * 1024, checkpoint_min_interval_s=0)
     store.create_session(Session(id="s1", created_at=1))
     for i in range(20):  # ~900 KiB of frames: over the 64 KiB threshold
         _append(store, "s1", i)
     assert _wal_bytes(path) > 64 * 1024
 
+    # The real page copy may have *finished* before the main thread resumes.
+    # Hold the worker just before it copies; otherwise the in-flight check
+    # below is a scheduler race, and the cooldown can hide a duplicate worker.
+    entered = threading.Event()
+    release = threading.Event()
+    checkpoint = store.checkpoint_restart
+
+    def gated_checkpoint():
+        entered.set()
+        assert release.wait(5.0)
+        return checkpoint()
+
+    monkeypatch.setattr(store, "checkpoint_restart", gated_checkpoint)
+
     async def scenario() -> None:
-        started = time.perf_counter()
-        assert store.schedule_checkpoint() is True
-        elapsed = time.perf_counter() - started
-        # Scheduling is a stat() + create_task. The copy it hands to a worker
-        # thread is orders of magnitude slower than this bound on any disk.
-        assert elapsed < 0.05, f"schedule_checkpoint blocked for {elapsed * 1000:.1f} ms"
-        assert store._ckpt_inflight is True
-        # Second call while one is in flight: no second task.
-        assert store.schedule_checkpoint() is False
+        try:
+            started = time.perf_counter()
+            assert store.schedule_checkpoint() is True
+            elapsed = time.perf_counter() - started
+            assert elapsed < 0.05, f"schedule_checkpoint blocked for {elapsed * 1000:.1f} ms"
+            assert await asyncio.to_thread(entered.wait, 3.0)
+            assert store._ckpt_inflight is True
+            assert store.schedule_checkpoint() is False
+        finally:
+            release.set()
         await _settle_async(store)
         assert store._ckpt_runs == 1
 
-    asyncio.run(scenario())
-    store.close()
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()
 
 
 # ------------------------------------------------------------------ 2. latency
@@ -478,7 +495,7 @@ def test_close_runs_a_slow_truncate_inline_on_the_closing_thread(tmp_path, monke
     reopened.close()
 
 
-def test_close_keeps_the_wal_when_the_truncate_is_busy(tmp_path):
+def test_close_keeps_the_wal_when_the_truncate_is_busy(tmp_path, monkeypatch):
     """`busy_timeout=0`: a contended file costs one failed pragma, not a wait.
 
     Shutdown must not queue behind another connection. The TRUNCATE says so
@@ -488,26 +505,40 @@ def test_close_keeps_the_wal_when_the_truncate_is_busy(tmp_path):
     path = tmp_path / "sessions.db"
     store = SQLiteStore(path, checkpoint_bytes=None)
     store.create_session(Session(id="s1", created_at=1))
-    written = _fill_wal(store, path, 2 * 1024 * 1024)
-    grown = _wal_bytes(path)
-
-    # An open read transaction pins the WAL: TRUNCATE cannot reset it while
-    # the reader's snapshot exists.
+    # Pin a snapshot *before* the large writes. A reader opened afterwards
+    # only prevents resetting the WAL. SQLite may still copy and sync every
+    # page, which measured disk latency instead of the lock wait on Windows.
     reader = sqlite3.connect(str(path), isolation_level=None)
-    reader.execute("BEGIN")
-    reader.execute("SELECT COUNT(*) FROM messages").fetchone()
+    connect = sqlite_store._private_connection
+    timeouts = []
 
-    started = time.perf_counter()
-    store.close()
-    elapsed = time.perf_counter() - started
+    def observe_timeout(db, *, busy_timeout_s):
+        conn = connect(db, busy_timeout_s=busy_timeout_s)
+        timeouts.append(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        return conn
 
-    assert elapsed < 3.0, f"close() waited {elapsed:.1f}s on a pinned WAL"
-    assert _wal_bytes(path) >= grown, "a busy TRUNCATE half-reset the sidecar"
-    assert _wal_writer_threads() == []
-    assert store._ckpt_thread is None
+    try:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        written = _fill_wal(store, path, 2 * 1024 * 1024)
+        grown = _wal_bytes(path)
+        monkeypatch.setattr(sqlite_store, "_private_connection", observe_timeout)
 
-    reader.execute("COMMIT")
-    reader.close()
+        started = time.perf_counter()
+        store.close()
+        elapsed = time.perf_counter() - started
+
+        assert timeouts == [0], "the closing checkpoint must never queue for a lock"
+        assert elapsed < 3.0, f"close() waited {elapsed:.1f}s on a pinned WAL"
+        assert _wal_bytes(path) >= grown, "a busy TRUNCATE half-reset the sidecar"
+        assert _wal_writer_threads() == []
+        assert store._ckpt_thread is None
+        assert reader.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        reader.execute("COMMIT")
+        assert reader.execute("SELECT COUNT(*) FROM messages").fetchone() == (written,)
+    finally:
+        reader.close()
+        store.close()
 
     reopened = SQLiteStore(path)  # recovers the frames the close left behind
     loaded = reopened.load("s1")

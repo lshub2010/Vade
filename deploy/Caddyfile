@@ -13,7 +13,7 @@
 # The ADMIN plane (127.0.0.1:8444) is deliberately NOT proxied: its Host
 # allow-list is built from [core].admin_host and only accepts
 # 127.0.0.1:8444 / localhost:8444. A vhost here would answer 403
-# ORIGIN_MISMATCH. Use an SSH tunnel — see docs/DEPLOYMENT.md §10.3.
+# ORIGIN_MISMATCH. Keep management local; see docs/DEPLOYMENT.md §11.3.
 
 vade.example.com {
 	encode zstd gzip

@@ -10,19 +10,10 @@ import {
   layerLabel,
   memoryPath,
   memoryStatusMeta,
-  previewText,
 } from '../app/memory';
 import type { MemoryAction } from '../app/memory';
 import type { MemoryItem } from '../app/types';
-
-/** supersedes 链最多回溯这么多层：再多就只显示 id，避免一次开十几个请求。 */
-const CHAIN_MAX = 5;
-
-interface ChainEntry {
-  id: string;
-  /** null = 这一环读不到（可能已被清理）。 */
-  item: MemoryItem | null;
-}
+import { memoryVersions, VERSION_PAGE } from '../app/memoryVersions';
 
 export interface MemoryDrawerProps {
   id: string;
@@ -46,9 +37,13 @@ export function MemoryDrawer({
   onSelect,
   onAction,
 }: MemoryDrawerProps): ReactElement {
-  const [detail, setDetail] = useState<MemoryItem | null>(null);
-  const [chain, setChain] = useState<ChainEntry[]>([]);
-  const [chainOverflow, setChainOverflow] = useState(0);
+  const [loaded, setDetail] = useState<MemoryItem | null>(null);
+  const detail = loaded?.id === id ? loaded : null;
+  const [visible, setVisible] = useState(VERSION_PAGE);
+  const [history, setHistory] = useState<string[]>([]);
+  const [retry, setRetry] = useState(0);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const versions = detail ? memoryVersions(detail) : [];
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [missing, setMissing] = useState(false);
@@ -61,36 +56,12 @@ export function MemoryDrawer({
       try {
         const item = await api<MemoryItem>(memoryPath(id), { signal });
         if (signal?.aborted) return;
+        if (item.id !== id) throw new Error('记忆详情与请求不符');
         setDetail(item);
         setMissing(false);
-
-        const seen = new Set<string>();
-        const ids = (item.supersedes ?? []).filter((value) => {
-          if (typeof value !== 'string' || value.length === 0 || value === item.id) return false;
-          if (seen.has(value)) return false;
-          seen.add(value);
-          return true;
-        });
-        const limited = ids.slice(0, CHAIN_MAX);
-        setChainOverflow(Math.max(0, ids.length - limited.length));
-
-        const entries = await Promise.all(
-          limited.map(async (oldId): Promise<ChainEntry> => {
-            try {
-              return { id: oldId, item: await api<MemoryItem>(memoryPath(oldId), { signal }) };
-            } catch {
-              // 链上一环读不到不算整体失败：如实显示 id，不编内容。
-              return { id: oldId, item: null };
-            }
-          }),
-        );
-        if (signal?.aborted) return;
-        setChain(entries);
       } catch (cause) {
         if (signal?.aborted) return;
         setDetail(null);
-        setChain([]);
-        setChainOverflow(0);
         setMissing(cause instanceof ApiError && cause.status === 404);
         setLoadError(describeMemoryError(cause));
       } finally {
@@ -103,10 +74,11 @@ export function MemoryDrawer({
   useEffect(() => {
     const controller = new AbortController();
     setDetail(null);
-    setChain([]);
+    setVisible(VERSION_PAGE);
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
     void loadDetail(controller.signal);
     return () => controller.abort();
-  }, [loadDetail, refreshKey]);
+  }, [loadDetail, refreshKey, retry]);
 
   // 抽屉是模态的：锁住背后的滚动，打开时把焦点移进来。
   useEffect(() => {
@@ -164,7 +136,15 @@ export function MemoryDrawer({
           </button>
         </header>
 
-        <div className="drawer-body">
+        <div className="drawer-body" ref={bodyRef}>
+          {history.length > 0 ? (
+            <button type="button" className="link-button" onClick={() => {
+              onSelect(history[history.length - 1]!);
+              setHistory((current) => current.slice(0, -1));
+            }}>
+              ← 返回上一条记忆
+            </button>
+          ) : null}
           {loading && !detail ? <p className="muted">正在读取条目…</p> : null}
 
           {loadError ? (
@@ -173,7 +153,7 @@ export function MemoryDrawer({
                 {missing ? '条目已不存在：' : '读取记忆详情失败：'}
                 {loadError}
               </span>
-              <button type="button" className="Button Button-sm" onClick={() => void loadDetail()}>
+              <button type="button" className="Button Button-sm" onClick={() => setRetry((value) => value + 1)}>
                 重试
               </button>
             </div>
@@ -244,54 +224,39 @@ export function MemoryDrawer({
 
               <section className="skill-section" aria-labelledby="memory-chain-title">
                 <div className="skill-section-head">
-                  <h3 id="memory-chain-title">替换链（supersedes）</h3>
-                  <span className="muted">{chain.length > 0 ? `${chain.length} 条旧版本` : '无'}</span>
+                  <h3 id="memory-chain-title">相关版本</h3>
+                  <span className="muted">{versions.length} 条</span>
                 </div>
-                {chain.length === 0 ? (
-                  <p className="muted">
-                    这条记忆没有被替换过，也没有替换别的条目。
-                  </p>
+                {versions.length === 0 ? (
+                  <p className="muted">没有可显示的关联版本。</p>
                 ) : (
                   <ol className="memory-chain">
-                    {chain.map((entry) => {
-                      const old = entry.item;
-                      return (
-                        <li key={entry.id} className="memory-chain-item">
-                          {old ? (
-                            <>
-                              <button
-                                type="button"
-                                className="link-button"
-                                onClick={() => onSelect(old.id)}
-                              >
-                                <code>{shortId(old.id)}</code>
-                              </button>
-                              <span className="muted">
-                                {layerLabel(old.layer)}层 · {old.namespace} ·{' '}
-                                {relativeTime(old.created_at)}
-                              </span>
-                              <span className="memory-chain-text">
-                                {previewText(old.text).preview}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <code>{shortId(entry.id)}</code>
-                              <span className="muted">无法读取：条目可能已被清理</span>
-                            </>
-                          )}
-                        </li>
-                      );
-                    })}
+                    {versions.slice(0, visible).map((entry) => (
+                      <li key={entry.id} className="memory-chain-item">
+                        <button
+                          type="button"
+                          className="link-button"
+                          title={entry.id}
+                          onClick={() => {
+                            setHistory((items) => [...items.slice(-19), id]);
+                            onSelect(entry.id);
+                          }}
+                        >
+                          {entry.direct ? '直接前任' : '关联条目'} · <code>{entry.id.slice(0, 6)}…{entry.id.slice(-6)}</code>
+                        </button>
+                        <span className="muted">
+                          {entry.status ? memoryStatusMeta(entry.status).label : '仅有条目编号'}
+                          {entry.createdAt ? ' · ' + absoluteTime(entry.createdAt) : ''}
+                        </span>
+                      </li>
+                    ))}
                   </ol>
                 )}
-                {chainOverflow > 0 ? (
-                  <p className="hint">链上还有 {chainOverflow} 条更早的条目未显示。</p>
-                ) : null}
-                {detail.supersedes && detail.supersedes.length > 0 ? (
-                  <p className="hint">
-                    这条记忆替换了比自己更早的版本；链上条目保留但不参与召回。
-                  </p>
+                {visible < versions.length ? (
+                  <button type="button" className="Button Button-ghost Button-sm"
+                    onClick={() => setVisible((count) => count + VERSION_PAGE)}>
+                    显示更多版本（还有 {versions.length - visible} 条）
+                  </button>
                 ) : null}
               </section>
 

@@ -45,6 +45,7 @@ from .._jsonschema import SchemaError, validate
 from ..errors import VadeError
 from ..logging import get_logger
 from .contract import load_contract, validate_frontmatter
+from .local_zip import NAMESPACE
 from .model import SkillParseError, SkillState, parse_document
 
 __all__ = [
@@ -261,6 +262,8 @@ class ProposalService:
         from ..transport.connection import RpcError
 
         try:
+            if self.bus is None or not self.bus.may_propose(connection):
+                raise VadeError("PERMISSION_DENIED", "active evolve subscription required")
             return self.submit(params or {}, connection=connection)
         except VadeError as exc:
             return RpcError(exc.code, exc.message)
@@ -438,6 +441,8 @@ class ProposalService:
         sender = received_from if received_from is not None else self._identity(connection)
         proposal = self.validate(params, received_from=sender)
         target = self._target_dir(proposal.name)
+        if os.path.lexists(self.pending_root / NAMESPACE / proposal.name):
+            raise VadeError("TOOL_CONFLICT", "review the pending ZIP first")
         self._write(proposal, target)
         self._reload()
         payload = {

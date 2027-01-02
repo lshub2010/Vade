@@ -57,6 +57,8 @@ class ToolCallResult:
     retriable: bool = False
     duration_ms: int = 0
     instance_id: str | None = None
+    # Local-only provenance, deliberately absent from every wire projection.
+    observed_connection: str | None = field(default=None, repr=False, compare=False)
 
     def to_tool_result(self) -> dict[str, Any]:
         if self.ok:
@@ -144,7 +146,7 @@ class Router:
         self._cancel_fired: set[tuple[str, str, str]] = set()
 
     # ------------------------------------------------------------------ targets
-    def _targets(self, tool_id: str) -> list[Target]:
+    def _targets(self, tool_id: str, manifest_filter: Callable[[Any], bool] | None) -> list[Target]:
         if "/" not in tool_id:
             return []
         module_id, tool = tool_id.split("/", 1)
@@ -158,6 +160,8 @@ class Router:
             health = getattr(record.health, "value", str(record.health))
             if health in ("offline", "rejected"):
                 continue
+            if manifest_filter is not None and not manifest_filter(record.manifest):
+                continue
             targets.append(Target(
                 module_id=module_id, instance_id=record.instance_id,
                 connection_id=record.connection_id, tool=tool,
@@ -170,22 +174,24 @@ class Router:
                                     -(t.last_frame_at or 0.0), t.instance_id))
         return targets
 
-    def _pick(self, tool_id: str) -> list[Target]:
-        targets = self._targets(tool_id)
+    def _pick(self, tool_id: str, manifest_filter: Callable[[Any], bool] | None) -> Target:
+        targets = self._targets(tool_id, manifest_filter)
         if not targets:
             raise VadeError("UNAVAILABLE", f"no online instance for {tool_id!r}")
         concurrency = targets[0].concurrency
         if concurrency == "mirrored":
             raise VadeError("UNAVAILABLE", f"{tool_id!r} belongs to a mirrored module and is not routable")
         if concurrency == "pooled":
-            healthy = [t for t in targets if t.connection_id and self.breaker.allow(t.module_id, t.instance_id)]
-            if not healthy:
-                raise VadeError("UNAVAILABLE", f"all instances of {tool_id!r} are circuit-open")
-            return healthy
+            # allow() reserves a half-open probe. Only take one for the peer
+            # that will actually receive this call.
+            for target in targets:
+                if target.connection_id and self.breaker.allow(target.module_id, target.instance_id):
+                    return target
+            raise VadeError("UNAVAILABLE", f"all instances of {tool_id!r} are circuit-open")
         target = targets[0]
         if not self.breaker.allow(target.module_id, target.instance_id):
             raise VadeError("UNAVAILABLE", f"{tool_id!r} is circuit-open")
-        return [target]
+        return target
 
     # ------------------------------------------------------------------ call
     async def call(
@@ -197,11 +203,13 @@ class Router:
         turn_id: str | None = None,
         call_id: str | None = None,
         deadline_ms: int | None = None,
+        manifest_filter: Callable[[Any], bool] | None = None,
+        attribution: dict[str, Any] | None = None,
     ) -> ToolCallResult:
         started = self._clock()
         call_id = call_id or f"call-{int(started * 1000)}-{id(args) & 0xFFFF}"
         try:
-            target = self._pick(tool_id)[0]
+            target = self._pick(tool_id, manifest_filter)
         except VadeError as exc:
             return ToolCallResult(False, tool_id, code=exc.code, message=exc.message,
                                   retriable=exc.retriable, duration_ms=0)
@@ -228,6 +236,10 @@ class Router:
             params["ctx"] = {"session_id": session_id}
 
         key = (target.module_id, target.instance_id)
+        # Local only. Publish after validation but before awaiting transport so
+        # an interrupted call retains the same identity as a successful one.
+        if attribution is not None:
+            attribution.update(module_id=target.module_id, instance_id=target.instance_id)
         self._inflight[key] = self._inflight.get(key, 0) + 1
         if turn_id:
             self._calls.setdefault(turn_id, []).append((target, call_id))
@@ -278,7 +290,11 @@ class Router:
             self.breaker.record_success(target.module_id, target.instance_id)
             return ToolCallResult(True, tool_id, result=reply.get("result"),
                                   duration_ms=int(reply.get("duration_ms", duration_ms)),
-                                  instance_id=target.instance_id)
+                                  instance_id=target.instance_id,
+                                  observed_connection=(target.connection_id
+                                      if reply["ok"] is True and "result" in reply
+                                      and reply.get("truncated", False) is False and "error" not in reply
+                                      else None))
         error = reply.get("error") or {}
         code = str(error.get("code", "INTERNAL"))
         if code not in ERROR_CODES:

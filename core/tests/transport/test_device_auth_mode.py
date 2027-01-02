@@ -36,7 +36,7 @@ def test_a_whitelisted_module_key_is_not_a_device_approver():
     assert conn.device_key == "fp-1"
 
 
-def test_a_resolved_ui_device_is_a_device_key_approver():
+def test_a_resolved_ui_name_without_full_ik_key_proof_cannot_approve():
     conn = _bind("ui-abc123")
-    assert conn.auth_mode == "device_key"
-    assert conn.device_id == "ui-abc123"
+    assert conn.auth_mode == "module_key"
+    assert conn.device_id is None

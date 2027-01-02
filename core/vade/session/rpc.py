@@ -11,7 +11,11 @@ dispatcher (C2-owned) is what routes `ui/*` here.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import inspect
+import secrets
+from functools import partial
 from typing import Any, Awaitable, Callable, Mapping
 
 from ..errors import VadeError
@@ -19,6 +23,7 @@ from ..transport.connection import RpcError
 from .manager import SessionLog
 from .search import LIMIT_DEFAULT, LIMIT_MAX
 from .store import UNSET
+from .workspaces import Workspaces, WRITE as WORKSPACE_WRITES, require_proof as workspace_proof, live_owner as workspace_owner
 
 __all__ = ["SessionRPC", "ConnectionSink", "WRITE_METHODS", "CSRF_PARAM"]
 
@@ -34,16 +39,18 @@ __all__ = ["SessionRPC", "ConnectionSink", "WRITE_METHODS", "CSRF_PARAM"]
 #: non-authoritative cache (`models_discovered.json`) so a selected upstream id
 #: survives restart; it is bounded by the 2 s cooldown and does not change the
 #: user's session/model data, so read-only viewers may refresh it.
-WRITE_METHODS: frozenset[str] = frozenset({
+WRITE_METHODS: frozenset[str] = WORKSPACE_WRITES | frozenset({
     "ui/submit",
     "ui/interrupt",
     "ui/queue.cancel",
     "approval/decide",
     "session/model.set",
+    "session/reasoning.set",
     "session/rename",
     "session/pin",
     "session/archive",
     "session/delete",
+    "session/close",
     "session/group.create",
     "session/group.update",
     "session/group.delete",
@@ -70,14 +77,77 @@ APPROVER_MODES: dict[str, str] = {
 }
 
 
+def _live_native(connection: Any) -> bool:
+    live = getattr(connection, "native_ui_live", None)
+    return (
+        getattr(connection, "auth_mode", None) == "device_key"
+        and callable(live) and live() is True
+    )
+
+
 class ConnectionSink:
     """Adapts a C2 `Connection` to the `EventSink` protocol."""
 
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, *, quote_v1: bool = False,
+                 queued_user_v1: bool = False, native: bool = False) -> None:
         self.connection = connection
+        self.quote_v1 = quote_v1
+        self.queued_user_v1 = queued_user_v1
+        self.text_outbox_v1 = False
+        self.approval_lease = secrets.token_hex(16) if native else None
+        self.binding = object() if native else None
+        self.offers: dict[str, tuple[Any, ...]] = {}
+
+    def _project(self, row: Mapping[str, Any]) -> Mapping[str, Any]:
+        from ..audit.redact import digest_args
+
+        # Do not mutate the session's replay buffer or another peer's snapshot.
+        if self.binding is None or not _live_native(self.connection):
+            return {**row, "args": {}, "args_truncated": True}
+        args = row.get("args")
+        rid = row.get("request_id")
+        if (isinstance(rid, str) and rid and isinstance(args, Mapping)
+                and not row.get("args_truncated") and not row.get("truncated")
+                and row.get("risk") in ("low", "medium", "high")
+                and type(row.get("expires_at")) is int):
+            # Only a complete offer shown on this binding can be consumed.
+            # Lost resolution events cannot grow the cache without bound.
+            if len(self.offers) >= 256:
+                self.offers.pop(next(iter(self.offers)))
+            self.offers[rid] = (
+                row.get("session_id"), row.get("turn_id"), row.get("tool"),
+                digest_args(args), row["risk"], row["expires_at"],
+            )
+        return row
+
+    def matches(self, pending: Any) -> bool:
+        from ..audit.redact import digest_args
+
+        if pending.turn_id.startswith("page:"):
+            return self.binding is not None and self.binding is pending.page_binding
+        return self.offers.get(pending.request_id) == (
+            pending.session_id, pending.turn_id, pending.tool_id, digest_args(pending.args),
+            pending.risk, pending.expires_at_ms,
+        )
+
+    def project_snapshot(self, snapshot: dict[str, Any]) -> None:
+        rows = snapshot.get("pending_approvals")
+        if isinstance(rows, list):
+            # Page offers belong to their initiating RPC only, never a turn.
+            snapshot["pending_approvals"] = [
+                self._project(row) for row in rows
+                if not str(row.get("turn_id", "")).startswith("page:")
+            ]
 
     async def send(self, event: Mapping[str, Any]) -> None:
-        frame = {"jsonrpc": "2.0", "method": "event", "params": dict(event)}
+        wire = dict(event)
+        payload = event.get("payload")
+        if isinstance(payload, Mapping):
+            if event.get("type") == "turn.approval_required":
+                wire["payload"] = self._project(payload)
+            elif event.get("type") == "turn.approval_resolved":
+                self.offers.pop(payload.get("request_id"), None)
+        frame = {"jsonrpc": "2.0", "method": "event", "params": wire}
         send_event = getattr(self.connection, "send_event", None)
         if callable(send_event):
             await send_event(frame)
@@ -89,6 +159,7 @@ class SessionRPC:
     def __init__(self, log: SessionLog, approval: Callable[[], Any] | None = None,
                  input_port: Callable[[], Any] | None = None) -> None:
         self.log = log
+        self.workspaces = Workspaces(self)
         self._approval = approval or (lambda: None)
         #: RFC-0008: resolved lazily for the same reason `approval` is — the
         #: ask-user component may install before or after the session component.
@@ -109,7 +180,18 @@ class SessionRPC:
                 # forgot its token must be told it is read-only — that is the
                 # actionable fact, and the one the UI has a banner for.
                 self._require_writable(connection)
-                self._require_csrf(connection, arguments)
+                if method == "ui/submit" and "text_outbox_v1" in arguments:
+                    # The submit handler checks the marked proof before the usual
+                    # CSRF verifier removes it and binds this exact sink to commit.
+                    return await self.ui_submit(connection, arguments)
+                if method in WORKSPACE_WRITES:
+                    workspace_proof(connection, arguments)
+                if method == "session/reasoning.set":
+                    if getattr(connection, "auth_mode", None) == "browser_session":
+                        self._require_current_csrf(connection, arguments)
+                    arguments.pop(CSRF_PARAM, None)
+                else:
+                    self._require_csrf(connection, arguments, mandatory=method == "session/close")
             return await handler(connection, arguments)
         except VadeError as exc:
             # `data` is part of C-04's envelope (`error.data.field`); dropping
@@ -136,6 +218,8 @@ class SessionRPC:
             # provider. Read-only for the caller: it refreshes a derived, persisted
             # cache, so a read-only viewer may look at the real list too.
             "model/discover": self.model_discover,
+            "session/reasoning.get": self.session_reasoning_get,
+            "session/reasoning.set": self.session_reasoning_set,
             "session/model.get": self.session_model_get,
             "session/model.set": self.session_model_set,
             "session/usage.get": self.session_usage_get,
@@ -149,11 +233,13 @@ class SessionRPC:
             "turn/input": self.turn_input,
             "turn/input.cancel": self.turn_input_cancel,
             # RFC-0010 §5 (C-05 1.3.0): session metadata — list / verbs / groups.
+            **self.workspaces.handlers(),
             "session/list": self.session_list,
             "session/rename": self.session_rename,
             "session/pin": self.session_pin,
             "session/archive": self.session_archive,
             "session/delete": self.session_delete,
+            "session/close": self.session_close,
             "session/group.list": self.session_group_list,
             "session/group.create": self.session_group_create,
             "session/group.update": self.session_group_update,
@@ -179,6 +265,18 @@ class SessionRPC:
             # it comes from.
             self._require_writable(connection)
             self._require_csrf(connection, dict(params))
+        # A collection is private to the paired device. The source chat remains
+        # a normal shared Core conversation and is never implicitly claimed.
+        wants_origin = params.get("workspace_shared_origin_v1") is True
+        created_shared = session_id is None
+        origin_owner = workspace_owner(connection) if wants_origin else None
+        if wants_origin and created_shared:
+            workspace_proof(connection, params)
+            # Check store support before creating a shared chat.
+            _ = self.workspaces.store
+        scoped = "workspace_id" in params
+        if scoped:
+            session_id = self.workspaces.attach(connection, params, session_id)
         if session_id is not None:
             # A second attach for the same (connection, session) used to leave
             # the first SinkWorker registered: it kept delivering every event
@@ -190,10 +288,116 @@ class SessionRPC:
             # then holds exactly one worker, and the replay/snapshot below is
             # the only source of any given seq.
             self._retire_sink(connection_key, session_id)
-        result = await self.log.attach(session_id, last_seq, ConnectionSink(connection))
+        # RFC-0019 proposal: per live (socket, session), never a device-wide
+        # claim. No echo means no support. Existing requests are unchanged.
+        quote_v1 = (
+            params.get("quote_v1") is True and bool(connection_key)
+            and bool(getattr(connection, "device_id", None))
+            and getattr(connection, "auth_mode", None) in {"browser_session", "device_key", "module_key"}
+        )
+        # RFC-0022 is independent of quote_v1. A module, an anonymous
+        # connection or a truthy string must never get the UI body projection.
+        queued_user_v1 = (
+            params.get("queued_user_v1") is True and bool(connection_key)
+            and bool(getattr(connection, "device_id", None))
+            and getattr(connection, "auth_mode", None) in {"browser_session", "device_key"}
+        )
+        native = (params.get("native_approval_v1") is True and bool(session_id)
+                  and bool(connection_key) and _live_native(connection))
+        sink = ConnectionSink(connection, quote_v1=quote_v1, queued_user_v1=queued_user_v1,
+                              native=native)
+        # A cursor alone cannot prove which decisions remain outstanding.
+        result = await self.log.attach(session_id, None if native else last_seq, sink)
         self._sinks[(connection_key, result.session_id)] = result.sink_id
-        return {"session_id": result.session_id, "from_seq": result.from_seq,
-                "snapshot": result.snapshot}
+        bind = getattr(connection, "bind_session_cleanup", None)
+        if callable(bind):
+            # Hold only the exact registration IDs, not a snapshot or replay.
+            bind(result.session_id, partial(self._retire_sink, connection_key,
+                                            result.session_id, expected=result.sink_id))
+        response = {"session_id": result.session_id, "from_seq": result.from_seq, "snapshot": result.snapshot}
+        if wants_origin and self.workspaces.resolve_origin(
+                connection, result.session_id, created=created_shared, original_owner=origin_owner):
+            response["workspace_shared_origin_v1"] = True
+        if scoped:
+            response["workspace_id"] = params["workspace_id"]
+        if result.snapshot is not None:
+            sink.project_snapshot(result.snapshot)
+            if native and self.native_binding(connection, result.session_id) is sink.binding:
+                response["native_approval_v1"] = True
+                response["approval_lease"] = sink.approval_lease
+        if quote_v1:
+            response["quote_v1"] = True
+        if queued_user_v1:
+            response["queued_user_v1"] = True
+        if session_id and params.get("text_outbox_v1") is True:
+            sink.text_outbox_v1 = (
+                result.session_id == session_id and self._active_sink(connection, session_id) is sink
+                and self._outbox_writable(connection, session_id)
+            )
+            response["text_outbox_v1"] = sink.text_outbox_v1
+        return response
+
+    def _active_sink(self, connection: Any, session_id: str) -> ConnectionSink | None:
+        key = self._connection_key(connection)
+        sink_id = self._sinks.get((key, session_id))
+        if not key or sink_id is None:
+            return None
+        worker = self.log._sinks.get(session_id, {}).get(sink_id)
+        if (worker is None or worker.dropped
+                or getattr(worker.sink, "connection", None) is not connection):
+            return None
+        return worker.sink
+
+    def _outbox_writable(self, connection: Any, session_id: str) -> bool:
+        """RFC-0032: a read projection is never evidence of delayed write permission."""
+        if self._read_only(connection) or not getattr(connection, "device_id", None):
+            return False
+        session = self.log.get_session(session_id)
+        if session is None or session.state != "open":
+            return False
+        if getattr(connection, "auth_mode", None) == "browser_session":
+            live = getattr(connection, "browser_ui_live", None)
+            return getattr(connection, "browser_session", False) is True and callable(live) and live() is True
+        return _live_native(connection)
+
+    def _check_outbox(self, connection: Any, params: Mapping[str, Any]) -> Callable[[], None]:
+        sid = params.get("session_id")
+        if not isinstance(sid, str) or not sid or params["text_outbox_v1"] is not True:
+            raise VadeError("INVALID_ARGUMENT", "invalid outbox request")
+        sink = self._active_sink(connection, sid)
+        csrf_hash = getattr(connection, "csrf_hash", None)
+
+        def check_current() -> None:
+            self._require_writable(connection)
+            # An old submission must not inherit a grant from a successful
+            # attach that took place while it waited. This check is synchronous.
+            if (sink is None or self._active_sink(connection, sid) is not sink or not sink.text_outbox_v1
+                    or not self._outbox_writable(connection, sid)
+                    or csrf_hash != getattr(connection, "csrf_hash", None)):
+                raise VadeError("PERMISSION_DENIED", "text outbox requires a live writable UI attachment")
+
+        check_current()
+        if getattr(connection, "csrf_required", False):
+            # The generic CSRF verifier caches successes. A delayed write must
+            # still prove the original pairing on EACH frame, even after a hit.
+            proof = params.get(CSRF_PARAM)
+            if not isinstance(proof, str) or not proof or not hmac.compare_digest(
+                hashlib.sha256(proof.encode("utf-8")).hexdigest(), csrf_hash or ""
+            ):
+                raise VadeError("ORIGIN_MISMATCH", "the outbox requires this session's CSRF proof")
+        parts = params.get("content")
+        if not (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], Mapping)
+                and set(parts[0]) == {"type", "text"} and parts[0]["type"] == "text"
+                and isinstance(parts[0]["text"], str) and parts[0]["text"].strip()):
+            raise VadeError("INVALID_ARGUMENT", "outbox requires one plain text part")
+        return check_current
+
+    def native_binding(self, connection: Any, session_id: str) -> object | None:
+        sink = self._active_sink(connection, session_id)
+        return sink.binding if sink is not None and _live_native(connection) else None
+
+    def _quotes_enabled(self, connection: Any, session_id: str) -> bool:
+        return getattr(self._active_sink(connection, session_id), "quote_v1", False) is True
 
     async def ui_detach(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         session_id = params.get("session_id")
@@ -203,9 +407,12 @@ class SessionRPC:
         sink_id = self._sinks.pop(key, None)
         if sink_id is None:
             raise VadeError("NOT_FOUND", "this connection is not attached to that session")
+        bind = getattr(connection, "bind_session_cleanup", None)
+        if callable(bind):
+            bind(session_id, None)
         return {"ok": await self.log.detach(session_id, sink_id)}
 
-    def _retire_sink(self, connection_key: str, session_id: str) -> None:
+    def _retire_sink(self, connection_key: str, session_id: str, *, expected: str | None = None) -> None:
         """Unregister and discard the sink this connection has for a session.
 
         `drop()` and not `SessionLog.detach()`: detach writes its stop sentinel
@@ -216,6 +423,8 @@ class SessionRPC:
         once. The id leaves `SessionRPC._sinks` first, so the two maps cannot
         disagree about who is attached.
         """
+        if expected is not None and self._sinks.get((connection_key, session_id)) != expected:
+            return
         sink_id = self._sinks.pop((connection_key, session_id), None)
         if sink_id is None:
             return
@@ -226,6 +435,12 @@ class SessionRPC:
             worker.drop()
 
     async def ui_submit(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        guard = None
+        if "text_outbox_v1" in params:
+            arguments = dict(params)
+            guard = self._check_outbox(connection, arguments)
+            self._require_csrf(connection, arguments, mandatory=True)
+            params = arguments
         session_id = params.get("session_id")
         content = params.get("content")
         client_msg_id = params.get("client_msg_id")
@@ -253,6 +468,8 @@ class SessionRPC:
             content,  # type: ignore[arg-type]
             client_msg_id,
             device_id=getattr(connection, "device_id", None) or None,
+            **({"quote_v1": True} if self._quotes_enabled(connection, session_id) else {}),
+            **({"before_commit": guard} if guard is not None else {}),
         )
         return {"turn_id": turn.id, "queue_pos": pos}
 
@@ -350,13 +567,33 @@ class SessionRPC:
         by = (getattr(connection, "device_id", None)
               or getattr(connection, "device_key", None)
               or "admin")
-        resolved = port.decide(request_id, decision, scope, by=str(by), actor_kind=actor_kind)
+        options: dict[str, Any] = {}
+        if actor_kind == "device_key":
+            session_id = params.get("session_id")
+            lease = params.get("approval_lease")
+            if (not isinstance(session_id, str) or not session_id or params.get("scope") != "once"
+                    or not isinstance(lease, str) or len(lease) != 32 or not lease.isascii()):
+                raise VadeError("APPROVER_INVALID", "expected a live native once-only approval")
+            sink = self._active_sink(connection, session_id)
+            if (sink is None or sink.binding is None or not _live_native(connection)
+                    or not secrets.compare_digest(lease, sink.approval_lease)):
+                raise VadeError("APPROVER_INVALID", "approval attachment is no longer active")
+
+            def guard(pending: Any) -> bool:
+                return (
+                    self.native_binding(connection, session_id) is sink.binding
+                    and connection.device_id == by and pending.session_id == session_id
+                    and pending.request_id == request_id and sink.matches(pending)
+                )
+
+            options["native_guard"] = guard
+        resolved = port.decide(request_id, decision, scope, by=str(by), actor_kind=actor_kind, **options)
 
         if inspect.isawaitable(resolved):
             resolved = await resolved
-        ok = True
+        ok = actor_kind != "device_key"
         if isinstance(resolved, tuple) and len(resolved) == 2:
-            ok = bool(resolved[0])
+            ok = resolved[0] is True if actor_kind == "device_key" else bool(resolved[0])
         # No `turn.approval_resolved` here. `ApprovalManager.decide` is the
         # single emitter for an allowed request — it writes through the loop's
         # turn guard, so a decision can never land after the terminal event.
@@ -436,6 +673,50 @@ class SessionRPC:
             "discovered_at": getattr(resolver, "discovered_at", None),
             "cached": int(getattr(resolver, "discovery_generation", 0) or 0) == before,
         }
+
+    @staticmethod
+    def _require_current_csrf(connection: Any, params: Mapping[str, Any]) -> None:
+        # Unlike legacy cached frame checks, each browser write proves the current pairing.
+        token = params.get(CSRF_PARAM)
+        expected = getattr(connection, "csrf_hash", None)
+        if (not isinstance(token, str) or not token or not isinstance(expected, str)
+                or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected)):
+            raise VadeError("ORIGIN_MISMATCH", "this write needs the session's current CSRF proof")
+
+    def _reasoning_session(self, connection: Any, params: Mapping[str, Any]) -> str:
+        sid = params.get("session_id")
+        if not isinstance(sid, str) or not sid:
+            raise VadeError("INVALID_ARGUMENT", "session_id is required")
+        browser_live = getattr(connection, "browser_ui_live", None)
+        verified = (_live_native(connection) or
+                    (getattr(connection, "auth_mode", None) == "browser_session" and
+                     getattr(connection, "browser_session", False) is True and
+                     bool(getattr(connection, "device_id", None)) and
+                     callable(browser_live) and browser_live() is True))
+        if not verified or self._active_sink(connection, sid) is None:
+            raise VadeError("PERMISSION_DENIED", "a current UI session attachment is required")
+        return sid
+
+    async def session_reasoning_get(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        return self.log.reasoning_state(self._reasoning_session(connection, params))
+
+    async def session_reasoning_set(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        sid = self._reasoning_session(connection, params)
+        if not self._outbox_writable(connection, sid):
+            raise VadeError("PERMISSION_DENIED", "a live writable UI attachment is required")
+        state = self.log.reasoning_state(sid)
+        model, effort = params.get("model_id"), params.get("effort")
+        if not isinstance(model, str) or "effort" not in params:
+            raise VadeError("INVALID_ARGUMENT", "expected model_id and effort (null clears)")
+        if model != state["model_id"]:
+            raise VadeError("UNAVAILABLE", "effective model changed", data={"reason": "model_changed"})
+        if not state["options"]:
+            raise VadeError("UNAVAILABLE", "model has no declared reasoning controls")
+        if effort is not None and (not isinstance(effort, str) or effort not in state["options"]):
+            raise VadeError("INVALID_ARGUMENT", "effort not supported by the selected model")
+        # No suspension between checking the live attachment/model and writing.
+        self.log.store.set_reasoning(sid, model, effort)
+        return {**state, "effort": effort}
 
     async def session_model_get(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         session_id = params.get("session_id")
@@ -588,6 +869,18 @@ class SessionRPC:
                                               by=self._who(connection))
         return {"ok": True, "archived_at": session.archived_at}
 
+    async def session_close(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        """A new, explicit write. Detaching and archiving never mean close."""
+        session_id = params.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise VadeError("INVALID_ARGUMENT", "session_id is required", data={"field": "session_id"})
+        if (getattr(connection, "auth_mode", None) not in {"device_key", "browser_session"}
+                or not getattr(connection, "device_id", None)
+                or self._active_sink(connection, session_id) is None):
+            raise VadeError("PERMISSION_DENIED", "close requires an attached authenticated UI")
+        session = await self.log.close_session(session_id, by=self._who(connection))
+        return {"ok": True, "state": session.state}
+
     async def session_delete(self, connection: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         """§8.2: the double-confirm dialog already happened client-side."""
         session_id = params.get("session_id")
@@ -717,7 +1010,7 @@ class SessionRPC:
         )
 
     @staticmethod
-    def _require_csrf(connection: Any, params: dict[str, Any]) -> None:
+    def _require_csrf(connection: Any, params: dict[str, Any], *, mandatory: bool = False) -> None:
         """Double-submit CSRF for write frames on a cookie-authenticated socket.
 
         `params.csrf` is the token the page read from `__Host-ac_csrf`; the
@@ -738,7 +1031,7 @@ class SessionRPC:
         # Tokens the page does send are still verified (and cached), which is
         # what browser builds use; native cookie clients (no Origin) cannot
         # read __Host-ac_csrf and are exempt at the connection level.
-        if token is None:
+        if token is None and not mandatory:
             return
         accepts = getattr(connection, "accepts_csrf", None)
         if callable(accepts) and accepts(token):

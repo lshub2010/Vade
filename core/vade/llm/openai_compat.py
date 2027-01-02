@@ -119,6 +119,7 @@ class OpenAICompatProvider:
         stream: bool = True,
         model: str | None = None,
         attribution: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[Delta]:
         import httpx  # local import: the core must start without httpx
 
@@ -127,6 +128,8 @@ class OpenAICompatProvider:
         # builtin call has no module, which is exactly what `llm.call` records.
         requested = model.split("/", 1)[1] if model and model.startswith("builtin/") else model
         body: dict[str, Any] = {"model": requested or self.model, "messages": list(messages), "stream": stream}
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = reasoning_effort
         if stream:
             # RFC-0005 §6.1: OpenAI-compatible servers report no usage for a
             # streamed completion unless asked. Without this every turn lands

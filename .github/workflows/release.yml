@@ -7,10 +7,12 @@ name: Release
 # Ordering: publish the client release first, wait for its Release build to
 # finish, then push the matching tag here. The client job downloads those
 # assets by tag and fails loudly if they are missing.
+# Exception: v0.8.0-beta freezes only the server pieces here, before either
+# release. Join the reviewed client offline, then reproduce during promotion.
 on:
   push:
     tags:
-      # 通用规则，不写死任何版本：发 0.2.0 / 1.0.0 都不用再改这个文件。
+      # 通用触发规则；SDK 与模块依赖另由 stamp_sdk_version.py 严格校验。
       # GitHub 的 tag 通配符里 `*` 跨 `.` 但不跨 `/`，所以这两条各管一半：
       #   v*.*.*    正式版：v0.2.0、v1.0.0
       #   v*.*.*-*  预发布：v0.2.0-beta.1、v0.2.0-rc.1
@@ -19,7 +21,7 @@ on:
       - "v*.*.*"
       - "v*.*.*-*"
       - "!v0.8.0-beta.1"
-      - "!v0.8.0-beta"  # reviewed artifacts only; never use the legacy publisher
+      - "!v0.8.0-beta"
   workflow_dispatch:
     inputs:
       tag:
@@ -27,56 +29,91 @@ on:
         required: true
         type: string
 
+      ci_run_id:
+        type: string
+        description: "0.8 only: successful manual CI run for this Core + seven module SHAs"
+      client_manifest_sha256:
+        type: string
+        description: "0.8 only: SHA-256 of independently verified client manifest"
+
 permissions:
-  contents: write
+  actions: read
+  contents: read
 
 concurrency:
-  # Actions folds case and replaces pending runs even when cancel-in-progress is
-  # false. Never queue a refused beta request in a legacy/promotion group.
   group: >-
-    ${{ ((contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta","v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == ''))
-    && format('reserved-v080-legacy-core-{0}', github.run_id))
-    || format('release-{0}', github.event.release.tag_name || inputs.tag || github.ref_name) }}
+    ${{ (contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta","v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) && format('reserved-v080-core-{0}', github.run_id) || format('release-{0}', inputs.tag || github.ref_name) }}
   cancel-in-progress: false
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  STAMP_HELPER: .release-tools/tools/stamp_sdk_version.py
 
 jobs:
-  legacy-target:
-    name: Check legacy release target
+  source:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions: {}
+    timeout-minutes: 10
+    outputs:
+      pins: ${{ steps.receipt.outputs.pins }}
     steps:
-      - name: Reject the reviewed beta before checkout, packaging or upload
-        shell: bash
+      - name: Refuse unbound beta builds; keep legacy release path separate
         env:
-          TARGET: ${{ inputs.tag || github.ref_name }}
           REQUESTED_TAG: ${{ inputs.tag }}
-          IS_RESERVED: ${{ (contains(fromJSON('["v0.8.0-beta","refs/tags/v0.8.0-beta","v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) || github.ref == 'refs/tags/v0.8.0-beta' || github.ref == 'refs/tags/v0.8.0-beta.1' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')) }}
+          CI_RUN: ${{ inputs.ci_run_id }}
+          CLIENT_DIGEST: ${{ inputs.client_manifest_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          case "${TARGET,,}" in v0.8.0-beta.1|refs/tags/v0.8.0-beta.1) exit 1 ;; esac
-          [[ "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta.1 ]]
-          reserved=v0.8.0-beta
-          # Match the case-insensitive scheduler reservation. Fail closed if
-          # the scheduler classification is missing or disagrees with this gate.
-          if [[ "$IS_RESERVED" != false || "${TARGET,,}" == "$reserved" ||
-                "${TARGET,,}" == "refs/tags/$reserved" || "${GITHUB_REF,,}" == "refs/tags/$reserved" ]]; then
-            echo "::error::This beta is reserved for reviewed promotion; a legacy manual run needs a different tag."
-            exit 1
-          fi
+          # Keep main's legacy guard, except for the exact read-only candidate below.
           case "$GITHUB_EVENT_NAME" in
-            workflow_dispatch) [[ -n "$REQUESTED_TAG" && "$TARGET" == "$REQUESTED_TAG" ]] ;;
-            push) [[ "$GITHUB_REF" == "refs/tags/$TARGET" ]] ;;
+            workflow_dispatch) [[ -n "$REQUESTED_TAG" && "$RELEASE_TAG" == "$REQUESTED_TAG" ]] ;;
+            push) [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]] ;;
             *) exit 1 ;;
           esac
-          [[ -n "$TARGET" && "$TARGET" != -* ]]
-          git check-ref-format "refs/tags/$TARGET"
+          [[ "$RELEASE_TAG" != -* && "$RELEASE_TAG" != */* ]]
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          # The numbered lane has a separate read-only workflow and promoter.
+          # Fail even if a manual caller uses a different target on its tag.
+          case "${RELEASE_TAG,,}" in v0.8.0-beta.1|refs/tags/v0.8.0-beta.1) exit 1 ;; esac
+          [[ "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta.1 ]]
+          if [[ "$RELEASE_TAG" != v0.8.0-beta ]]; then
+            [[ "${RELEASE_TAG,,}" != v0.8.0-beta && "${GITHUB_REF,,}" != refs/tags/v0.8.0-beta ]]
+            exit 0
+          fi
+          test "$GITHUB_REPOSITORY" = lshub2010/Vade
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REF" = refs/tags/v0.8.0-beta
+          test "${{ github.workflow_sha }}" = "$GITHUB_SHA"
+          [[ "$CI_RUN" =~ ^[1-9][0-9]*$ && "$CLIENT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" | jq -e --arg run "$CI_RUN" '
+            .id == ($run|tonumber) and .repository.full_name == env.GITHUB_REPOSITORY and
+            .head_repository.full_name == env.GITHUB_REPOSITORY and .head_sha == env.GITHUB_SHA and
+            .event == "workflow_dispatch" and .run_attempt == 1 and .path == ".github/workflows/ci.yml" and
+            .status == "completed" and .conclusion == "success"'
+
+      - uses: actions/checkout@v4
+        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci_run_id }}
+          name: candidate-module-shas
+          path: candidate-module-shas
+      - name: Verify the CI receipt and all seven tags before any build
+        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        id: receipt
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pins="$(python3 tools/beta_release.py preflight candidate-module-shas "$GITHUB_SHA")"
+          echo "pins=$pins" >> "$GITHUB_OUTPUT"
 
   core:
-    needs: legacy-target
+    needs: source
     name: core / linux-${{ matrix.arch }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -91,19 +128,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Check Core HEAD before installing or running any build tools
+        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      # workflow_dispatch can rebuild an older tag without the stamp helper.
+      # Execute the workflow revision's helper against the separate tag sources.
+      - name: Check out release helper at the workflow commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: tools/stamp_sdk_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # A historical tag can predate the runtime-only Cargo feature.
+      - name: Select the binding feature supported by this tag
+        id: protocol
+        run: |
+          if grep -q '^uniffi-runtime *=' protocol/core/Cargo.toml; then
+            echo 'feature=uniffi-runtime' >> "$GITHUB_OUTPUT"
+          else
+            echo 'feature=uniffi' >> "$GITHUB_OUTPUT"
+          fi
       - name: Build protocol native library
         uses: houseabsolute/actions-rust-cross@v1
         with:
           command: build
           target: ${{ matrix.target }}
-          args: "--release --features uniffi --lib"
+          args: "--locked --release --features ${{ steps.protocol.outputs.feature }} --lib"
           working-directory: protocol/core
       - name: Locate native library
         id: so
@@ -122,6 +182,13 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Check the source tag did not move
+        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Stamp the SDK sources in the Core archive
+        run: |
+          pin="$(python "$STAMP_HELPER" --pin "$RELEASE_TAG")"
+          python "$STAMP_HELPER" "$RELEASE_TAG" "$pin"
       - name: Package
         run: |
           chmod +x tools/package_core.sh
@@ -135,58 +202,43 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  # 7 个模块 wheel 的 pyproject 都写死 `vade-sdk==0.1.*`，而这份 release
-  # 以前从不构建 vade-sdk，PyPI 上也没有同名包（/pypi/vade-sdk/json 是 404）。
-  # 后果不是理论风险：下载 release 里的 echo_module-1.0.0-py3-none-any.whl
-  # 在干净环境里装不上——
-  #   ERROR: Could not find a version that satisfies the requirement vade-sdk==0.1.*
-  # 所以 sdk 必须排在 modules 之前，并随同一个 release 发出去。
+  # Each job has a separate checkout. Stamp both with the same release helper.
   sdk:
-    needs: legacy-target
+    needs: source
     name: sdk / wheel
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Check Core HEAD before installing or running any build tools
+        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      # workflow_dispatch can rebuild an older tag without the stamp helper.
+      # Execute the workflow revision's helper against the separate tag sources.
+      - name: Check out release helper at the workflow commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: tools/stamp_sdk_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Check the source tag did not move
+        if: env.RELEASE_TAG == 'v0.8.0-beta'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install build tooling
         run: python -m pip install -U pip build packaging
-      - name: Derive a PEP 440 version from the release tag
+      - name: Stamp the SDK wheel sources and verify the module constraint
         id: ver
-        env:
-          # 模块仓钉的区间；sdk 版本掉出这个区间就没人能装。
-          MODULE_PIN: "==0.2.*"
         run: |
-          # tag `v0.1.0-beta.3` 不是合法 PEP 440，不能直接当版本号。
-          # 用「基础版本 + 本地版本段」表达预发布：0.1.0 -> 0.1.0+b03。
-          # 为什么不是 `0.1.0b3`（hatch-vcs 从 tag 推导的自然结果）：模块依赖
-          # 是 `vade-sdk==0.1.*`，而 pip 对 pre-release 默认不认这个匹配——
-          # 实测 pip 24.0 报 "No matching distribution found for vade-sdk==0.1.*
-          # (from versions: 0.1.0b3)"，只有加 --pre 才能装（uv 反而能装，
-          # 两个安装器行为不一致）。本地版本段 `+bNN` 在 pip 和 uv 下都能解析，
-          # 且每个 beta 拿到不同文件名，升级路径清楚。
-          # 补零到两位是因为本地版本段按字符串比较：+b12 会排在 +b3 之前。
-          tag="${RELEASE_TAG#v}"
-          base="${tag%%-*}"
-          suffix=""
-          case "$tag" in
-            *-beta)   suffix="b00" ;;
-            *-beta.*)
-              n="${tag##*-beta.}"
-              # 只认纯数字：`-beta.3.1` 这种形状该由人来决定版本号，别猜一个出来。
-              [[ "$n" =~ ^[0-9]+$ ]] || {
-                echo "无法从 tag '$RELEASE_TAG' 推导 sdk 版本：beta 编号必须是纯数字" >&2
-                exit 1
-              }
-              suffix="$(printf 'b%02d' "$n")"
-              ;;
-          esac
-          version="$base"
-          [ -n "$suffix" ] && version="${base}+${suffix}"
+          MODULE_PIN="$(python "$STAMP_HELPER" --pin "$RELEASE_TAG")"
+          version="$(python "$STAMP_HELPER" "$RELEASE_TAG" "$MODULE_PIN")"
           python -c "
           import sys
           from packaging.specifiers import SpecifierSet
@@ -198,18 +250,6 @@ jobs:
           " "$version" "$MODULE_PIN"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sdk version: $version"
-      - name: Stamp the derived version into the package
-        env:
-          SDK_VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          # 版本号只有一处真相：CI 从 tag 推导，同时写进 pyproject 与
-          # `vade_sdk.__version__`，否则 wheel 会自报一个和文件名不符的版本。
-          sed -i "s/^version = \"0\.1\.0\"/version = \"${SDK_VERSION}\"/" sdk/python/pyproject.toml
-          sed -i "s/^__version__ = \"0\.1\.0\"/__version__ = \"${SDK_VERSION}\"/" sdk/python/vade_sdk/__init__.py
-          # sed 没命中说明源码里的字面量被改过；宁可这里红，也不要发一个
-          # 版本号没跟着 tag 走的 wheel。
-          grep -qx "version = \"${SDK_VERSION}\"" sdk/python/pyproject.toml
-          grep -qx "__version__ = \"${SDK_VERSION}\"" sdk/python/vade_sdk/__init__.py
       - name: Build sdk wheel
         run: |
           cd sdk/python
@@ -239,12 +279,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # needs: 让模块构建拿到 sdk 的 artifact，并在发版前就证明依赖可解析。
-    needs: sdk
+    needs: [source, sdk]
     strategy:
       fail-fast: false
       matrix:
+        # Only the original seven. Optional modules (e.g. Scheduler) release
+        # independently, against the already verified SDK wheel.
         module: [echo, fs, shell, web, model, memory, mcp-bridge]
     steps:
+      # workflow_dispatch can rebuild an older tag without the stamp helper.
+      # Execute the workflow revision's helper against the separate tag sources.
+      - name: Check out release helper at the workflow commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: tools/stamp_sdk_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -253,23 +305,34 @@ jobs:
           name: sdk
           path: sdk-dist
       - name: Build wheel from the matching module tag
+        env:
+          PINS: ${{ needs.source.outputs.pins }}
+          MODULE: ${{ matrix.module }}
         run: |
           git clone --depth 1 --branch "$RELEASE_TAG" \
             "https://github.com/lshub2010/vade-module-${{ matrix.module }}.git" src
+          if [[ "$RELEASE_TAG" = v0.8.0-beta ]]; then
+            expected="$(jq -er --arg key "$MODULE" '.[$key]' <<< "$PINS")"
+            test "$(git -C src rev-parse HEAD)" = "$expected"
+          fi
           python -m pip install -U pip build
-          # 把这版 sdk 装进构建解释器：模块 pyproject 要求 vade-sdk==0.1.*，
-          # 依赖解析不了就没法构建（也复现用户看到的那条报错）。
-          python -m pip install --no-index --find-links sdk-dist vade-sdk
+          # Use the SDK wheel from this run, never an index or a fallback sdist.
+          python -m pip install --no-index --only-binary=:all: --find-links sdk-dist vade-sdk
           cd src
+          test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
+          python "../$STAMP_HELPER" --stage-module "$RELEASE_TAG" "${{ matrix.module }}" --disposable-clone
           python -m build --outdir ../dist
           cp manifest.json ../dist/
+          if [[ "$RELEASE_TAG" = v0.8.0-beta ]]; then
+            git rev-parse HEAD > ../dist/commit.txt
+          fi
           ls -lh ../dist
       - name: Verify the module wheel resolves against the released sdk
         run: |
           # 这一步才是「发布产物可安装」的真证据：干净 venv、只用本地产物、
           # 不访问任何 index，等价于用户下载 release 后装模块 wheel 的过程。
           python -m venv /tmp/module-verify
-          /tmp/module-verify/bin/pip install --no-index \
+          /tmp/module-verify/bin/pip install --no-index --only-binary=:all: \
             --find-links dist --find-links sdk-dist \
             "${{ matrix.module }}-module"
           # 顶层包名不都是 <name>_module（mcp-bridge 装的是 mcp_bridge），
@@ -285,6 +348,12 @@ jobs:
           print("vade-sdk resolved to", md.version("vade-sdk"))
           ' "${{ matrix.module }}-module"
           /tmp/module-verify/bin/pip check
+          if [[ "$RELEASE_TAG" = v0.8.0-beta ]]; then
+            module="${{ matrix.module }}_module"
+            if [[ "$module" = mcp-bridge_module ]]; then module=mcp_bridge; fi
+            /tmp/module-verify/bin/python -m "$module" --check > installed.json
+            python -c 'import json; assert json.load(open("installed.json")) == json.load(open("dist/manifest.json"))'
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: module-${{ matrix.module }}
@@ -292,7 +361,8 @@ jobs:
           if-no-files-found: error
 
   client:
-    needs: legacy-target
+    if: inputs.tag != 'v0.8.0-beta' && github.ref != 'refs/tags/v0.8.0-beta' && !contains(fromJSON('["v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) && github.ref != 'refs/tags/v0.8.0-beta.1'
+    needs: source
     name: client / release assets
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -312,14 +382,49 @@ jobs:
           path: dist/client/*
           if-no-files-found: error
 
+  stage:
+    if: inputs.tag == 'v0.8.0-beta'
+    needs: [core, sdk, modules]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci_run_id }}
+          name: candidate-module-shas
+          path: parts/candidate-module-shas
+      - name: Freeze server artifacts before the first Release
+        env:
+          CI_RUN: ${{ inputs.ci_run_id }}
+          CLIENT_DIGEST: ${{ inputs.client_manifest_sha256 }}
+        run: |
+          test -s docs/release/v0.8.0-beta.md
+          python3 tools/beta_release.py prepare parts server "$GITHUB_SHA" "$CLIENT_DIGEST" "$CI_RUN" "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vade-0.8.0-beta-server
+          path: server/*
+          if-no-files-found: error
+
   publish:
+    if: inputs.tag != 'v0.8.0-beta' && github.ref != 'refs/tags/v0.8.0-beta' && !contains(fromJSON('["v0.8.0-beta.1","refs/tags/v0.8.0-beta.1"]'), inputs.tag || github.ref_name) && github.ref != 'refs/tags/v0.8.0-beta.1'
+    permissions:
+      contents: write
     name: publish release
     needs: [core, sdk, modules, client]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist

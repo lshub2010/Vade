@@ -111,11 +111,12 @@ from typing import Any, Iterable, Iterator, Sequence
 from ..errors import VadeError
 from ..logging import get_logger
 from .models import (
-    TERMINAL_STATES, Event, Message, Session, SessionGroup, SubagentRun, SubagentState,
+    CANCELLED_BEFORE_EXECUTION, TERMINAL_STATES, Event, Message, Session, SessionGroup, SubagentRun, SubagentState,
     Turn, TurnState, now_ms,
 )
 from .search import LIMIT_DEFAULT, SearchHit, escape_like, find_ascii_ci, make_snippet
 from .store import UNSET, SessionStore
+from .workspaces import SCHEMA as WORKSPACE_SCHEMA
 
 __all__ = ["SQLiteStore", "WAL_CHECKPOINT_BYTES"]
 
@@ -215,13 +216,16 @@ CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent
     ON subagent_runs(parent_session_id, created_at);
 """
 
-#: RFC-0006 §9.1 rows 12: appended columns, applied to pre-existing databases.
-#: The three ALTERs per table are additive; SQLite has no `ADD COLUMN IF NOT
+#: Appended columns, applied to new and pre-existing databases.
+#: The ALTERs are additive; SQLite has no `ADD COLUMN IF NOT
 #: EXISTS`, so the presence check happens in `_ensure_columns`.
 _APPENDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "messages": (
         ("partial", "INTEGER NOT NULL DEFAULT 0"),
         ("superseded_by", "TEXT"),
+        # Model-only function calls. turns.tool_calls holds audit summaries,
+        # which cannot reproduce the original IDs, argument strings or batches.
+        ("tool_calls", "TEXT"),
     ),
     "turns": (
         ("root_turn_id", "TEXT"),
@@ -232,11 +236,14 @@ _APPENDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("user_message_id", "TEXT"),
         ("partial_message_id", "TEXT"),
         ("user_parts", "TEXT"),
+        ("guard_pending", "INTEGER NOT NULL DEFAULT 0"),
     ),
     #: RFC-0010 §4.2: user-facing metadata. All columns are additive with safe
     #: defaults; `updated_at` is backfilled to `created_at` right after the
     #: ALTERs (below), so pre-RFC sessions sort by their last-known activity.
     "sessions": (
+        ("reasoning_model", "TEXT"),
+        ("reasoning_effort", "TEXT"),
         ("group_id", "TEXT"),
         ("icon", "TEXT"),
         ("color", "TEXT"),
@@ -273,6 +280,27 @@ def _parts_json(message: Message) -> str | None:
     return json.dumps([dict(p) for p in message.parts], ensure_ascii=False)
 
 
+def _stored_calls(raw: str | None) -> tuple[dict[str, Any], ...]:
+    """Read a complete assistant batch or leave it unpaired for prompt filtering."""
+    if not raw:
+        return ()
+    try:
+        calls = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return ()
+    if not isinstance(calls, list):
+        return ()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            return ()
+        fn = call.get("function")
+        if (not isinstance(call.get("id"), str) or not call["id"]
+                or not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]
+                or not isinstance(fn.get("arguments"), str)):
+            return ()
+    return tuple(calls)
+
+
 def _message_from_row(row: sqlite3.Row) -> Message:
     """Decode one row, tolerating a database that predates `parts`.
 
@@ -299,6 +327,7 @@ def _message_from_row(row: sqlite3.Row) -> Message:
         partial=bool(row["partial"]) if "partial" in columns else False,
         superseded_by=row["superseded_by"] if "superseded_by" in columns else None,
         parts=parts,
+        tool_calls=_stored_calls(row["tool_calls"]) if "tool_calls" in columns else (),
     )
 
 
@@ -399,7 +428,7 @@ class SQLiteStore(SessionStore):
             # WAL-only: on log restart (after a completed checkpoint) the writer
             # truncates the sidecar instead of leaving it at its high-water mark.
             self._conn.execute("PRAGMA journal_size_limit=0")
-            self._conn.executescript(_SCHEMA)
+            self._conn.executescript(_SCHEMA + WORKSPACE_SCHEMA)
             # RFC-0005 §5.3: two nullable columns, added idempotently so an
             # existing sessions.db keeps working (PRAGMA first, ALTER only when
             # the column is really missing). NULL = "no override".
@@ -465,6 +494,10 @@ class SQLiteStore(SessionStore):
     def _message_columns(self) -> set[str]:
         rows = self._conn.execute("PRAGMA table_info(messages)").fetchall()
         return {str(row[1]) for row in rows}
+
+    def workspace_transaction(self):
+        """Use the session database so membership and document capture are atomic."""
+        return self._transaction()
 
     # ------------------------------------------------------------------ txn
     @contextmanager
@@ -825,8 +858,12 @@ class SQLiteStore(SessionStore):
                 for turn_id in turn_ids:
                     cursor = conn.execute(
                         "UPDATE turns SET state=?, ended_at=COALESCE(ended_at, ?),"
-                        f" stopped_reason=? WHERE id=? AND state NOT IN ({placeholders})",
-                        (TurnState.INTERRUPTED.value, now, reason, turn_id, *terminal),
+                        # Keep the public restart event, but distinguish a dead
+                        # guard from a real interruption for prompt history.
+                        " stopped_reason=CASE WHEN guard_pending THEN ? ELSE ? END,"
+                        f" guard_pending=0 WHERE id=? AND state NOT IN ({placeholders})",
+                        (TurnState.INTERRUPTED.value, now, CANCELLED_BEFORE_EXECUTION,
+                         reason, turn_id, *terminal),
                     )
                     # Another process reconciled it between our SELECT and this
                     # UPDATE (or it finished for real): count only our writes.
@@ -995,13 +1032,14 @@ class SQLiteStore(SessionStore):
         if msgs:
             conn.executemany(
                 "INSERT INTO messages(id, session_id, turn_id, role, content, seq, name,"
-                " tool_call_id, created_at, partial, superseded_by, parts)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                " tool_call_id, created_at, partial, superseded_by, parts, tool_calls)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     (m.id, m.session_id, m.turn_id, m.role, m.content,
                      m.seq if message_seq is None else message_seq,
                      m.name, m.tool_call_id, m.created_at, int(bool(m.partial)),
-                     m.superseded_by, _parts_json(m))
+                     m.superseded_by, _parts_json(m),
+                     json.dumps(m.tool_calls, ensure_ascii=False) if m.tool_calls else None)
                     for m in msgs
                 ],
             )
@@ -1022,8 +1060,8 @@ class SQLiteStore(SessionStore):
             "INSERT INTO turns(id, session_id, state, started_at, ended_at, client_msg_id,"
             " user_text, stopped_reason, error_code, error_message, usage, tool_calls,"
             " root_turn_id, parent_turn_id, version, superseded_by, superseded_reason,"
-            " user_message_id, partial_message_id, user_parts, model_id)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " user_message_id, partial_message_id, user_parts, model_id, guard_pending)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(id) DO UPDATE SET state=excluded.state,"
             " started_at=excluded.started_at, ended_at=excluded.ended_at,"
             " stopped_reason=excluded.stopped_reason, error_code=excluded.error_code,"
@@ -1034,7 +1072,8 @@ class SQLiteStore(SessionStore):
             " superseded_reason=excluded.superseded_reason,"
             " user_message_id=excluded.user_message_id,"
             " partial_message_id=excluded.partial_message_id,"
-            " user_parts=excluded.user_parts, model_id=excluded.model_id",
+            " user_parts=excluded.user_parts, model_id=excluded.model_id,"
+            " guard_pending=excluded.guard_pending",
             (
                 turn.id, sess_id, turn.state.value, turn.started_at, turn.ended_at,
                 turn.client_msg_id, turn.user_text, turn.stopped_reason, turn.error_code,
@@ -1044,7 +1083,7 @@ class SQLiteStore(SessionStore):
                 turn.superseded_by, turn.superseded_reason, turn.user_message_id,
                 turn.partial_message_id,
                 json.dumps(list(turn.user_parts), ensure_ascii=False),
-                turn.model_id,
+                turn.model_id, int(turn.guard_pending),
             ),
         )
 
@@ -1084,10 +1123,27 @@ class SQLiteStore(SessionStore):
         """Persist (or clear, with None) the session-level model override."""
         with self._lock:
             cursor = self._conn.execute(
-                "UPDATE sessions SET model_id=? WHERE id=?", (model_id, sess_id)
+                "UPDATE sessions SET model_id=?, reasoning_model=NULL, reasoning_effort=NULL WHERE id=?", (model_id, sess_id)
             )
             if cursor.rowcount == 0:
                 raise VadeError("NOT_FOUND", f"session {sess_id!r} does not exist")
+
+    def get_reasoning(self, sess_id: str, model_id: str | None) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT reasoning_effort FROM sessions WHERE id=? AND reasoning_model=?",
+                (sess_id, model_id),
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_reasoning(self, sess_id: str, model_id: str, effort: str | None) -> None:
+        with self._lock:
+            updated = self._conn.execute(
+                "UPDATE sessions SET reasoning_model=?, reasoning_effort=? WHERE id=? AND state='open'",
+                (model_id if effort is not None else None, effort, sess_id),
+            )
+            if updated.rowcount != 1:
+                raise VadeError("READ_ONLY_SESSION", "session is not writable")
 
     def close_session(self, sess_id: str) -> None:
         with self._lock:
@@ -1139,7 +1195,7 @@ class SQLiteStore(SessionStore):
             error_message=row["error_message"],
             usage=json.loads(row["usage"] or "{}"),
             tool_calls=tuple(json.loads(row["tool_calls"] or "[]")),
-            model_id=optional("model_id"),
+            model_id=optional("model_id"), guard_pending=bool(optional("guard_pending", 0)),
             root_turn_id=optional("root_turn_id"), parent_turn_id=optional("parent_turn_id"),
             version=int(optional("version", 1) or 1), superseded_by=optional("superseded_by"),
             superseded_reason=optional("superseded_reason"),
@@ -1162,6 +1218,12 @@ class SQLiteStore(SessionStore):
                 "SELECT * FROM turns WHERE session_id=? AND id=?", (sess_id, turn_id)
             ).fetchone()
         return self._turn_from_row(row) if row else None
+
+    def load_metadata(self, sess_id: str) -> Session | None:
+        """Read current session state without decoding messages or turn JSON."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM sessions WHERE id=?", (sess_id,)).fetchone()
+        return _session_from_row(row) if row else None
 
     def load(self, sess_id: str) -> Session | None:
         with self._lock:
@@ -1250,6 +1312,9 @@ class SQLiteStore(SessionStore):
     def delete_session(self, sess_id: str) -> None:
         """RFC-0010 §8.2: hard-delete every row of one session, atomically."""
         with self._transaction() as conn:
+            conn.execute("DELETE FROM ws_documents WHERE session_id=?", (sess_id,))
+            conn.execute("DELETE FROM ws_members WHERE session_id=?", (sess_id,))
+            conn.execute("DELETE FROM ws_origins WHERE session_id=?", (sess_id,))
             conn.execute("DELETE FROM messages WHERE session_id=?", (sess_id,))
             conn.execute("DELETE FROM turns WHERE session_id=?", (sess_id,))
             conn.execute("DELETE FROM events WHERE session_id=?", (sess_id,))
@@ -1324,74 +1389,58 @@ class SQLiteStore(SessionStore):
         ever concatenated into SQL. `%`, `_` and the backslash are escaped so
         they match literally; a quote or `--` stays a plain bound value.
 
-        The two tier queries and the per-page snippet lookups share ONE
-        `_lock` hold, so a concurrent `append()` cannot split a title row
-        from its body rows. Ordering is §4.4: title tier first (SQL-side
-        `updated_at DESC, id ASC`), then the body tier (Python-side sort,
-        same keys), pages sliced across the concatenation.
+        Keep only keys and the first matching rowid in the two tiers.
+        Fetch bodies for the requested page in the same statement as the
+        total, including an empty page. No per-hit second LIKE scan.
         """
-        like = "LIKE ? ESCAPE '\\'"
         pattern = f"%{escape_like(query)}%"
-        title_scope, body_scope, scope_params = "", "", []
-        if session_id is not None:
-            title_scope = " AND id = ?"
-            body_scope = " AND session_id = ?"
-            scope_params = [session_id]
+        scope = "AND s.id = :scope" if session_id is not None else ""
+        # SQLite integers are signed 64-bit. Larger valid offsets always
+        # fall beyond the last possible row.
+        params = {"pattern": pattern, "scope": session_id, "limit": limit,
+                  "offset": min(offset, 2**63 - 1)}
         with self._lock:
-            title_rows = self._conn.execute(
-                "SELECT id AS session_id, title, updated_at, archived_at FROM sessions"
-                f" WHERE title {like}{title_scope}"
-                " ORDER BY updated_at DESC, id ASC",
-                (pattern, *scope_params),
-            ).fetchall()
-            # §4.1: `superseded_by IS NULL` keeps edit history out of the scan;
-            # §4.7: MIN(rowid) = the FIRST matching message (earliest landing).
-            body_rows = self._conn.execute(
-                "SELECT f.session_id AS session_id, s.title AS title,"
-                " s.updated_at AS updated_at, s.archived_at AS archived_at"
-                " FROM (SELECT session_id, MIN(rowid) AS first_row FROM messages"
-                f"       WHERE content {like} AND superseded_by IS NULL{body_scope}"
-                "       GROUP BY session_id) f"
-                " JOIN sessions s ON s.id = f.session_id",
-                (pattern, *scope_params),
-            ).fetchall()
-
-            title_ids = {row["session_id"] for row in title_rows}
-            body_only = [row for row in body_rows if row["session_id"] not in title_ids]
-            body_only.sort(key=lambda row: (-row["updated_at"], row["session_id"]))
-            total = len(title_rows) + len(body_only)
-            page = [*title_rows, *body_only][offset:offset + limit]
-
-            hits: list[SearchHit] = []
-            for tier, row in enumerate(page):
-                is_title = tier < len(title_rows)
-                common = {
-                    "session_id": row["session_id"],
-                    "title": row["title"],
-                    "updated_at": int(row["updated_at"]),
-                    "archived": bool(row["archived_at"]),
-                }
-                if is_title:
-                    hits.append(SearchHit(matched_in="title", **common))
-                    continue
-                message = self._conn.execute(
-                    "SELECT id, content FROM messages WHERE session_id=?"
-                    f" AND content {like} AND superseded_by IS NULL"
-                    " ORDER BY rowid LIMIT 1",
-                    (row["session_id"], pattern),
-                ).fetchone()
-                message_id = snippet = snippet_offset = None
-                if message is not None:
-                    message_id = message["id"]
-                    at = find_ascii_ci(message["content"], query)
-                    if at >= 0:  # LIKE and the locator fold ASCII identically
-                        snippet_offset = at
-                        snippet = make_snippet(message["content"], at)
-                hits.append(SearchHit(
-                    matched_in="body", message_id=message_id,
-                    snippet=snippet, snippet_offset=snippet_offset, **common,
-                ))
-        return hits, total
+            rows = self._conn.execute(f"""
+                WITH matches AS (
+                    SELECT s.id, s.updated_at, 0 AS tier, NULL AS first_row
+                    FROM sessions s WHERE s.title LIKE :pattern ESCAPE '\\' {scope}
+                    UNION ALL
+                    SELECT s.id, s.updated_at, 1, (
+                        SELECT rowid FROM messages
+                        WHERE session_id = s.id AND superseded_by IS NULL
+                              AND content LIKE :pattern ESCAPE '\\'
+                        ORDER BY rowid LIMIT 1
+                    )
+                    FROM sessions s
+                    WHERE COALESCE(s.title, '') NOT LIKE :pattern ESCAPE '\\' {scope}
+                ), page AS (
+                    SELECT * FROM matches WHERE tier = 0 OR first_row IS NOT NULL
+                    ORDER BY tier, updated_at DESC, id LIMIT :limit OFFSET :offset
+                )
+                SELECT counts.total, p.id, p.tier, p.updated_at, s.title, s.archived_at,
+                       m.id AS message_id, m.content
+                FROM (SELECT COUNT(*) AS total FROM matches WHERE tier = 0 OR first_row IS NOT NULL) counts
+                LEFT JOIN page p ON 1
+                LEFT JOIN sessions s ON s.id = p.id
+                LEFT JOIN messages m ON p.tier = 1 AND m.rowid = p.first_row
+                ORDER BY p.tier, p.updated_at DESC, p.id
+            """, params).fetchall()
+        hits = []
+        for row in rows:
+            if row["id"] is None:  # count with an empty page
+                continue
+            snippet = snippet_offset = None
+            if row["tier"] == 1:
+                at = find_ascii_ci(row["content"], query)
+                if at >= 0:
+                    snippet_offset = at
+                    snippet = make_snippet(row["content"], at)
+            hits.append(SearchHit(
+                session_id=row["id"], title=row["title"], updated_at=int(row["updated_at"]),
+                archived=bool(row["archived_at"]), matched_in="body" if row["tier"] else "title",
+                message_id=row["message_id"], snippet=snippet, snippet_offset=snippet_offset,
+            ))
+        return hits, int(rows[0]["total"])
 
     # --------------------------------------------------------------- RFC-0012
     def upsert_subagent_run(self, run: SubagentRun) -> None:

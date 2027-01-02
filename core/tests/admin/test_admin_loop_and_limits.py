@@ -19,6 +19,7 @@ and the assertion fails.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 from argon2.exceptions import VerificationError
@@ -62,8 +63,11 @@ class _InstrumentedHasher:
     It also counts concurrent entries, which is how `Semaphore(2)` is proven.
     """
 
-    def __init__(self, delay: float, *, accept: str | None = None) -> None:
+    def __init__(self, delay: float, *, accept: str | None = None,
+                 rendezvous: threading.Barrier | None = None) -> None:
         self.delay = delay
+        self.rendezvous = rendezvous
+        self._lock = threading.Lock()
         #: `None` accepts any password; a string accepts only that one (so a
         #: correct-password request can still succeed while wrong ones fail).
         self.accept = accept
@@ -72,13 +76,17 @@ class _InstrumentedHasher:
         self.peak = 0
 
     def verify(self, stored: str, password: str) -> bool:
-        self.calls += 1
-        self.active += 1
-        self.peak = max(self.peak, self.active)
+        with self._lock:
+            self.calls += 1
+            self.active += 1
+            self.peak = max(self.peak, self.active)
         try:
+            if self.rendezvous is not None:
+                self.rendezvous.wait()
             time.sleep(self.delay)
         finally:
-            self.active -= 1
+            with self._lock:
+                self.active -= 1
         if self.accept is not None and password != self.accept:
             raise VerificationError("wrong password")
         return True
@@ -142,12 +150,12 @@ def test_concurrent_binds_do_not_serialise_on_the_digest(tmp_path, monkeypatch):
     """Two independent tickets bind at once; neither waits on the other's digest.
 
     Under the old lock the second `complete()` could not even reach its own
-    digest, and both ran on the loop besides. The proof is structural: two
-    digests of `DIGEST_S` complete in about one digest's time.
+    digest. Neither worker may return from verify before the other enters.
+    Time spent persisting the devices after verification varies by filesystem.
     """
     ctx = make_context(tmp_path)
     app = create_admin_app(ctx)
-    hasher = _InstrumentedHasher(DIGEST_S)
+    hasher = _InstrumentedHasher(DIGEST_S, rendezvous=threading.Barrier(2, timeout=5))
     monkeypatch.setattr(auth_module, "_hasher", hasher)
 
     async def scenario():
@@ -159,14 +167,12 @@ def test_concurrent_binds_do_not_serialise_on_the_digest(tmp_path, monkeypatch):
             key, pub = p256_device()
             bodies.append(seal(info, ticket, device_key=key, device_pub=pub))
 
-        started = asyncio.get_running_loop().time()
         responses, gaps = await _measured(
             asyncio.gather(*(post(client, body) for body in bodies))
         )
-        elapsed = asyncio.get_running_loop().time() - started
         assert [r.status_code for r in responses] == [200, 200], [r.text for r in responses]
         assert hasher.peak == 2, hasher.peak
-        assert elapsed < DIGEST_S * 1.8, elapsed
+        assert hasher.calls == 2 and hasher.active == 0
         assert _slowest_gap(gaps) < MAX_GAP_S, f"gaps={gaps}"
         assert len(ctx.devices) == 2
 

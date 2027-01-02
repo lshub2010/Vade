@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -61,7 +62,7 @@ class FakeRouter:
         self.result = result
         self.calls: list[dict[str, Any]] = []
 
-    async def call(self, tool_id, args, *, session_id, call_id, deadline_ms):
+    async def call(self, tool_id, args, *, session_id, call_id, deadline_ms, manifest_filter, attribution):
         self.calls.append({"tool_id": tool_id, "args": dict(args), "session_id": session_id,
                            "call_id": call_id, "deadline_ms": deadline_ms})
         return self.result
@@ -134,12 +135,14 @@ def test_chat_calls_the_router_with_no_session_and_translates_the_reply():
     assert json.loads(call.arguments) == {"a": 2, "b": 1}
     assert call.arguments == '{"a": 2, "b": 1}'
 
+    call_id = router.calls[0]["call_id"]
+    assert call_id.startswith("llm-") and UUID(call_id[4:]).version == 4
     assert router.calls == [{
         "tool_id": "m.chat/chat",
         "args": {"messages": [{"role": "user", "content": "hi"}],
                  "tools": [{"type": "function"}], "temperature": 0.2},
         "session_id": "",
-        "call_id": "llm-m-1",
+        "call_id": call_id,
         "deadline_ms": 4321,
     }]
 
@@ -150,6 +153,30 @@ def test_chat_falls_back_when_no_model_module_is_online():
     deltas = _collect(provider)
     assert [d.text for d in deltas] == ["from the builtin"]
     assert fallback.calls, "the fallback provider must actually run"
+
+
+@pytest.mark.asyncio
+async def test_module_flattens_only_text_blocks_without_changing_images_or_builtin_view():
+    from vade.session.models import Message
+
+    row = Message("m", "s", "user", "", parts=(
+        {"type": "quote", "text": "一\n二", "message_id": "a" * 32},
+        {"type": "image", "name": "x.png", "file_id": "image"},
+        {"type": "text", "text": "  说明  "},
+    ))
+    messages = [row.to_llm(), row.to_llm(images={"image": "data:image/png;base64,AA=="})]
+    original = json.loads(json.dumps(messages))
+    router = FakeRouter(_ok({}))
+    builtin = MockLLMProvider()
+    provider = ModuleLLMProvider(router, FakeRegistry([FakeRecord("m.chat")]), fallback=builtin)
+    _ = [d async for d in provider.chat(messages)]
+    assert router.calls[0]["args"]["messages"] == [
+        {"role": "user", "content": "> 一\n> 二\n[image: x.png]\n  说明  "},
+        original[1],
+    ]
+    assert messages == original
+    _ = [d async for d in provider.chat(messages, model="builtin/test")]
+    assert builtin.calls[0]["messages"] == original
 
 
 def test_chat_without_candidate_or_fallback_is_unavailable():
